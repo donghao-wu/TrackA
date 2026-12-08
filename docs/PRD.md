@@ -1,85 +1,83 @@
-# 产品需求文档（PRD v1.0 定稿）
+# 产品需求文档（PRD v1.1 强化定稿版）
 
 **产品名称**：TrackA  
 **产品定位**：面向多 Agent 并行开发者的轻量桌面**会话状态雷达**与 **3 秒上下文恢复助手**  
-**文档状态**：v1.0 已定稿（全部核心产品与技术决策已确认，可进入 Phase 1 PoC）  
-**目标平台**：Windows 11/10 & macOS（优先确保当前开发机 Windows 体验打磨，架构天然跨平台）  
-**技术栈**：Tauri v2（Rust 后端 + 原生 Rust Hook Relay CLI）+ React 19 / TypeScript / Tailwind CSS + SQLite (WAL)
+**文档状态**：v1.1 强化定稿（已合入红队对抗性审核全部 8 项安全、防误报与架构修正）  
+**目标平台**：Windows 11/10（含 WSL2 跨子系统环境）& macOS  
+**技术栈**：Tauri v2（Rust 后端 + 原生无异步运行时 `tracka-hook` CLI）+ React 19 / TypeScript / Tailwind CSS + SQLite (WAL)
 
 ---
 
 ## 1. 背景与目标
 
 ### 1.1 问题陈述
-现代开发者日常会在 **Claude Code、Antigravity、Cursor、Codex CLI、Gemini CLI** 等多个 AI Agent 工具之间高频切换，同时并行推进多个项目/分支的任务。这种工作流带来了显著的“伪并发”效率陷阱：
+现代开发者日常会在 **Claude Code、Antigravity、Cursor、Codex CLI、Gemini CLI** 等多个 AI Agent 工具（分布在原生终端、WSL2 终端、IDE、独立桌面端）之间高频切换，并行推进多个项目任务。这种工作流带来了显著的“伪并发”效率陷阱：
 
 1. **任务遗忘与长尾空等**：向 Agent A 发出指令后切去处理任务 B，Agent A 很快卡在“请求执行命令审批”或“已跑完等你验收”，但用户直到 30 分钟后才偶然发现。
 2. **上下文失忆与切换损耗**：同时挂着 4–5 个会话，切回任意一个时忘记了它的原始目标、完成了哪些子步骤、改了哪些文件、当前到底卡在什么问题上，每次切换都要花 1–3 分钟重新翻聊天记录。
-3. **工具割裂**：终端里的 CLI Agent、IDE 里的 Composer、独立桌面 Agent App 各管各的，缺乏统一视角和统一提醒策略。
+3. **工具与环境割裂**：Windows 原生终端、WSL2 Linux 终端、IDE 内部面板、独立 Agent App 各管各的，缺乏统一态势感知与统一提醒策略。
 
 ### 1.2 产品愿景与核心价值
-打造一款**极轻、零侵入、本地优先**的桌面辅助工具：
-- **不改变用户原有习惯**：继续在你喜欢的终端、Cursor、Antigravity 中原生启动和使用 Agent，无需迁入新的“全家桶工作台”。
-- **全局态势一目了然**：通过极简悬浮胶囊与系统托盘，实时聚合所有活跃 Agent 会话的运行状态。
-- **精准防打扰提醒**：仅在“真正需要你介入”或“搁置过久”且你不在当前窗口时主动通知。
-- **3 秒上下文恢复**：每个会话自动沉淀结构化“认知快照”（目标、进度条、最近动作、阻塞原因、改动文件、手动备忘），点击即可一键跳回对应窗口继续工作。
+打造一款**极轻、零侵入、零副作用、本地优先**的桌面辅助工具：
+- **不改变用户原有习惯**：继续在原生终端、WSL2、Cursor、Antigravity 中启动和使用 Agent，无需迁入重型工作台。
+- **全局态势一目了然**：通过极简置顶悬浮胶囊与系统托盘，实时聚合所有主会话（自动折叠子代理噪音）的运行状态。
+- **高置信度防打扰提醒**：严格区分“确切待审批”与“正常长耗时执行”，结合细粒度焦点抑制与焦点驻留自动消警，做到**零误报轰炸、零手动消红点负担**。
+- **3 秒上下文恢复**：即便面对粘贴报错堆栈、“继续”等碎片化脏输入，也能通过确定性清洗与多级回退链呈现高质量认知快照，并支持一键跳回目标窗口。
 
-### 1.3 核心成功指标（个人效率与产品验证指标）
-- **阻塞响应时间（TTRA）**：Agent 进入 `待审批/待输入` 状态到用户切回处理的平均间隔缩短 **70%+**。
-- **上下文恢复耗时**：切回陌生并行会话后，看懂进度并做出下一步决策的耗时控制在 **5 秒内**。
-- **轻量性能红线**：常驻内存 **< 50MB**，对宿主 Agent 的 Hook 延迟 **< 20ms**，零阻塞、零崩溃。
+### 1.3 核心成功指标
+- **阻塞响应时间（TTRA）**：Agent 进入确切 `待审批/待输入` 状态到用户切回处理的平均间隔缩短 **70%+**。
+- **误报率红线**：长耗时命令（编译/测试/搜索）触发“待审批”强提醒的**误报率趋近 0%**。
+- **上下文恢复耗时**：切回并行会话后看懂进度并做出下一步决策的耗时控制在 **5 秒内**。
+- **轻量性能红线**：常驻内存 **< 50MB**，Hook 执行耗时 **P99 < 20ms**，零越权审批副作用。
 
 ---
 
 ## 2. 目标用户与典型场景
 
 ### 目标用户画像
-- **重度多 Agent 开发者**：同时使用 2 种及以上 AI 编程工具（例如 Antigravity + Claude Code + Cursor），日常保持 2–8 个并发开发/调研/修 Bug 会话的工程师或独立开发者。
+- **重度多 Agent 开发者**：同时使用 2 种及以上 AI 编程工具（跨 Windows 宿主、WSL2、IDE 与独立端），日常保持 2–8 个并发开发/调研/修 Bug 会话的工程师或独立开发者。
 
 ### 核心用户故事（User Stories）
 
 | 编号 | 场景 | 用户故事 | 期望结果 |
 | :--- | :--- | :--- | :--- |
-| **US-01** | 防遗忘审批 | 我在 Claude Code 里让它跑重构并切去写 Cursor 里的前端代码，2 分钟后 Claude Code 弹出危险命令权限确认。 | 桌面弹出带命令摘要的通知，悬浮胶囊亮黄呼吸；我点击通知直接切回该终端按 `y`，全程不被遗忘。 |
-| **US-02** | 防搁置兜底 | 我让 Antigravity 调研方案并完成了输出，但我当时正在开会没理会，过了 15 分钟彻底忘了这事。 | 15 分钟后收到一条温和的“已搁置提醒”，悬浮胶囊显示 `已等待 15m`，避免任务烂尾。 |
-| **US-03** | 3 秒恢复上下文 | 下午开了 4 个不同项目的 Agent 会话，切回项目 C 前完全忘了刚才让它改什么、做到哪一步了。 | 按快捷键呼出抽屉，一眼看到项目 C 的**任务目标、3/5 进度清单、最近修改的 4 个文件、以及我随手记的 1 句备忘**，瞬间接上思路。 |
-| **US-04** | 不被打扰 | 我正盯着 Cursor 窗口看它实时写代码，它每调一个工具或写完一轮回复。 | 工具识别到当前 OS 焦点就在 Cursor 窗口，**静默更新状态、不弹任何通知**，零打扰。 |
-| **US-05** | 极简接入 | 我不想手动去改 4 个不同工具复杂的 JSON 配置文件。 | 在设置页点击“自动扫描本机 Agent -> 一键接入”，自动无损配置 Hook，卸载时一键无痕还原。 |
+| **US-01** | 精准防遗忘审批 | 我在 WSL2 / Windows 终端的 Claude Code 里跑重构并切去写 Cursor，2 分钟后 Claude 触发 `PermissionRequest`。 | 桌面弹出带命令摘要的强通知，悬浮胶囊亮橙呼吸；点击通知定位回对应终端窗口处理，而正常跑 60 秒的 `cargo test` 绝不会误报。 |
+| **US-02** | 防搁置与自动消警 | Antigravity 完成了方案输出，我若一直没看，15 分钟后收到温和搁置提醒；若我自己 `Alt+Tab` 切回去看了 3 秒以上。 | 系统自动感知我已查看该窗口，**自动清除未读蓝点并取消后续搁置提醒**，无需我去 TrackA 手动打卡消红点。 |
+| **US-03** | 脏输入下的 3 秒上下文恢复 | 我第一句直接粘了 200 行报错堆栈，后面连回了三次“继续”，且该 Agent 没生成 Todo 清单。 | 抽屉卡片自动剥离堆栈噪音提取标题/摘要，展示**“已执行 12 步工具 · 修改 3 个文件”**以及 **Agent 最新回复的首段结论**，外加我的手写备忘，3 秒接上思路。 |
+| **US-04** | 同终端多 Tab 防漏报 | 我在同一个 Windows Terminal 窗口开了 Tab 1（项目 A）和 Tab 2（项目 B），正盯着 Tab 1。 | Tab 2 完成或请求审批时，因当前窗口活动标题并非项目 B，系统**不会吞掉提醒**，仍通过胶囊变色与轻量提醒告知我 Tab 2 需关注。 |
+| **US-05** | 跨格式与 WSL2 一键接入 | 我的工具既有 JSON 配置也有 `.codex/config.toml`，还有装在 WSL2 Ubuntu 里的 Claude Code。 | 点击“扫描并一键接入”，自动无损合并 JSON 与 TOML（完整保留原有注释与已有 Hook），同时覆盖 Windows 与 WSL2 环境，支持一键无痕还原。 |
 
 ---
 
 ## 3. 产品形态与信息架构
 
-### 3.1 形态组合（默认：悬浮胶囊 + 系统托盘并存）
-1. **默认主入口 — 迷你置顶悬浮胶囊（Floating Pill HUD，默认开启）**：
-   - 停靠屏幕边缘/角落，可拖拽、支持磁吸贴边、支持半透明，可随时一键收进系统托盘并在两者间无缝切换。
-   - **置顶不抢焦点**，单行显示聚合状态计数与呼吸动效（例：`●2  ▲1  ✓1`）。
-2. **核心交互面 — 会话上下文抽屉（Session Drawer）**：
-   - 点击胶囊、点击托盘图标、或按下全局热键（默认 `Alt+Shift+A`，可自定义）展开。
-   - 按**紧急度优先**分组排序：`待处理（审批/提问/报错）` > `运行中` > `已完成（未读）` > `已搁置/历史`。
+### 3.1 形态组合（默认：悬浮胶囊 + 系统托盘并存，双窗分离架构）
+1. **默认主入口 — 迷你置顶悬浮胶囊（Floating Pill Window，默认开启）**：
+   - 独立迷你无边框透明窗，**置顶且严格不抢夺键盘焦点**（Win32 `WS_EX_NOACTIVATE`）。
+   - 支持磁吸贴边、拖拽定位、**多显示器热插拔越界自动回弹主屏**、**全屏演示/游戏自动临时隐身**、一键收进系统托盘。
+   - 单行聚合主会话计数与呼吸态（例：`●2  ▲1  ✓1`，子代理不挤占顶层计数）。
+2. **核心交互面 — 会话上下文抽屉（Drawer Window）**：
+   - 预热隐藏的独立弹出窗，点击胶囊、点击托盘图标、或按下全局热键（默认 `Alt+Shift+A`）在 `<10ms` 内唤出，失焦或按 `Esc` 自动收起（支持钉住）。
+   - 按**紧急度优先**分组排序：`待处理（确切审批/提问/报错）` > `运行中（含疑似等待确认标记）` > `已完成（未读）` > `已归档/历史`。
 3. **静默常驻 — 系统托盘（System Tray，与胶囊并存）**：
-   - 托盘图标随最高优先级状态变色（绿/黄/红/灰），右键快捷菜单支持“显示/隐藏悬浮胶囊 / 勿扰模式 / 暂停提醒 / 退出”。
-4. **主动触达 — 原生桌面通知（Toast Notification）**：
-   - 包含 `[Agent 图标] 项目名 · 状态`，正文展示具体上下文（如待审批命令/提问内容/完成摘要），支持点击直接聚焦目标窗口。
+   - 托盘图标随最高优先级状态动态变色，右键菜单支持“显示/隐藏胶囊 / 勿扰模式 / 暂停提醒 / 设置 / 退出”。
+4. **主动触达 — 细粒度焦点感知桌面通知（Toast Notification）**：
+   - 包含 `[Agent 图标] 项目名(#消歧序号) · 状态`，展示具体阻塞命令/提问或 Agent 最新结论首句，点击直达目标窗口。
 
-### 3.2 会话卡片信息结构（实现“3 秒上下文恢复”）
-
-每张活跃会话卡片在抽屉中展示以下精炼结构（收起态 2 行，展开态完整上下文）：
+### 3.2 会话卡片信息结构（含多级回退与同项目消歧）
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│ [🟡 待审批 · 4m]  my-backend-api (feat/oauth)   [Claude] │
-│ 目标: 重构 OAuth token 刷新逻辑并补充单元测试            │
+│ [🟠 待审批 · 4m]  my-api #1 (feat/oauth)  [Claude · WSL] │
+│ 目标: 修复 refresh_token 并发重放导致的 401 退出问题     │
 │ 阻塞: 请求执行 `npm test -- auth.spec.ts`                │
-│ 进度: ▓▓▓░░ 3/5  · 当前: 运行认证模块集成测试            │
+│ 进度: ▓▓▓░░ 3/5 · 子代理: 1 活跃 · 终端: WindowsTerminal │
 │ ──────────────────────────────────────────────────────── │
-│ (展开区)                                                 │
-│ ☑ 分析现有 refresh_token 并发竞态问题                    │
-│ ☑ 实现分布式锁防重入刷新                                 │
-│ ☑ 补充 mock 测试用例                                     │
-│ ☐ 修复失败的边界断言  /  ☐ 更新文档                      │
+│ (无结构化 Steps 时的自动回退展示样式)                    │
+│ 进展: 已执行 14 次工具 · 编辑 3 个文件 · 耗时 6m         │
+│ 最新结论: "已定位到锁超时未续期问题，准备跑回归测试..."  │
 │ 改动文件 (3): auth.ts, tokenStore.ts, auth.spec.ts       │
-│ 我的备忘: [ 记得测一下 401 并发重放场景... (点击可编辑) ] │
+│ 我的备忘: [ 跑通后记得顺手清理测试账号... (点击即改) ]   │
 │                              [ 置顶 ] [ 归档 ] [ 跳回窗口 ]│
 └──────────────────────────────────────────────────────────┘
 ```
@@ -88,90 +86,91 @@
 
 ## 4. 功能需求清单（分优先级）
 
-### 4.1 P0 — MVP 核心必做（跑通端到端闭环）
+### 4.1 P0 — MVP 核心必做
 
-| 模块 | 功能点 | 详细需求描述 |
+| 模块 | 功能点 | 详细需求描述（v1.1 强化规格） |
 | :--- | :--- | :--- |
-| **F1. 采集与一键接入** | 首批全覆盖 5 大主力 Agent + 开放适配层 | MVP 原生支持 **Antigravity、Claude Code、Cursor、Codex CLI、Gemini CLI** 五大主流 Agent；并抽象统一的 **Adapter 注册机制**（标准 Local Event Protocol + JSONL/Watch 适配器接口），以便后续快速接入 OpenCode、Windsurf、Cline、Roo Code、Aider 等其他主流 Agent。 |
-| | 一键自动接入 / 卸载 | 扫描本机已安装的 Agent 配置目录；JSON 无损合并写入 Hook 配置（保留用户原有 Hook，写前自动备份）；支持一键无痕移除。 |
-| | 极速防阻塞 Hook Relay | 原生编译轻量上报器，单次执行 < 20ms，Daemon 未启动时静默 Fail-Open，绝不影响 Agent 正常运行。 |
-| | Push + Pull 状态校准 | 后台 Watchdog 每 5 秒校验关联进程存活与本地 JSONL 文件活跃度，自动清理或标灰“僵尸会话”。 |
-| **F2. 统一状态机** | 6 大活跃状态追踪 | 准确识别并展示：`RUNNING（运行中）`、`WAITING_APPROVAL（待审批）`、`WAITING_INPUT（待回复）`、`COMPLETED（已完成）`、`ERROR（异常）`、`STALLED（疑似卡死）`。 |
-| | Pre-to-Post 审批推断 | 针对缺少显式权限 Hook 的工具，支持 `PreToolUse` 停滞超时（默认 5 秒可配）自动标记“待确认”。 |
-| | 耗时与搁置计时 | 实时显示“本轮已运行 Xm”、“等你处理已 Xm”，直观暴露被搁置的任务。 |
-| **F3. 3 秒上下文快照** | 确定性结构化提取 | 自动提取：项目名、工作路径、Git 分支、Agent 类型与模型、任务目标（首条/最新 Prompt）、结构化步骤清单（解析 `TodoWrite` / `update_steps` 等）、最近工具动作、改动文件列表、阻塞点原文。 |
-| | 手动轻量上下文备忘 | 允许用户在任意会话卡片上补充 1 句自定义标签/备忘（如“先合并 PR #42 再继续”）与手动置顶（Pin），弥补 AI 看不见的个人意图。 |
-| **F4. 桌面 HUD 与交互** | 置顶悬浮状态胶囊 | 迷你无边框置顶浮窗（不抢焦点），实时显示各状态数量，有待处理项时柔和呼吸提示；支持拖动定位与贴边收起。 |
-| | 会话抽屉面板 | 全局热键/点击展开；支持按状态筛选、按项目分组、关键词搜索；支持一键归档/清空已完成会话。 |
-| | 一键跳回目标窗口 | 点击卡片或通知，直接激活并置顶对应的终端窗口、Cursor 窗口或 Antigravity 窗口。 |
-| **F5. 智能防打扰提醒** | 分级状态变更通知 | 默认仅对 `WAITING_APPROVAL`、`WAITING_INPUT`、`ERROR`、`COMPLETED` 触发桌面通知（可按状态逐项开关音效/弹窗）。 |
-| | 前景焦点抑制 | 检测 OS 当前前台窗口，若用户正在查看目标会话所在窗口，自动抑制弹窗和提示音。 |
-| | 搁置超时再提醒 | 若会话处于 `WAITING_*` 或 `COMPLETED（未读）` 超过设定阈值（如 15 分钟），发送一次温和的防遗忘提醒（支持一键关闭或自定义间隔）。 |
+| **F1. 安全采集与跨环境接入** | 5 大主力 Agent 覆盖 + 开放接口 | 架构统一支持 **Claude Code、Antigravity、Cursor、Codex CLI、Gemini CLI**（区分共用 `~/.gemini/` 目录下的两套配置），并抽象标准 `AgentAdapter` 接口供扩展其他主流 Agent。 |
+| | 分 Agent 严格无副作用契约 | **严禁通用盲返 `{}`**：建立分 Agent 事件挂载白名单与精确 `stdout` 契约（例如 **Antigravity 禁用无透传语义的 `PreToolUse`** 以防越权放行命令；拦截一切意外 `stdout` 防止污染 LLM Prompt）。 |
+| | JSON + TOML 无损注入与 WSL2 支持 | 支持 JSON 无损合并与 **TOML 保留注释 AST 编辑（`toml_edit`）**；自动扫描 Windows 宿主及已安装 **WSL2 发行版**配置，修改前自动快照备份，支持一键无痕还原。 |
+| | `127.0.0.1` 极速回环通信 | `tracka-hook` 无异步运行时单二进制（冷启动 `<5ms`），通过 `127.0.0.1:<动态发现端口>` + 本地 Bearer Token 上报（`25ms` 硬超时 Fail-Open），天然贯通 Windows 原生与 WSL2。 |
+| | Push + Pull Watchdog 校准 | 每 5 秒增量观测活跃会话 JSONL 日志变动与宿主/子进程存活状态，自动清理崩溃/强杀遗留的“僵尸运行态”，并将 WSL Linux 路径与 Windows 路径双向归一化。 |
+| **F2. 高置信度状态机** | 6 大主状态 + 审批置信度分级 | 支持 `RUNNING`、`WAITING_APPROVAL`、`WAITING_INPUT`、`COMPLETED`、`ERROR`、`STALLED`。**废除粗糙的 `PreToolUse` 5 秒超时弹强提醒**：仅显式 `PermissionRequest`/`Notification` 触发强提醒；无显式事件工具结合**子进程探活**仅做温和胶囊视觉提示，杜绝长命令误报。 |
+| | 子代理折叠与瞬时噪音过滤 | 自动识别 `parentConversationId` 与 `SubagentStart/Stop`，将子代理折叠进父会话卡片内计数（不弹独立完成通知）；自动过滤 `-p`/headless 或存活 `<5s` 的一次性脚本调用。 |
+| | 同目录多会话自动消歧 | 同一工作区路径同时存在 `>=2` 个活跃会话时，自动附加 `#1 / #2` 序号、Agent 标签与运行环境标签（如 `WSL`）。 |
+| **F3. 3 秒上下文快照引擎** | 确定性清洗与三级回退链 | ① **目标回退**：`手动备注标题` > `Agent 原生摘要字段` > `剥离堆栈/代码块/XML标签后的首条自然语言句`；② **进度回退**：有结构化 Checklist（`TodoWrite`/`update_steps`）显示进度条，无则显示 `工具步数 + 改动文件数`；③ **结论提取**：抓取 Agent 最新回复首段摘要（而不仅看用户的“继续”）；④ **敏感脱敏**：展示与落库前自动掩码疑似 Token/Key。 |
+| | 手动轻量备忘与置顶 | 支持在任意卡片一键添加/修改个人备忘短句与置顶（Pin）。 |
+| **F4. 桌面双窗 HUD 与复合切窗** | 不抢焦点胶囊 + 桌面防坑 | 置顶不抢焦点迷你胶囊；支持贴边半隐、多屏拔插越界自动回主屏、全屏应用自动临时隐藏。 |
+| | 三级复合窗口定位器 | 摒弃脆弱的纯 PID 查找，采用 **`应用进程 + 顶层窗口标题工作区匹配` -> `IDE URI 协议 (cursor://)` -> `进程树 HWND`** 三级定位；在 UI 点击主线程内合规执行 `SW_RESTORE + SetForegroundWindow`，并在卡片上明示宿主终端名与目录名辅助多 Tab 识别。 |
+| **F5. 智能提醒与自动消警** | 细粒度焦点抑制 | 仅当 **`前台 HWND 匹配` 且 `当前活动窗口标题包含该会话项目特征`** 时才完全静默通知，防止同一终端后台 Tab 漏报；耗时 `<8s` 的极短问答默认不弹完成通知。 |
+| | 焦点驻留自动已读（Auto-Ack） | 监听系统级前台窗口切换事件，当用户自行 `Alt+Tab` 切回目标会话窗口并驻留 **`>= 3 秒`**（或发起新输入），自动清除未读状态并取消搁置超时再提醒。 |
 
 ### 4.2 P1 — 体验增强（v1.0 完善）
+- **更多主流 Agent 生态扩展**：基于 `AgentAdapter` 扩展 OpenCode、Windsurf、Cline / Roo Code、Aider、GitHub Copilot CLI 等。
+- **会话时间轴与 30 天历史回溯**：按日期/项目检索历史会话目标、改动文件与结论，辅助站会复盘与断点续做。
+- **同仓库多 Agent 任务组（Workspace Group）聚合视图**：将同一项目下前端 Cursor + 后端 Claude Code + 测试 Antigravity 自动归组展示。
+- **自定义免打扰日程与会议/投屏自动勿扰**、**macOS 平台原生桥接完整适配**。
 
-- **更多主流 Agent 生态扩展**：基于统一 Adapter 协议快速扩展 OpenCode、Windsurf、Cline / Roo Code、Aider、GitHub Copilot CLI 等。
-- **会话时间轴与历史回溯（Session History）**：本地 SQLite 保留近 30 天归档会话，支持按项目/日期回看“昨天我在多个项目里分别让 Agent 做了什么”，方便站会/周报同步或断点续做。
-- **多项目“任务组（Workspace Group）”视图**：将同一项目下由不同 Agent 跑的多个会话自动聚合（例如同一仓库里 Cursor 改前端 + Claude Code 改后端 + Antigravity 做测试），一眼看清项目整体进度。
-- **自定义规则与勿扰日程**：如“全屏演示/会议软件运行时自动静默”、按特定项目屏蔽提醒。
-- **（可选扩展，默认关闭）高级本地解析规则增强**：针对不同框架/Agent 的日志格式持续增强确定性提取规则（如更精准的测试结果解析、PR/Commit 关联、Subagent 树状进度展示），全程保持 100% 本地零外部 LLM 依赖。
-
-### 4.3 P2 — 远期探索（v2.0 想象空间）
-
-- **跨 Agent 上下文接力（Context Handoff）**：一键将某会话的“目标 + 已完成步骤 + 改动文件 + 阻塞结论”复制为标准 Markdown Handoff Prompt，粘贴给另一个 Agent 无缝接手。
-- **通知卡片内轻量快捷操作**：针对支持的 Agent，探索直接在抽屉/通知中查看审批命令详情或做快捷标记（需严格评估安全边界，坚持“观察为主、不越权执行”原则）。
-- **Token / 用量与效率洞察**：统计每日并发会话数、平均等待响应时长、各 Agent 耗时分布与本地 Token 消耗趋势。
+### 4.3 P2 — 远期探索（v2.0）
+- **跨 Agent 上下文接力（One-Click Handoff Markdown）**：一键导出当前会话“目标 + 已完成步骤 + 改动文件 + 最新结论”交由另一 Agent 接手。
+- **个人并发效率与耗时统计洞察**。
 
 ---
 
-## 5. 核心状态与提醒规则表
+## 5. 核心状态与分级提醒规则表
 
-| 状态 | 颜色标识 | 触发条件示例 | 默认桌面通知 | 搁置超时再提醒 |
-| :--- | :---: | :--- | :---: | :---: |
-| **WAITING_APPROVAL**（待审批） | 🟠 橙色闪烁 | `PermissionRequest` / `PreToolUse` 停滞超时 | **强提醒**（弹窗 + 可选轻提示音） | 是（默认 10 分钟） |
-| **WAITING_INPUT**（待回复） | 🟡 黄色呼吸 | `Notification(idle)` / `ask_question` | **标准提醒**（弹窗） | 是（默认 15 分钟） |
-| **ERROR**（异常中断） | 🔴 红色常亮 | `Stop(ERROR)` / 关键工具连续失败 | **强提醒**（弹窗） | 是（默认 15 分钟） |
-| **COMPLETED**（已完成未读） | 🔵 蓝色标记 | `Stop(NO_TOOL_CALL)` 且非静默中断 | **轻提醒**（弹窗，耗时 < 10 秒的短对话可静默） | 可选（默认 20 分钟） |
-| **RUNNING**（运行中） | 🟢 绿色脉冲 | `SessionStart` / `UserPromptSubmit` / 工具活跃 | 否 | 否（无心跳超阈值转 `STALLED`） |
-| **STALLED**（疑似卡死） | 🟣 紫色提示 | 处于 `RUNNING` 但进程活跃且 >5m 无事件/日志写入 | **轻提醒** | 否 |
-
-> [!NOTE]
-> **短任务防噪规则**：如果一轮对话从发起到完成仅耗时 `< 8 秒`（例如随手问了个小问题），默认不弹完成通知，避免高频打断。
+| 状态 | 置信度 / 子类 | 颜色标识 | 触发条件 | 默认桌面通知 | 搁置超时再提醒 |
+| :--- | :--- | :---: | :--- | :---: | :---: |
+| **WAITING_APPROVAL** | **Confirmed（确切）** | 🟠 橙色闪烁 | 显式 `PermissionRequest` / 权限类 `Notification` | **强提醒**（弹窗 + 可选轻提示音） | 是（10 分钟） |
+| **WAITING_APPROVAL** | **Suspected（疑似）** | 🟡 浅橙常亮 | 无显式权限事件的 Agent 工具停滞且**无活跃子进程** | **不弹窗**（仅胶囊/卡片温和提示） | 否 |
+| **WAITING_INPUT** | Confirmed | 🟡 黄色呼吸 | `ask_question` / 等待输入类 `Notification` | **标准提醒**（弹窗） | 是（15 分钟） |
+| **ERROR** | Confirmed | 🔴 红色常亮 | `Stop(ERROR)` / 致命异常中断 | **强提醒**（弹窗） | 是（15 分钟） |
+| **COMPLETED** | 未读且轮次 `>=8s` | 🔵 蓝色标记 | `Stop(NO_TOOL_CALL)` / 正常完成（主会话） | **轻提醒**（弹窗） | 可选（20 分钟，焦点驻留 3s 自动取消） |
+| **RUNNING** | 含子代理聚合 | 🟢 绿色脉冲 | `SessionStart` / `UserPromptSubmit` / 子进程活跃 | 否 | 否 |
+| **STALLED** | Watchdog 判定 | 🟣 紫色提示 | `RUNNING` 态无子进程且 `>5m` 无事件/JSONL 写入 | **轻提醒** | 否 |
 
 ---
 
-## 6. 核心数据模型（SQLite 概要）
+## 6. 核心数据模型（概要）
 
 ```json
 {
   "session_id": "claude:a1b2c3d4",
+  "parent_session_id": null,
+  "active_subagent_count": 1,
   "agent_type": "claude_code | antigravity | cursor | codex_cli | gemini_cli",
+  "environment": "windows_native | wsl:Ubuntu",
   "project_name": "my-backend-api",
-  "workspace_path": "d:/Coding/my-backend-api",
+  "disambiguation_index": 1,
+  "workspace_path": "D:/Coding/my-backend-api",
   "git_branch": "feat/oauth",
   "model_name": "claude-sonnet-4-6",
   "status": "WAITING_APPROVAL",
+  "approval_confidence": "confirmed",
   "status_reason": "请求执行终端命令: npm test -- auth.spec.ts",
+  "turn_started_at": "2026-12-08T20:26:00+08:00",
   "status_changed_at": "2026-12-08T20:30:12+08:00",
   "last_heartbeat_at": "2026-12-08T20:30:12+08:00",
   "host_window": {
-    "pid": 24812,
-    "app_name": "WindowsTerminal.exe",
-    "window_title": "my-backend-api - Claude Code",
+    "client_pid": 24812,
+    "host_app": "WindowsTerminal.exe",
+    "workspace_matcher": "my-backend-api",
     "deep_link_uri": null
   },
   "context_snapshot": {
-    "goal": "重构 OAuth token 刷新逻辑并补充单元测试",
+    "goal": "修复 refresh_token 并发重放导致的 401 退出问题",
+    "goal_source": "agent_summary | cleaned_prompt | user_note",
     "current_focus": "运行认证模块集成测试",
     "steps": [
       { "title": "分析现有 refresh_token 并发竞态问题", "status": "done" },
       { "title": "实现分布式锁防重入刷新", "status": "done" },
       { "title": "运行认证模块集成测试", "status": "in_progress" }
     ],
+    "tool_call_count": 14,
     "modified_files": ["src/auth.ts", "src/tokenStore.ts", "tests/auth.spec.ts"],
+    "last_agent_conclusion": "已定位到锁超时未续期问题，准备跑回归测试验证。",
     "last_tool_call": "Bash: npm test -- auth.spec.ts",
-    "ai_summary": null,
-    "user_note": "记得测一下 401 并发重放场景"
+    "user_note": "跑通后记得顺手清理测试账号"
   },
   "flags": {
     "pinned": false,
@@ -184,61 +183,18 @@
 
 ---
 
-## 7. 技术选型与非功能性需求
+## 7. 技术选型与非功能性红线
 
-### 7.1 确认技术栈（方案 A：Tauri v2 + Rust 全原生后端）
-- **桌面壳与守护引擎**：**Tauri v2 (Rust)** — 常驻内存目标 25–45 MB，安装包 ~10–15 MB，原生支持透明置顶无边框胶囊（`alwaysOnTop` + `skipTaskbar` + Win32 `WS_EX_NOACTIVATE` / macOS `NSFloatingWindowLevel` 不抢焦点）、系统托盘与全局热键。
-- **极速 Hook 上报器**：**独立编译的 Rust 单二进制 CLI（`pulse-hook`）** — 与主引擎共享 Rust 协议 crate，冷启动 **2–5 ms**，通过本地 Named Pipe / Unix Socket（或 localhost 30ms 硬超时通道）发完即退，Daemon 未运行时静默 Fail-Open。
-- **前端界面**：**React 19 + TypeScript + Tailwind CSS** — 构建高质感悬浮胶囊与快速上下文抽屉面板。
-- **持久化与监听**：**SQLite（WAL 模式，`rusqlite`）** + **Rust `notify` crate** 原生文件监听 + **Win32 (`windows` crate) / macOS (`objc2` / AppleScript)** 原生窗口聚焦与焦点检测。
-
-### 7.2 非功能性需求
-1. **隐私与安全（Local-First）**：所有会话日志、提示词、文件路径和状态数据 **100% 存储在本地 SQLite**，默认**零网络外发**；敏感字段（如环境变量、疑似 API Key/Token）在展示与日志缓存前做脱敏过滤。
-2. **零副作用原则**：Hook 上报器仅做只读观测，绝不拦截、修改或拒绝用户的正常 Agent 行为；即使软件崩溃或未启动，所有 Agent 照常运行。
-3. **跨平台兼容性**：核心 Daemon 与 UI 基于 Tauri v2 + Rust，OS 相关能力（窗口聚焦、前景检测、通知）封装在清晰的 Platform Trait 下，一期优先打磨 Windows（Win32），同步预留 macOS 实现。
-4. **轻量性能红线**：常驻内存 < 50 MB，空闲 CPU < 1%，Hook 端到端 P99 耗时 < 20 ms。
+1. **工程技术栈**：Tauri v2 (Rust) + 零异步运行时 `tracka-hook` 原生二进制 + React 19 / TypeScript / Tailwind CSS + SQLite (WAL, `rusqlite`) + `toml_edit` + `notify` + `windows` crate。
+2. **隐私与安全（Local-First & Zero-Override）**：数据 100% 本地存储，默认零外网请求；Hook 严格遵循分 Agent 只读契约，**绝不触碰或覆盖宿主 Agent 的权限审批决策**；敏感凭据自动脱敏。
+3. **性能红线**：常驻内存 `< 50 MB`，空闲 CPU `< 1%`，`tracka-hook` 端到端 P99 耗时 `< 20 ms`（硬超时 `25 ms` Fail-Open）。
 
 ---
 
-## 8. 分阶段研发路线图
+## 8. 交付节奏（架构一次到位，适配器分步合龙）
 
-```mermaid
-flowchart LR
-    M1["Phase 1: 技术验证 PoC (1周)"] --> M2["Phase 2: MVP 个人可用版 (2-3周)"]
-    M2 --> M3["Phase 3: v1.0 完整体验版 (2-3周)"]
-    M3 --> M4["Phase 4: v2.0 生态扩展"]
-```
-
-- **Phase 1 — 技术验证 PoC（1 周）**：
-  - 跑通极速 Hook Relay + 本地 Daemon 通信（验证 < 20ms 延迟与 Fail-Open 安全兜底）。
-  - 抽象统一 Adapter 接口，并在本机实测 **Antigravity + Claude Code + Cursor + Codex CLI + Gemini CLI** 的 Hook 事件与 JSONL 解析流转。
-  - 验证 Windows Win32 进程树回溯与 `SetForegroundWindow` 精准切窗。
-- **Phase 2 — MVP 个人可用版（2–3 周）**：
-  - 完成迷你置顶悬浮胶囊（默认）+ 会话上下文抽屉 + 系统托盘并存交互。
-  - 上线 100% 本地确定性上下文卡片（目标、步骤进度、改动文件、阻塞原因、手动备忘）。
-  - 上线焦点抑制通知 + 搁置超时再提醒 + 一键无损安装/卸载 5 大 Agent Hook 配置器。
-- **Phase 3 — v1.0 完整体验版（2–3 周）**：
-  - 扩展 OpenCode / Windsurf / Cline 等社区主流 Agent 适配器。
-  - 上线历史会话回溯、项目任务组聚合、Subagent 树状进度、勿扰规则与 macOS 适配。
-- **Phase 4 — v2.0 生态扩展**：
-  - 跨 Agent 上下文 Handoff 导出、效率统计洞察、开放自定义 Adapter 插件协议。
-
----
-
-## 9. 已确认核心决策清单（All Locked）
-
-- [x] **接入范围**：Antigravity + Claude Code + Cursor + Codex CLI + Gemini CLI 全部纳入首批核心，并设计通用 Adapter 架构兼容其他主流 Agent（OpenCode / Windsurf / Cline 等）。
-- [x] **视觉形态**：迷你置顶悬浮胶囊与系统托盘**并存**，默认显示迷你置顶悬浮胶囊（支持随时切换与全局快捷键展开抽屉）。
-- [x] **上下文策略**：采用 **100% 本地确定性结构化提取**（零外部 LLM 费用、零延迟、数据完全不出本机）。
-- [x] **技术栈选型**：采用 **方案 A — Tauri v2（Rust 后端 + 原生 Rust Hook Relay CLI）+ React/TypeScript/Tailwind CSS + SQLite (WAL)**。
-
----
-
-## 10. 下一步执行准备（Phase 1 PoC 启动清单）
-
-1. **环境初始化**：安装 Rust 工具链（`rustup`）与 Windows MSVC Build Tools（WebView2 若已预装则无需额外安装）。
-2. **建立工程骨架**：在选定目录初始化 Cargo Workspace（`crates/protocol`、`crates/pulse-hook`、`crates/core-daemon`、`src-tauri`）与 React/Vite 前端。
-3. **PoC 核心验收目标**：
-   - `pulse-hook.exe` 实测冷启动 + 上报延迟 < 20ms 且 Fail-Open 安全；
-   - 在本机真实捕获至少 2–3 个已安装 Agent（如 Antigravity / Cursor / Claude Code）的生命周期事件并驱动统一状态机；
-   - 跑通置顶不抢焦点的迷你悬浮胶囊 + 点击抽屉卡片精准聚焦 Windows 目标窗口。
+- **Phase 0（基建与极速通信底座）**：Cargo Workspace + Tauri v2 双窗骨架 + `127.0.0.1` 回环协议 + `<5ms` `tracka-hook` 验证。
+- **Phase 1（核心引擎 + 首批 3 类代表性 Agent 贯通）**：SQLite 状态机 + 上下文回退清洗 + Watchdog + **Claude Code / Antigravity / Cursor** 真实联调。
+- **Phase 2（双窗 HUD + Win32 复合切窗 + 焦点感知提醒闭环）**：达到个人日常全天候挂机自用标准。
+- **Phase 3（补齐 Codex CLI / Gemini CLI + WSL2 跨边界支持）**：完整兑现 MVP 5 大主力 Agent 跨环境一键接入。
+- **Phase 4（v1.0 历史回溯、任务组视图、开放社区 Adapter 与 macOS 适配）**。

@@ -1,0 +1,14 @@
+[package]
+name = "tracka-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tracka-hook"
+path = "src/main.rs"
+
+[dependencies]
+tracka-protocol = { path = "../tracka-protocol" }
+serde_json.workspace = true

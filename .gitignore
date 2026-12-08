@@ -2,6 +2,7 @@
 target/
 **/*.rs.bk
 Cargo.lock
+.cargo/config.toml
 
 # Note: uncomment Cargo.lock ignore removal once binary workspace is created if tracking lockfile
 

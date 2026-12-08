@@ -27,4 +27,6 @@ TrackA acts as your **passive external working memory and attention router**—w
 ## Documentation
 
 - [Feasibility & Technical Architecture](./docs/feasibility_and_architecture.md)
-- [Product Requirements Document (PRD)](./docs/PRD.md)
+- [Product Requirements Document (PRD v1.1)](./docs/PRD.md)
+- [PRD Adversarial Review (Red-Team Audit)](./docs/PRD_adversarial_review.md)
+- [Detailed Technical Construction Blueprint](./docs/technical_blueprint.md)

@@ -1,0 +1,11 @@
+[package]
+name = "tracka-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+tracka-protocol = { path = "../tracka-protocol" }
+serde.workspace = true
+thiserror.workspace = true
