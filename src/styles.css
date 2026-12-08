@@ -1,5 +1,240 @@
 @import "tailwindcss";
 
+/* ==========================================================================
+   TrackA Obsidian/Monochrome Instrument Design System (v2)
+   - Default Theme: Monochrome Stealth ("mono")
+   - Default Typography: Editorial Serif ("editorial")
+   - Invariant Semantic Signals: Blue = Running, Green = Completed, Amber = Wait, Crimson = Error
+   - Strict Zero-Emoji Policy; Explicit Hex/Oklab tokens (NEVER oklch neutral mixes)
+   ========================================================================== */
+
+:root {
+  /* Native intrinsic-size transitions for <details> / collapsible disclosures */
+  interpolate-size: allow-keywords;
+  /* Disable default full-root snapshot so view transitions animate only tracked rows */
+  view-transition-name: none;
+
+  /* Default Font: Editorial Serif (Georgia + Noto Serif SC + Consolas) */
+  --font-ui: "Georgia", "Noto Serif SC", "Songti SC", "STSong", serif;
+  --font-mono: "Cascadia Code", "Consolas", "SF Mono", ui-monospace, monospace;
+  --ui-tracking: 0.015em;
+
+  /* Calibrated damped-spring curve for pill morphing (transform/size only, never opacity) */
+  --ease-pill-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-pill-linear: linear(
+    0, 0.014 1.6%, 0.058 3.4%, 0.215 7.4%, 0.562 14.8%,
+    0.834 22.8%, 0.968 31.2%, 1.018 40.5%, 1.022 48.2%,
+    1.006 62.5%, 0.999 78.4%, 1
+  );
+
+  /* Default Theme: Monochrome Stealth ("mono") */
+  --shell: rgba(17, 17, 19, 0.96);
+  --shell-solid: #111113;
+  --shell-pill: rgba(17, 17, 19, 0.94);
+  --shell-pill-calm: rgba(17, 17, 19, 0.46);
+  --well: #18181b;
+  --hover: #222226;
+  --hairline: rgba(255, 255, 255, 0.09);
+  --rim: rgba(255, 255, 255, 0.19);
+  --ink: #f4f4f5;
+  --ink-2: #a1a1aa;
+  --ink-3: #6c6c75;
+  --accent: #e4e4e7;
+  --accent-soft: rgba(255, 255, 255, 0.09);
+  --accent-border: rgba(255, 255, 255, 0.28);
+  --scroll-thumb: rgba(255, 255, 255, 0.24);
+  --scroll-shadow: rgba(0, 0, 0, 0.42);
+  --drawer-shadow: 0 20px 48px rgba(0, 0, 0, 0.58);
+  --pill-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+
+  /* Semantic Status Colors (Dark Invariants) */
+  --st-running: #38bdf8;
+  --st-running-soft: rgba(56, 189, 248, 0.14);
+  --st-running-border: rgba(56, 189, 248, 0.36);
+  --st-done: #3da678;
+  --st-done-soft: rgba(61, 166, 120, 0.14);
+  --st-done-border: rgba(61, 166, 120, 0.36);
+  --st-wait: #e5a93c;
+  --st-wait-soft: rgba(229, 169, 60, 0.13);
+  --st-wait-border: rgba(229, 169, 60, 0.46);
+  --st-error: #e05a6d;
+  --st-error-soft: rgba(224, 90, 109, 0.14);
+  --st-error-border: rgba(224, 90, 109, 0.5);
+  --st-idle: #71717a;
+
+  /* Adaptive monochrome brand logo tones */
+  --logo-mono: #f4f4f5;
+  --logo-mono-mid: rgba(244, 244, 245, 0.58);
+  --logo-mono-dim: rgba(244, 244, 245, 0.28);
+
+  color-scheme: dark;
+}
+
+/* ---------- 5 Additional Theme Presets ---------- */
+
+[data-theme="obsidian"] {
+  --shell: rgba(13, 15, 18, 0.96);
+  --shell-solid: #0d0f12;
+  --shell-pill: rgba(13, 15, 18, 0.94);
+  --shell-pill-calm: rgba(13, 15, 18, 0.44);
+  --well: #14171c;
+  --hover: #1b1f26;
+  --hairline: rgba(255, 255, 255, 0.08);
+  --rim: rgba(255, 255, 255, 0.16);
+  --ink: #f2f4f7;
+  --ink-2: #8b949e;
+  --ink-3: #636c7a;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.13);
+  --accent-border: rgba(56, 189, 248, 0.36);
+  --scroll-thumb: rgba(148, 163, 184, 0.28);
+  color-scheme: dark;
+}
+
+[data-theme="graphite"] {
+  --shell: rgba(10, 12, 15, 0.96);
+  --shell-solid: #0a0c0f;
+  --shell-pill: rgba(10, 12, 15, 0.94);
+  --shell-pill-calm: rgba(10, 12, 15, 0.44);
+  --well: #12151a;
+  --hover: #191d24;
+  --hairline: rgba(255, 255, 255, 0.075);
+  --rim: rgba(255, 255, 255, 0.15);
+  --ink: #eef2f6;
+  --ink-2: #8792a2;
+  --ink-3: #5d6878;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.15);
+  --accent-border: rgba(59, 130, 246, 0.4);
+  --st-running: #3b82f6;
+  --st-running-soft: rgba(59, 130, 246, 0.15);
+  --st-running-border: rgba(59, 130, 246, 0.4);
+  --scroll-thumb: rgba(148, 163, 184, 0.26);
+  color-scheme: dark;
+}
+
+[data-theme="titanium"] {
+  --shell: rgba(20, 19, 18, 0.96);
+  --shell-solid: #141312;
+  --shell-pill: rgba(20, 19, 18, 0.94);
+  --shell-pill-calm: rgba(20, 19, 18, 0.46);
+  --well: #1c1a18;
+  --hover: #24211e;
+  --hairline: rgba(255, 245, 232, 0.085);
+  --rim: rgba(255, 245, 232, 0.17);
+  --ink: #edeae4;
+  --ink-2: #9c958b;
+  --ink-3: #706a62;
+  --accent: #d9b99b;
+  --accent-soft: rgba(217, 185, 155, 0.13);
+  --accent-border: rgba(217, 185, 155, 0.36);
+  --logo-mono: #edeae4;
+  --logo-mono-mid: rgba(237, 234, 228, 0.56);
+  --logo-mono-dim: rgba(237, 234, 228, 0.28);
+  --scroll-thumb: rgba(237, 234, 228, 0.24);
+  color-scheme: dark;
+}
+
+[data-theme="nord"] {
+  --shell: rgba(11, 18, 31, 0.96);
+  --shell-solid: #0b121f;
+  --shell-pill: rgba(11, 18, 31, 0.94);
+  --shell-pill-calm: rgba(11, 18, 31, 0.46);
+  --well: #121c2e;
+  --hover: #1a273f;
+  --hairline: rgba(148, 197, 255, 0.11);
+  --rim: rgba(148, 197, 255, 0.22);
+  --ink: #edf3fc;
+  --ink-2: #8fa4c2;
+  --ink-3: #637a9c;
+  --accent: #22d3ee;
+  --accent-soft: rgba(34, 211, 238, 0.13);
+  --accent-border: rgba(34, 211, 238, 0.38);
+  --scroll-thumb: rgba(148, 197, 255, 0.28);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --shell: rgba(255, 255, 255, 0.97);
+  --shell-solid: #ffffff;
+  --shell-pill: rgba(255, 255, 255, 0.95);
+  --shell-pill-calm: rgba(255, 255, 255, 0.58);
+  --well: #f6f8fb;
+  --hover: #edf1f6;
+  --hairline: #dfe5ee;
+  --rim: #c7d1df;
+  --ink: #0f172a;
+  --ink-2: #4b596e;
+  --ink-3: #7c899c;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-border: rgba(37, 99, 235, 0.32);
+  --scroll-thumb: rgba(15, 23, 42, 0.28);
+  --scroll-shadow: rgba(15, 23, 42, 0.12);
+  --drawer-shadow: 0 18px 46px rgba(15, 23, 42, 0.15), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --pill-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+
+  --st-running: #2563eb;
+  --st-running-soft: rgba(37, 99, 235, 0.1);
+  --st-running-border: rgba(37, 99, 235, 0.34);
+  --st-done: #16a34a;
+  --st-done-soft: rgba(22, 163, 74, 0.11);
+  --st-done-border: rgba(22, 163, 74, 0.34);
+  --st-wait: #d97706;
+  --st-wait-soft: rgba(217, 119, 6, 0.11);
+  --st-wait-border: rgba(217, 119, 6, 0.42);
+  --st-error: #dc2626;
+  --st-error-soft: rgba(220, 38, 38, 0.1);
+  --st-error-border: rgba(220, 38, 38, 0.42);
+  --st-idle: #64748b;
+
+  --logo-mono: #111827;
+  --logo-mono-mid: rgba(17, 24, 39, 0.56);
+  --logo-mono-dim: rgba(17, 24, 39, 0.25);
+
+  color-scheme: light;
+}
+
+/* ---------- 6 Local CJK + Latin + Mono Typography Presets ---------- */
+
+[data-font="editorial"] {
+  --font-ui: "Georgia", "Noto Serif SC", "Songti SC", "STSong", serif;
+  --font-mono: "Cascadia Code", "Consolas", "SF Mono", ui-monospace, monospace;
+  --ui-tracking: 0.015em;
+}
+
+[data-font="modern"] {
+  --font-ui: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "Cascadia Code", "SF Mono", "Consolas", monospace;
+  --ui-tracking: -0.01em;
+}
+
+[data-font="industrial"] {
+  --font-ui: "Bahnschrift", "DIN Alternate", "DengXian", "等线", "Hiragino Sans GB", sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", monospace;
+  --ui-tracking: 0.02em;
+}
+
+[data-font="terminal"] {
+  --font-ui: "Cascadia Code", "SF Mono", "Ubuntu Mono", "STXihei", "华文细黑", "DengXian", monospace;
+  --font-mono: "Cascadia Code", "Ubuntu Mono", "SF Mono", monospace;
+  --ui-tracking: 0.01em;
+}
+
+[data-font="cyber"] {
+  --font-ui: "Ubuntu Mono", "SF Mono", "Microsoft JhengHei UI", "PingFang TC", sans-serif;
+  --font-mono: "Ubuntu Mono", "SF Mono", "Consolas", monospace;
+  --ui-tracking: 0.015em;
+}
+
+[data-font="native"] {
+  --font-ui: "Segoe UI Variable", -apple-system, "SF Pro Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  --font-mono: "Consolas", "SF Mono", ui-monospace, monospace;
+  --ui-tracking: 0em;
+}
+
+/* ---------- Base Shell ---------- */
+
 html,
 body,
 #root {
@@ -8,4 +243,245 @@ body,
   width: 100%;
   height: 100%;
   background: transparent;
+  font-family: var(--font-ui);
+  letter-spacing: var(--ui-tracking);
+  color: var(--ink);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+/* ---------- LED Status Micro-Indicators (Motion Opt-In) ---------- */
+
+@keyframes tracka-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+
+@keyframes tracka-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
+.led-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.led-running { background: var(--st-running); }
+.led-done    { background: var(--st-done); }
+.led-wait    { background: var(--st-wait); }
+.led-error   { background: var(--st-error); }
+.led-idle    { background: var(--st-idle); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .led-running { animation: tracka-breathe 3.2s ease-in-out infinite; }
+  .led-wait    { animation: tracka-pulse 2.0s ease-in-out infinite; }
+  .led-error   { animation: tracka-pulse 1.7s ease-in-out infinite; }
+}
+
+/* ---------- Dynamic Morphing Floating Pill (Physics linear() Easing) ---------- */
+
+.pill-shell {
+  transition:
+    opacity 180ms ease-out,
+    background-color 180ms ease-out,
+    border-color 180ms ease-out,
+    transform 260ms var(--ease-pill-spring);
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  .pill-shell {
+    transition:
+      opacity 180ms ease-out,
+      background-color 180ms ease-out,
+      border-color 180ms ease-out,
+      transform 320ms var(--ease-pill-linear);
+  }
+}
+
+.pill-calm {
+  background: var(--shell-pill-calm);
+  border: 1px solid var(--hairline);
+  opacity: 0.48;
+}
+
+.pill-calm:hover,
+.pill-calm:focus-within {
+  background: var(--shell-pill);
+  border-color: var(--rim);
+  opacity: 0.96;
+}
+
+.pill-alert {
+  background: var(--shell-pill);
+  opacity: 0.96;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill-shell {
+    transition: opacity 120ms ease-out, background-color 120ms ease-out, border-color 120ms ease-out;
+  }
+}
+
+/* ---------- Native <details> Accordion Smooth Intrinsic-Size Reveal ---------- */
+
+details.session-details > summary {
+  list-style: none;
+}
+
+details.session-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.session-details::details-content {
+  overflow: clip;
+  contain: layout;
+}
+
+details.session-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.session-details::details-content {
+    transition:
+      block-size 190ms ease-out,
+      content-visibility 190ms allow-discrete;
+  }
+}
+
+/* ---------- View Transitions for Priority Session Bubbling ---------- */
+
+.session-vt-row {
+  view-transition-class: session-row;
+}
+
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-group(.session-row) {
+  animation-duration: 210ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/* ---------- Thin Scrollbars + Zero-JS Scroll Affordance Shadows ---------- */
+
+.hud-scroller {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scroll-thumb) transparent;
+  container-type: scroll-state;
+}
+
+/* Legacy WebKit fallback without interfering with standard scrollbar-color */
+@supports not (scrollbar-color: auto) {
+  .hud-scroller {
+    scrollbar-width: auto;
+  }
+  .hud-scroller::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .hud-scroller::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .hud-scroller::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 9999px;
+  }
+}
+
+.hud-scroller::before,
+.hud-scroller::after {
+  content: "";
+  display: block;
+  position: sticky;
+  block-size: 14px;
+  z-index: 5;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.hud-scroller::before {
+  inset-block-start: 0;
+  margin-block-end: -14px;
+  background: radial-gradient(farthest-side at 50% 0%, var(--scroll-shadow), transparent);
+}
+
+.hud-scroller::after {
+  inset-block-end: 0;
+  margin-block-start: -14px;
+  background: radial-gradient(farthest-side at 50% 100%, var(--scroll-shadow), transparent);
+}
+
+@container scroll-state(scrollable: block-start) {
+  .hud-scroller::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: block-end) {
+  .hud-scroller::after {
+    opacity: 1;
+  }
+}
+
+@supports not (container-type: scroll-state) {
+  @supports (animation-timeline: scroll()) {
+    .hud-scroller::before,
+    .hud-scroller::after {
+      animation: tracka-show-shadow linear both;
+      animation-timeline: scroll();
+    }
+    .hud-scroller::before {
+      animation-range: 0 24px;
+    }
+    .hud-scroller::after {
+      animation-direction: reverse;
+      animation-range: calc(100% - 24px) 100%;
+    }
+  }
+}
+
+@keyframes tracka-show-shadow {
+  to { opacity: 1; }
+}
+
+/* ---------- 30-Day History Below-the-Fold Deferred Rendering ---------- */
+
+.history-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 64px;
+}
+
+/* ---------- Windows Forced Colors (High Contrast) Safeguard ---------- */
+
+@media (forced-colors: active) {
+  .hud-shell,
+  .pill-shell,
+  .hud-well {
+    border: 1px solid CanvasText !important;
+    box-shadow: none !important;
+  }
+  .led-dot {
+    border: 1px solid CanvasText;
+    forced-color-adjust: none;
+  }
 }

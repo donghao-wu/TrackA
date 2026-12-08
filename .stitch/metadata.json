@@ -1,0 +1,72 @@
+{
+  "projectId": "2412295791495835979",
+  "title": "TrackA Desktop HUD",
+  "screens": [
+    {
+      "screenId": "631f3a0b3a31481383aafe033cf260d7",
+      "title": "TrackA Desktop HUD Presentation (Base Obsidian)",
+      "deviceType": "DESKTOP",
+      "localHtml": ".stitch/designs/01_hud_presentation.html",
+      "localScreenshot": ".stitch/designs/01_hud_presentation.png"
+    },
+    {
+      "screenId": "ef7718fe542744ca88693070311802c2",
+      "title": "TrackA 工作区分组抽屉与全屏视频悬浮胶囊对比",
+      "deviceType": "DESKTOP",
+      "localHtml": ".stitch/designs/02_grouped_and_fullscreen.html",
+      "localScreenshot": ".stitch/designs/02_grouped_and_fullscreen.png"
+    },
+    {
+      "screenId": "90b010c77aa245b1abef2bb7afd1ba8d",
+      "title": "TrackA 历史与接入抽屉双栏展示",
+      "deviceType": "DESKTOP",
+      "localHtml": ".stitch/designs/03_history_and_integrations.html",
+      "localScreenshot": ".stitch/designs/03_history_and_integrations.png"
+    },
+    {
+      "screenId": "88e337cc69304ed0ae3bdcefe7c5e132",
+      "title": "TrackA HUD — Industrial Graphite + IBM Plex",
+      "deviceType": "DESKTOP",
+      "variantOf": "631f3a0b3a31481383aafe033cf260d7",
+      "localHtml": ".stitch/designs/v1_industrial_graphite_ibm_plex.html",
+      "localScreenshot": ".stitch/designs/v1_industrial_graphite_ibm_plex.png"
+    },
+    {
+      "screenId": "28eaca728e9e465897502fa0575f892f",
+      "title": "TrackA HUD — Warm Titanium Carbon + Inter",
+      "deviceType": "DESKTOP",
+      "variantOf": "631f3a0b3a31481383aafe033cf260d7",
+      "localHtml": ".stitch/designs/v2_warm_titanium_inter.html",
+      "localScreenshot": ".stitch/designs/v2_warm_titanium_inter.png"
+    },
+    {
+      "screenId": "804c338d36804f16bd297d51397a30c5",
+      "title": "TrackA HUD — Midnight Nord Slate + Space Grotesk",
+      "deviceType": "DESKTOP",
+      "variantOf": "631f3a0b3a31481383aafe033cf260d7",
+      "localHtml": ".stitch/designs/v3_midnight_nord_space_grotesk.html",
+      "localScreenshot": ".stitch/designs/v3_midnight_nord_space_grotesk.png"
+    },
+    {
+      "screenId": "2cff789fe6404dd787f5de35c755bc5b",
+      "title": "TrackA HUD — Alabaster Precision Light + Plus Jakarta Sans",
+      "deviceType": "DESKTOP",
+      "variantOf": "631f3a0b3a31481383aafe033cf260d7",
+      "localHtml": ".stitch/designs/v4_alabaster_light_jakarta.html",
+      "localScreenshot": ".stitch/designs/v4_alabaster_light_jakarta.png"
+    }
+  ],
+  "designSystem": {
+    "assetId": "15797047605461134761",
+    "displayName": "TrackA Obsidian Instrument",
+    "statusSemantics": {
+      "running": "#38BDF8",
+      "completed": "#3DA678",
+      "waiting": "#E5A93C",
+      "error": "#E05A6D",
+      "idle": "#64748B"
+    },
+    "themes": ["obsidian", "graphite", "titanium", "nord", "mono", "light"],
+    "fonts": ["geist", "ibm-plex", "inter", "space", "system"]
+  }
+}

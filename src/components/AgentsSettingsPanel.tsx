@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  FONT_PRESETS,
+  THEME_PRESETS,
+  sanitizeFontPreset,
+  sanitizeTheme,
+} from "../theme";
+import {
   agentKey,
   formatAgentLabel,
   type AppSettings,
@@ -9,6 +15,7 @@ import {
   type HookBackupRecord,
   type IngestStatsSnapshot,
 } from "../types";
+import { AgentLogo, RefreshIcon } from "./Icons";
 
 function envParam(env: DetectReport["environment"]): string | null {
   if (env.type === "wsl" && env.distro) {
@@ -19,6 +26,39 @@ function envParam(env: DetectReport["environment"]): string | null {
 
 function reportRowKey(rep: DetectReport): string {
   return `${agentKey(rep.agent)}@${envParam(rep.environment) ?? "native"}`;
+}
+
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => onChange(!checked)}
+      className="relative h-4.5 w-8 shrink-0 cursor-pointer rounded-full transition-colors"
+      style={{
+        background: checked ? "var(--st-running)" : "var(--hover)",
+        border: `1px solid ${checked ? "var(--st-running-border)" : "var(--hairline)"}`,
+      }}
+    >
+      <span
+        className="block h-3 w-3 rounded-full transition-transform duration-150"
+        style={{
+          background: "#ffffff",
+          transform: checked ? "translateX(15px)" : "translateX(2px)",
+        }}
+      />
+    </button>
+  );
 }
 
 export function AgentsSettingsPanel({
@@ -37,6 +77,9 @@ export function AgentsSettingsPanel({
   const [busyRow, setBusyRow] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const activeTheme = sanitizeTheme(settings.theme);
+  const activeFont = sanitizeFontPreset(settings.font_preset);
+
   const refresh = async () => {
     try {
       const [detected, bks, prs, dirPath] = await Promise.all([
@@ -50,7 +93,7 @@ export function AgentsSettingsPanel({
       setPresets(prs);
       setAdaptersDir(dirPath);
     } catch (err) {
-      setNotice(`扫描 Agent 状态失败: ${String(err)}`);
+      setNotice(`扫描失败: ${String(err)}`);
     }
   };
 
@@ -62,7 +105,6 @@ export function AgentsSettingsPanel({
     const key = agentKey(rep.agent);
     const env = envParam(rep.environment);
     const rowId = reportRowKey(rep);
-    const envTag = env ? ` [${env.toUpperCase()}]` : "";
     setBusyRow(rowId);
     setNotice(null);
     try {
@@ -71,15 +113,13 @@ export function AgentsSettingsPanel({
           agent: key,
           env,
         });
-        setNotice(`已无痕卸载 ${formatAgentLabel(rep.agent)}${envTag} Hooks`);
+        setNotice(`已卸载 ${formatAgentLabel(rep.agent)}`);
       } else {
         await invoke<DetectReport>("cmd_install_agent_hooks", {
           agent: key,
           env,
         });
-        setNotice(
-          `已无损接入 ${formatAgentLabel(rep.agent)}${envTag} Hooks（原配置已备份）`,
-        );
+        setNotice(`已接入 ${formatAgentLabel(rep.agent)}`);
       }
       await refresh();
     } catch (err) {
@@ -90,11 +130,16 @@ export function AgentsSettingsPanel({
   };
 
   const updateSetting = async (patch: Partial<AppSettings>) => {
-    const next = { ...settings, ...patch };
-    const saved = await invoke<AppSettings>("cmd_update_settings", {
-      settings: next,
-    });
-    onSettingsChange(saved);
+    const next: AppSettings = { ...settings, ...patch };
+    onSettingsChange(next);
+    try {
+      const saved = await invoke<AppSettings>("cmd_update_settings", {
+        settings: next,
+      });
+      onSettingsChange(saved);
+    } catch (err) {
+      setNotice(`保存设置失败: ${String(err)}`);
+    }
   };
 
   const handleToggleCommunityPreset = async (preset: CommunityPresetStatus) => {
@@ -104,14 +149,12 @@ export function AgentsSettingsPanel({
     try {
       if (preset.enabled) {
         await invoke("cmd_remove_custom_adapter", { adapterId: preset.id });
-        setNotice(`已移除扩展 ${preset.display_name}（并已清理其 Hooks）`);
+        setNotice(`已停用 ${preset.display_name}`);
       } else {
         await invoke<DetectReport>("cmd_enable_community_preset", {
           presetId: preset.id,
         });
-        setNotice(
-          `已启用 ${preset.display_name} 扩展，可在上方「本机 Agent」中一键接入`,
-        );
+        setNotice(`已启用 ${preset.display_name}`);
       }
       await refresh();
     } catch (err) {
@@ -126,7 +169,7 @@ export function AgentsSettingsPanel({
     try {
       const count = await invoke<number>("cmd_reload_custom_adapters");
       await refresh();
-      setNotice(`已热重载自定义 Adapter 目录（共加载 ${count} 个 JSON 规范）`);
+      setNotice(`已重载 ${count} 个 JSON 扩展`);
     } catch (err) {
       setNotice(`重载失败: ${String(err)}`);
     } finally {
@@ -140,39 +183,44 @@ export function AgentsSettingsPanel({
   const renderAgentRow = (rep: DetectReport) => {
     const rowId = reportRowKey(rep);
     const busy = busyRow === rowId;
-    const isWsl = rep.environment.type === "wsl";
     return (
       <div
         key={rowId}
-        className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-2"
+        className="flex items-center justify-between gap-2 py-2"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
       >
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="font-semibold text-slate-100">
-              {formatAgentLabel(rep.agent)}
-            </span>
-            {isWsl && (
-              <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9px] text-indigo-300">
-                WSL:{rep.environment.distro || "Linux"}
-              </span>
-            )}
-            <span
-              className={`rounded px-1.5 py-0.5 text-[9px] ${
-                rep.installed
-                  ? "bg-emerald-500/15 text-emerald-300"
-                  : "bg-slate-700/60 text-slate-400"
-              }`}
-            >
-              {rep.installed ? "已检测到" : "未检测到目录"}
-            </span>
-          </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <AgentLogo agent={rep.agent} size={15} />
+          <span
+            className="shrink-0 text-[12px] font-medium"
+            style={{ color: "var(--ink)" }}
+          >
+            {formatAgentLabel(rep.agent)}
+          </span>
+          <span
+            className={`led-dot ${
+              rep.hooks_configured
+                ? "led-running"
+                : rep.installed
+                  ? "led-done"
+                  : "led-idle"
+            }`}
+            title={
+              rep.hooks_configured
+                ? "已接入"
+                : rep.installed
+                  ? "已检测到"
+                  : "未检测到目录"
+            }
+          />
           {rep.config_path && (
-            <p
-              className="mt-0.5 truncate font-mono text-[10px] text-slate-500"
+            <span
+              className="font-mono-tabular min-w-0 truncate text-[10.5px]"
+              style={{ color: "var(--ink-3)" }}
               title={rep.config_path}
             >
               {rep.config_path}
-            </p>
+            </span>
           )}
         </div>
 
@@ -180,205 +228,291 @@ export function AgentsSettingsPanel({
           type="button"
           disabled={busy}
           onClick={() => void handleToggleAgent(rep)}
-          className={`shrink-0 cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+          className="h-6 shrink-0 cursor-pointer rounded px-2.5 text-[11px] transition-colors disabled:opacity-50"
+          style={
             rep.hooks_configured
-              ? "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
-              : "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-          }`}
+              ? {
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-2)",
+                }
+              : {
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--accent-border)",
+                  color: "var(--accent)",
+                }
+          }
         >
-          {busy ? "处理中..." : rep.hooks_configured ? "无痕卸载" : "一键接入"}
+          {busy ? "..." : rep.hooks_configured ? "卸载" : "接入"}
         </button>
       </div>
     );
   };
 
   return (
-    <div className="space-y-3 text-xs">
-      {/* One-Click Native Agent Hooks (All 5 Core Agents) */}
-      <section className="rounded-xl border border-slate-800 bg-slate-800/40 p-3">
+    <div className="text-[12px]">
+      {notice && (
+        <div
+          className="px-3.5 py-1.5 text-[11px]"
+          style={{
+            background: "var(--well)",
+            borderBottom: "1px solid var(--hairline)",
+            color: "var(--st-done)",
+          }}
+        >
+          {notice}
+        </div>
+      )}
+
+      {/* Compact Appearance Picker (6 Themes x 6 Local CJK/Latin Fonts) */}
+      <section
+        className="space-y-2.5 px-3.5 py-3"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-slate-200">
-            本机 Agent 一键无损接入
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            外观与字体
+          </h2>
+          <span
+            className="font-mono-tabular text-[10px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            双窗实时同步
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+            配色
+          </span>
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {THEME_PRESETS.map((t) => {
+              const selected = activeTheme === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => void updateSetting({ theme: t.id })}
+                  className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded px-2 text-[11px] transition-colors"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                  }}
+                  title={t.label}
+                >
+                  <span
+                    className="inline-block h-2.5 w-2.5 rounded-full"
+                    style={{
+                      background: `linear-gradient(135deg, ${t.swatchBg} 50%, ${t.swatchAccent} 50%)`,
+                      border: "1px solid rgba(128,128,128,0.4)",
+                    }}
+                  />
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+            字体
+          </span>
+          <div className="flex flex-wrap justify-end gap-1">
+            {FONT_PRESETS.map((f) => {
+              const selected = activeFont === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => void updateSetting({ font_preset: f.id })}
+                  className="h-6 cursor-pointer rounded px-2 text-[11px] transition-colors"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                    fontWeight: selected ? 600 : 400,
+                  }}
+                  title={f.hint}
+                >
+                  {f.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Native Agents */}
+      <section
+        className="px-3.5 py-2.5"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="mb-1 flex items-center justify-between">
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            本机 Agent
           </h2>
           <button
             type="button"
             onClick={() => void refresh()}
-            className="cursor-pointer rounded px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
+            className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)]"
+            style={{ color: "var(--ink-3)" }}
+            title="重新扫描"
+            aria-label="重新扫描本机 Agent"
           >
-            重新扫描
+            <RefreshIcon size={12} />
           </button>
         </div>
 
-        {notice && (
-          <p className="mt-2 rounded-lg bg-slate-900/90 px-2.5 py-1.5 text-[11px] text-emerald-300">
-            {notice}
-          </p>
-        )}
-
-        <div className="mt-2.5 space-y-2">
+        <div className="[&>div:last-child]:border-b-0">
           {nativeAgents.map(renderAgentRow)}
         </div>
       </section>
 
-      {/* Cross-Subsystem WSL2 Agents */}
+      {/* WSL2 Agents (Shown when detected) */}
       {wslAgents.length > 0 && (
-        <section className="rounded-xl border border-indigo-500/25 bg-indigo-950/15 p-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-indigo-200">
-              WSL2 跨子系统一键接入
+        <section
+          className="px-3.5 py-2.5"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <div className="mb-1 flex items-center justify-between">
+            <h2
+              className="text-[11px] font-medium tracking-wide"
+              style={{ color: "var(--ink-3)" }}
+            >
+              WSL2 · {wslAgents[0].environment.distro || "Linux"}
             </h2>
-            <span className="text-[10px] text-indigo-300/70">
-              WSL Interop 直连零防火墙
+            <span
+              className="font-mono-tabular text-[10px]"
+              style={{ color: "var(--ink-3)" }}
+            >
+              Interop
             </span>
           </div>
-          <div className="mt-2.5 space-y-2">
+          <div className="[&>div:last-child]:border-b-0">
             {wslAgents.map(renderAgentRow)}
           </div>
         </section>
       )}
 
-      {/* Open Community Declarative Adapter Extensions */}
-      <section className="space-y-2 rounded-xl border border-slate-800 bg-slate-800/40 p-3">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-xs font-semibold text-slate-200">
-              开放社区 Adapter 扩展 (Declarative JSON)
-            </h2>
-            <p className="text-[10px] text-slate-500">
-              无需重新编译客户端，启用预设或将自定义 JSON 放入扩展目录即可接入新工具
-            </p>
-          </div>
+      {/* Community JSON Extensions (Compact 2x2 Grid) */}
+      <section
+        className="space-y-2 px-3.5 py-2.5"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center justify-between">
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            社区扩展 JSON
+          </h2>
           <button
             type="button"
             disabled={busyRow === "reload_custom"}
             onClick={() => void handleReloadCustomAdapters()}
-            className="shrink-0 cursor-pointer rounded bg-slate-900/90 px-2 py-1 text-[10px] text-slate-300 transition hover:bg-slate-700/70 disabled:opacity-50"
+            className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-40"
+            style={{ color: "var(--ink-3)" }}
+            title={adaptersDir ? `热重载 ${adaptersDir}/*.json` : "热重载自定义扩展"}
+            aria-label="热重载 JSON 扩展"
           >
-            {busyRow === "reload_custom" ? "重载中..." : "热重载 JSON"}
+            <RefreshIcon size={12} />
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5 pt-1">
+        <div className="grid grid-cols-2 gap-1.5">
           {presets.map((p) => {
             const busy = busyRow === `preset:${p.id}`;
             return (
               <div
                 key={p.id}
-                className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5"
+                className="flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                }}
               >
-                <div className="min-w-0">
-                  <div className="truncate text-[11px] font-medium text-slate-200">
-                    {p.display_name}
-                  </div>
-                  <div
-                    className="truncate font-mono text-[9px] text-slate-500"
-                    title={p.config_path}
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <AgentLogo agent={p.id} size={14} />
+                  <span
+                    className="truncate text-[11.5px]"
+                    style={{ color: "var(--ink)" }}
+                    title={`~/${p.config_path}`}
                   >
-                    ~/{p.config_path}
-                  </div>
+                    {p.display_name}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleToggleCommunityPreset(p)}
-                  className={`shrink-0 cursor-pointer rounded px-2 py-0.5 text-[10px] font-semibold transition disabled:opacity-50 ${
-                    p.enabled
-                      ? "bg-slate-700/80 text-slate-300 hover:bg-rose-500/20 hover:text-rose-300"
-                      : "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
-                  }`}
-                >
-                  {busy ? "..." : p.enabled ? "移除" : "启用"}
-                </button>
+                <ToggleSwitch
+                  checked={p.enabled}
+                  onChange={() => {
+                    if (!busy) void handleToggleCommunityPreset(p);
+                  }}
+                  label={`切换 ${p.display_name}`}
+                />
               </div>
             );
           })}
         </div>
-
-        {adaptersDir && (
-          <p
-            className="truncate font-mono text-[9px] text-slate-500"
-            title={adaptersDir}
-          >
-            自定义目录: {adaptersDir}/*.json
-          </p>
-        )}
       </section>
 
-      {/* Notification & Focus Settings */}
-      <section className="space-y-2 rounded-xl border border-slate-800 bg-slate-800/40 p-3">
-        <h2 className="text-xs font-semibold text-slate-200">
-          提醒与防打扰策略
+      {/* Minimalist Single-Line Preferences */}
+      <section className="px-3.5 py-2.5">
+        <h2
+          className="mb-1 text-[11px] font-medium tracking-wide"
+          style={{ color: "var(--ink-3)" }}
+        >
+          偏好设置
         </h2>
 
-        <label className="flex cursor-pointer items-center justify-between py-1">
-          <div>
-            <div className="font-medium text-slate-200">全局勿扰模式 (DND)</div>
-            <div className="text-[10px] text-slate-500">
-              暂停所有桌面通知弹窗，仅在胶囊静默更新计数
-            </div>
-          </div>
-          <input
-            type="checkbox"
+        <div
+          className="flex items-center justify-between py-2"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <span style={{ color: "var(--ink)" }}>全局勿扰</span>
+          <ToggleSwitch
             checked={settings.dnd}
-            onChange={(e) => void updateSetting({ dnd: e.target.checked })}
-            className="h-4 w-4 accent-emerald-400"
+            onChange={(v) => void updateSetting({ dnd: v })}
+            label="全局勿扰"
           />
-        </label>
+        </div>
 
-        <label className="flex cursor-pointer items-center justify-between border-t border-slate-800/80 pt-2">
-          <div>
-            <div className="font-medium text-slate-200">任务完成时提醒</div>
-            <div className="text-[10px] text-slate-500">
-              仅当轮次耗时 ≥ 8 秒且不在目标窗口前景时触发
-            </div>
-          </div>
-          <input
-            type="checkbox"
+        <div
+          className="flex items-center justify-between py-2"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <span style={{ color: "var(--ink)" }}>完成提醒</span>
+          <ToggleSwitch
             checked={settings.notify_on_completed}
-            onChange={(e) =>
-              void updateSetting({ notify_on_completed: e.target.checked })
-            }
-            className="h-4 w-4 accent-emerald-400"
+            onChange={(v) => void updateSetting({ notify_on_completed: v })}
+            label="完成提醒"
           />
-        </label>
+        </div>
 
-        <label className="flex cursor-pointer items-center justify-between border-t border-slate-800/80 pt-2">
-          <div>
-            <div className="font-medium text-slate-200">全屏视频/游戏时自动隐藏胶囊</div>
-            <div className="text-[10px] text-slate-500">
-              默认关闭：胶囊以无焦点置顶方式浮于视频角落提醒且不弹出任务栏
-            </div>
-          </div>
-          <input
-            type="checkbox"
+        <div className="flex items-center justify-between py-2">
+          <span style={{ color: "var(--ink)" }}>全屏隐藏胶囊</span>
+          <ToggleSwitch
             checked={settings.hide_pill_in_fullscreen}
-            onChange={(e) =>
-              void updateSetting({ hide_pill_in_fullscreen: e.target.checked })
-            }
-            className="h-4 w-4 accent-emerald-400"
+            onChange={(v) => void updateSetting({ hide_pill_in_fullscreen: v })}
+            label="全屏隐藏胶囊"
           />
-        </label>
-      </section>
+        </div>
 
-      {/* Runtime Info & Backup Summary */}
-      <section className="rounded-xl border border-slate-800 bg-slate-800/30 p-3 text-[10px] text-slate-400">
-        <div className="flex items-center justify-between">
-          <span>全局唤出热键</span>
-          <kbd className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-slate-200">
-            Alt + Shift + A
-          </kbd>
-        </div>
-        <div className="mt-1.5 flex items-center justify-between">
-          <span>本地回环引擎</span>
-          <span className="font-mono text-slate-300">
-            {stats
-              ? `${stats.host}:${stats.port} (PID ${stats.daemon_pid})`
-              : "初始化中"}
-          </span>
-        </div>
-        <div className="mt-1.5 flex items-center justify-between">
-          <span>配置安全备份数</span>
-          <span className="font-mono text-slate-300">{backups.length} 份</span>
+        <div
+          className="font-mono-tabular mt-1 flex items-center justify-between pt-2 text-[10px]"
+          style={{
+            borderTop: "1px solid var(--hairline)",
+            color: "var(--ink-3)",
+          }}
+        >
+          <span>{stats ? `PID ${stats.daemon_pid}` : "引擎初始化中"}</span>
+          <span>{backups.length} backups</span>
         </div>
       </section>
     </div>

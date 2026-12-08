@@ -40,10 +40,41 @@ pub struct AppSettings {
     pub pill_x: Option<i32>,
     #[serde(default)]
     pub pill_y: Option<i32>,
+    /// Visual theme preset ("mono" default, plus "obsidian", "graphite", "titanium", "nord", "light").
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// CJK + Latin typography preset ("editorial" default, plus "modern", "industrial", "terminal", "cyber", "native").
+    #[serde(default = "default_font_preset")]
+    pub font_preset: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_theme() -> String {
+    "mono".to_string()
+}
+
+fn default_font_preset() -> String {
+    "editorial".to_string()
+}
+
+impl AppSettings {
+    pub fn sanitize_appearance(&mut self) {
+        self.theme = match self.theme.as_str() {
+            "mono" | "obsidian" | "graphite" | "titanium" | "nord" | "light" => {
+                self.theme.clone()
+            }
+            _ => default_theme(),
+        };
+        self.font_preset = match self.font_preset.as_str() {
+            "editorial" | "modern" | "industrial" | "terminal" | "cyber" | "native" => {
+                self.font_preset.clone()
+            }
+            _ => default_font_preset(),
+        };
+    }
 }
 
 impl Default for AppSettings {
@@ -54,7 +85,42 @@ impl Default for AppSettings {
             hide_pill_in_fullscreen: false,
             pill_x: None,
             pill_y: None,
+            theme: default_theme(),
+            font_preset: default_font_preset(),
         }
+    }
+}
+
+#[cfg(test)]
+mod appearance_settings_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_json_defaults_to_mono_editorial() {
+        let legacy = r#"{"dnd":false,"notify_on_completed":true,"hide_pill_in_fullscreen":false,"pill_x":120,"pill_y":64}"#;
+        let mut parsed: AppSettings = serde_json::from_str(legacy).expect("parse legacy json");
+        parsed.sanitize_appearance();
+        assert_eq!(parsed.theme, "mono");
+        assert_eq!(parsed.font_preset, "editorial");
+        assert_eq!(parsed.pill_x, Some(120));
+    }
+
+    #[test]
+    fn invalid_theme_or_font_sanitizes_to_defaults() {
+        let mut s = AppSettings {
+            theme: "neon-purple".to_string(),
+            font_preset: "comic-sans".to_string(),
+            ..AppSettings::default()
+        };
+        s.sanitize_appearance();
+        assert_eq!(s.theme, "mono");
+        assert_eq!(s.font_preset, "editorial");
+
+        s.theme = "light".to_string();
+        s.font_preset = "industrial".to_string();
+        s.sanitize_appearance();
+        assert_eq!(s.theme, "light");
+        assert_eq!(s.font_preset, "industrial");
     }
 }
 
@@ -455,17 +521,22 @@ impl TrackaEngine {
     }
 
     pub fn get_settings(&self) -> AppSettings {
-        self.core
+        let mut settings = self
+            .core
             .store
             .get_setting("app_settings")
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.sanitize_appearance();
+        settings
     }
 
     pub fn update_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let raw = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        let mut clean = settings.clone();
+        clean.sanitize_appearance();
+        let raw = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
         self.core
             .store
             .set_setting("app_settings", &raw)

@@ -1,0 +1,142 @@
+export type ThemeId =
+  | "mono"
+  | "obsidian"
+  | "graphite"
+  | "titanium"
+  | "nord"
+  | "light";
+
+export type FontPresetId =
+  | "editorial"
+  | "modern"
+  | "industrial"
+  | "terminal"
+  | "cyber"
+  | "native";
+
+export interface ThemePreset {
+  id: ThemeId;
+  label: string;
+  isLight: boolean;
+  swatchBg: string;
+  swatchAccent: string;
+}
+
+export interface FontPreset {
+  id: FontPresetId;
+  label: string;
+  hint: string;
+}
+
+export const DEFAULT_THEME: ThemeId = "mono";
+export const DEFAULT_FONT_PRESET: FontPresetId = "editorial";
+
+export const THEME_PRESETS: readonly ThemePreset[] = [
+  {
+    id: "mono",
+    label: "极简灰阶",
+    isLight: false,
+    swatchBg: "#111113",
+    swatchAccent: "#E4E4E7",
+  },
+  {
+    id: "obsidian",
+    label: "黑曜蓝青",
+    isLight: false,
+    swatchBg: "#0D0F12",
+    swatchAccent: "#38BDF8",
+  },
+  {
+    id: "graphite",
+    label: "工业碳黑",
+    isLight: false,
+    swatchBg: "#0A0C0F",
+    swatchAccent: "#3B82F6",
+  },
+  {
+    id: "titanium",
+    label: "暖钛石墨",
+    isLight: false,
+    swatchBg: "#141312",
+    swatchAccent: "#D9B99B",
+  },
+  {
+    id: "nord",
+    label: "午夜深海",
+    isLight: false,
+    swatchBg: "#0B121F",
+    swatchAccent: "#22D3EE",
+  },
+  {
+    id: "light",
+    label: "晨光实验",
+    isLight: true,
+    swatchBg: "#FFFFFF",
+    swatchAccent: "#2563EB",
+  },
+] as const;
+
+export const FONT_PRESETS: readonly FontPreset[] = [
+  { id: "editorial", label: "人文宋体", hint: "Georgia + 思源宋体 + Consolas" },
+  { id: "modern", label: "思源黑体", hint: "Inter + Noto Sans SC + Cascadia" },
+  { id: "industrial", label: "工业等线", hint: "Bahnschrift DIN + 等线" },
+  { id: "terminal", label: "全等宽", hint: "Cascadia Code + 华文细黑" },
+  { id: "cyber", label: "圆等宽", hint: "Ubuntu Mono + 微软正黑" },
+  { id: "native", label: "原生雅黑", hint: "Segoe UI / SF Pro + 雅黑" },
+] as const;
+
+const THEME_IDS = new Set<string>(THEME_PRESETS.map((t) => t.id));
+const FONT_IDS = new Set<string>(FONT_PRESETS.map((f) => f.id));
+
+const STORAGE_THEME_KEY = "tracka.appearance.theme";
+const STORAGE_FONT_KEY = "tracka.appearance.font";
+
+export function sanitizeTheme(raw?: string | null): ThemeId {
+  if (raw && THEME_IDS.has(raw)) return raw as ThemeId;
+  return DEFAULT_THEME;
+}
+
+export function sanitizeFontPreset(raw?: string | null): FontPresetId {
+  if (raw && FONT_IDS.has(raw)) return raw as FontPresetId;
+  return DEFAULT_FONT_PRESET;
+}
+
+export function applyAppearance(themeRaw?: string | null, fontRaw?: string | null): void {
+  const theme = sanitizeTheme(themeRaw);
+  const font = sanitizeFontPreset(fontRaw);
+  const preset = THEME_PRESETS.find((t) => t.id === theme) ?? THEME_PRESETS[0];
+
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  root.dataset.font = font;
+  root.style.colorScheme = preset.isLight ? "light" : "dark";
+
+  try {
+    localStorage.setItem(STORAGE_THEME_KEY, theme);
+    localStorage.setItem(STORAGE_FONT_KEY, font);
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
+}
+
+export function getCachedAppearance(): {
+  theme: ThemeId;
+  font_preset: FontPresetId;
+} {
+  try {
+    return {
+      theme: sanitizeTheme(localStorage.getItem(STORAGE_THEME_KEY)),
+      font_preset: sanitizeFontPreset(localStorage.getItem(STORAGE_FONT_KEY)),
+    };
+  } catch {
+    return {
+      theme: DEFAULT_THEME,
+      font_preset: DEFAULT_FONT_PRESET,
+    };
+  }
+}
+
+export function initAppearanceFromCache(): void {
+  const cached = getCachedAppearance();
+  applyAppearance(cached.theme, cached.font_preset);
+}

@@ -86,6 +86,8 @@ export interface AppSettings {
   hide_pill_in_fullscreen: boolean;
   pill_x: number | null;
   pill_y: number | null;
+  theme: string;
+  font_preset: string;
 }
 
 export interface DetectReport {
@@ -125,15 +127,15 @@ export function formatAgentLabel(agent: string | { custom: string }): string {
   const key = agentKey(agent);
   switch (key) {
     case "claude_code":
-      return "Claude";
+      return "Claude Code";
     case "antigravity":
       return "Antigravity";
     case "cursor":
       return "Cursor";
     case "codex_cli":
-      return "Codex";
+      return "Codex CLI";
     case "gemini_cli":
-      return "Gemini";
+      return "Gemini CLI";
     case "opencode":
       return "OpenCode";
     case "windsurf":
@@ -147,12 +149,32 @@ export function formatAgentLabel(agent: string | { custom: string }): string {
   }
 }
 
+export function isActionableSession(s: SessionRecord): boolean {
+  return (
+    (s.status === "WAITING_APPROVAL" && s.approval_confidence === "confirmed") ||
+    s.status === "WAITING_INPUT" ||
+    s.status === "ERROR"
+  );
+}
+
+export function isRunningSession(s: SessionRecord): boolean {
+  return (
+    s.status === "RUNNING" ||
+    s.status === "STALLED" ||
+    (s.status === "WAITING_APPROVAL" && s.approval_confidence === "suspected")
+  );
+}
+
 export function formatElapsed(sinceMs: number, nowMs: number): string {
   const diffSec = Math.max(0, Math.floor((nowMs - sinceMs) / 1000));
-  if (diffSec < 45) return "刚刚";
+  if (diffSec < 45) return `${diffSec}s`;
   const mins = Math.floor(diffSec / 60);
   if (mins < 60) return `${mins}m`;
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
   return remMins > 0 ? `${hrs}h${remMins}m` : `${hrs}h`;
+}
+
+export function toViewTransitionName(sessionId: string): string {
+  return `vt-s-${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 }

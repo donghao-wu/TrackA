@@ -111,6 +111,45 @@ pub fn clamp_rect_to_monitors(
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+/// Computes the new top-left coordinates when the floating pill dynamically morphs
+/// between calm compact size and alert expanded size, anchoring to whichever horizontal
+/// edge (left or right) of its monitor the pill is closer to so it never drifts off-screen.
+pub fn compute_morphed_pill_rect(
+    monitors: &[MonitorRect],
+    cur_x: i32,
+    cur_y: i32,
+    cur_w: u32,
+    cur_h: u32,
+    target_w: u32,
+    target_h: u32,
+) -> (i32, i32) {
+    let cx = cur_x + (cur_w as i32) / 2;
+    let cy = cur_y + (cur_h as i32) / 2;
+    let target_mon = monitors
+        .iter()
+        .find(|m| m.contains_point(cx, cy))
+        .or_else(|| {
+            monitors
+                .iter()
+                .min_by_key(|m| m.squared_distance_to_point(cx, cy))
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first());
+
+    let anchor_right = target_mon
+        .map(|m| cx >= (m.left + m.right) / 2)
+        .unwrap_or(true);
+
+    let raw_x = if anchor_right {
+        cur_x + (cur_w as i32) - (target_w as i32)
+    } else {
+        cur_x
+    };
+    let raw_y = cur_y + ((cur_h as i32) - (target_h as i32)) / 2;
+
+    clamp_rect_to_monitors(monitors, raw_x, raw_y, target_w, target_h)
+}
+
 /// Computes smart quadrant anchor coordinates for `drawer` relative to `pill`, guaranteed inside screen work area.
 pub fn compute_drawer_anchor_in_monitors(
     monitors: &[MonitorRect],
@@ -269,6 +308,16 @@ pub trait PlatformBridge: Send + Sync {
     ) -> Result<(), PlatformError> {
         Ok(())
     }
+    fn resize_and_move_non_activating_pill(
+        &self,
+        _raw_window_handle: usize,
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn hide_pill_window(&self, _raw_window_handle: usize) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -291,6 +340,19 @@ pub trait PlatformBridge: Send + Sync {
     fn clamp_to_visible_monitors(&self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
         let monitors = self.monitor_work_rects();
         clamp_rect_to_monitors(&monitors, x, y, w, h)
+    }
+
+    fn compute_morphed_pill_pos(
+        &self,
+        cur_x: i32,
+        cur_y: i32,
+        cur_w: u32,
+        cur_h: u32,
+        target_w: u32,
+        target_h: u32,
+    ) -> (i32, i32) {
+        let monitors = self.monitor_work_rects();
+        compute_morphed_pill_rect(&monitors, cur_x, cur_y, cur_w, cur_h, target_w, target_h)
     }
 
     fn compute_drawer_anchor(
@@ -408,5 +470,59 @@ mod tests {
             !foreground_matches_session(&fg_tab_a, Some("WindowsTerminal.exe"), "ProjectB"),
             "Background tab ProjectB in the same WindowsTerminal must NOT be suppressed!"
         );
+    }
+
+    #[test]
+    fn morphed_pill_expands_leftward_when_docked_right_and_rightward_when_docked_left() {
+        let primary = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            is_primary: true,
+        };
+        // Docked near top-right (right edge at 1896): expanding from 118 -> 296 preserves right edge!
+        let (rx, ry) =
+            compute_morphed_pill_rect(&[primary], 1778, 64, 118, 40, 296, 44);
+        assert_eq!(rx + 296, 1778 + 118);
+        assert_eq!(ry, 62);
+
+        // Shrinking back from 296 -> 118 restores exact right edge!
+        let (sx, sy) =
+            compute_morphed_pill_rect(&[primary], rx, ry, 296, 44, 118, 40);
+        assert_eq!(sx, 1778);
+        assert_eq!(sy, 64);
+
+        // Docked near top-left (x=24): expanding from 118 -> 296 preserves left edge!
+        let (lx, _) =
+            compute_morphed_pill_rect(&[primary], 24, 64, 118, 40, 296, 44);
+        assert_eq!(lx, 24);
+    }
+
+    #[test]
+    fn canonical_calm_projection_roundtrips_with_zero_drift_across_entire_monitor() {
+        let primary = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            is_primary: true,
+        };
+        let (calm_w, calm_h) = (96, 38);
+        let (alert_w, alert_h) = (296, 44);
+
+        // Every valid alert position projects to a canonical calm position that re-expands identically
+        for ax in 8..=(1920 - alert_w as i32 - 8) {
+            let ay = 64;
+            let (cx, cy) =
+                compute_morphed_pill_rect(&[primary], ax, ay, alert_w, alert_h, calm_w, calm_h);
+            let (rx, ry) =
+                compute_morphed_pill_rect(&[primary], cx, cy, calm_w, calm_h, alert_w, alert_h);
+            assert_eq!(
+                (rx, ry),
+                (ax, ay),
+                "Zero-drift roundtrip failed at alert x={ax}: calm=({cx},{cy}) -> re-expanded=({rx},{ry})"
+            );
+        }
     }
 }

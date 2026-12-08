@@ -10,7 +10,7 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
@@ -28,6 +28,30 @@ use tracka_protocol::{
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
+const PILL_CALM_LOGICAL_W: f64 = 96.0;
+const PILL_CALM_LOGICAL_H: f64 = 38.0;
+const PILL_ALERT_LOGICAL_W: f64 = 296.0;
+const PILL_ALERT_LOGICAL_H: f64 = 44.0;
+
+fn pill_physical_dims(scale: f64, alert_expanded: bool) -> (u32, u32) {
+    if alert_expanded {
+        (
+            (PILL_ALERT_LOGICAL_W * scale).round() as u32,
+            (PILL_ALERT_LOGICAL_H * scale).round() as u32,
+        )
+    } else {
+        (
+            (PILL_CALM_LOGICAL_W * scale).round() as u32,
+            (PILL_CALM_LOGICAL_H * scale).round() as u32,
+        )
+    }
+}
+
+fn should_expand_alert_pill(engine: &TrackaEngine) -> bool {
+    let counts = engine.summary_counts();
+    let settings = engine.get_settings();
+    !settings.dnd && (counts.waiting_action + counts.error > 0)
+}
 
 struct AppState {
     engine: Arc<TrackaEngine>,
@@ -165,14 +189,34 @@ fn cmd_update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    state.engine.update_settings(&settings)?;
-    // If user turned off `hide_pill_in_fullscreen`, immediately restore pill non-actively if it was auto-hidden
-    if !settings.hide_pill_in_fullscreen && !state.user_hid_pill.load(Ordering::Relaxed) {
+    let prev = state.engine.get_settings();
+    // Preserve authoritative pill_x / pill_y from SQLite so UI preference updates
+    // (theme, font, DND, notifications) never overwrite or teleport a dragged pill.
+    let merged = AppSettings {
+        pill_x: prev.pill_x,
+        pill_y: prev.pill_y,
+        ..settings
+    };
+    state.engine.update_settings(&merged)?;
+    let saved = state.engine.get_settings();
+
+    // Restore pill visibility ONLY when `hide_pill_in_fullscreen` transitions true -> false while hidden
+    let pill_currently_hidden = app
+        .get_webview_window("pill")
+        .map(|p| !pill_is_visible(&p, state.platform.as_ref()))
+        .unwrap_or(false);
+    if prev.hide_pill_in_fullscreen
+        && !saved.hide_pill_in_fullscreen
+        && !state.user_hid_pill.load(Ordering::Relaxed)
+        && pill_currently_hidden
+    {
         show_pill_silently(&app, &state.engine, state.platform.as_ref());
+    } else {
+        sync_pill_window_bounds(&app, &state.engine, state.platform.as_ref());
     }
-    let _ = app.emit("settings:updated", &settings);
+    let _ = app.emit("settings:updated", &saved);
     refresh_tray_appearance(&app, &state.engine);
-    Ok(settings)
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -366,11 +410,25 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
                 let _ = pill.set_position(PhysicalPosition::new(cx, cy));
             }
         }
+
+        // Canonicalize saved coordinates to calm-pill dimensions so right-anchored
+        // alert expansion never drifts leftward across app restarts or hide/show cycles.
+        let scale = pill.scale_factor().unwrap_or(1.0);
+        let (calm_w, calm_h) = pill_physical_dims(scale, false);
+        let (canon_x, canon_y) =
+            if size.width.abs_diff(calm_w) > 2 || size.height.abs_diff(calm_h) > 2 {
+                platform.compute_morphed_pill_pos(cx, cy, size.width, size.height, calm_w, calm_h)
+            } else {
+                (cx, cy)
+            };
+
         let mut settings = engine.get_settings();
-        if settings.pill_x != Some(cx) || settings.pill_y != Some(cy) {
-            settings.pill_x = Some(cx);
-            settings.pill_y = Some(cy);
-            let _ = engine.update_settings(&settings);
+        if settings.pill_x != Some(canon_x) || settings.pill_y != Some(canon_y) {
+            settings.pill_x = Some(canon_x);
+            settings.pill_y = Some(canon_y);
+            if engine.update_settings(&settings).is_ok() {
+                let _ = app.emit("settings:updated", &engine.get_settings());
+            }
         }
     }
 }
@@ -383,24 +441,85 @@ fn pill_is_visible(pill: &tauri::WebviewWindow, platform: &dyn PlatformBridge) -
     pill.is_visible().unwrap_or(false)
 }
 
-fn compute_pill_target_pos(
+fn compute_pill_initial_bounds(
     pill: &tauri::WebviewWindow,
     engine: &TrackaEngine,
     platform: &dyn PlatformBridge,
-) -> (i32, i32) {
+) -> (i32, i32, u32, u32) {
     let settings = engine.get_settings();
-    let size = pill
-        .outer_size()
-        .map(|s| (s.width, s.height))
-        .unwrap_or((248, 42));
-    if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
-        platform.clamp_to_visible_monitors(sx, sy, size.0, size.1)
+    let scale = pill.scale_factor().unwrap_or(1.0);
+    let alert_expanded = should_expand_alert_pill(engine);
+    let (calm_w, calm_h) = pill_physical_dims(scale, false);
+    let (target_w, target_h) = pill_physical_dims(scale, alert_expanded);
+
+    let (base_x, base_y) = if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
+        platform.clamp_to_visible_monitors(sx, sy, calm_w, calm_h)
     } else if let Some(primary) = platform.monitor_work_rects().first() {
-        let rx = (primary.right - (size.0 as i32) - 24).max(primary.left + 16);
+        let rx = (primary.right - (calm_w as i32) - 24).max(primary.left + 16);
         let ry = primary.top + 64;
         (rx, ry)
     } else {
         (48, 64)
+    };
+
+    let (tx, ty) = if alert_expanded {
+        platform.compute_morphed_pill_pos(base_x, base_y, calm_w, calm_h, target_w, target_h)
+    } else {
+        (base_x, base_y)
+    };
+    (tx, ty, target_w, target_h)
+}
+
+/// Dynamically morphs the floating pill OS window between compact low-presence mode
+/// (`96×38` logical px) and expanded action-required ticker (`296×44` logical px),
+/// anchored to whichever horizontal monitor edge the pill sits near — strictly non-activating
+/// (`SWP_NOACTIVATE`) so fullscreen videos never lose focus or pop up the taskbar.
+fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    if !pill_is_visible(&pill, platform) {
+        return;
+    }
+
+    let scale = pill.scale_factor().unwrap_or(1.0);
+    let (target_w, target_h) = pill_physical_dims(scale, should_expand_alert_pill(engine));
+
+    let (Ok(cur_pos), Ok(cur_size)) = (pill.outer_position(), pill.outer_size()) else {
+        return;
+    };
+    if cur_size.width.abs_diff(target_w) <= 2 && cur_size.height.abs_diff(target_h) <= 2 {
+        return;
+    }
+
+    let (nx, ny) = platform.compute_morphed_pill_pos(
+        cur_pos.x,
+        cur_pos.y,
+        cur_size.width,
+        cur_size.height,
+        target_w,
+        target_h,
+    );
+
+    #[cfg(windows)]
+    if let Ok(hwnd) = pill.hwnd() {
+        let _ = platform.resize_and_move_non_activating_pill(
+            hwnd.0 as usize,
+            nx,
+            ny,
+            target_w,
+            target_h,
+        );
+        return;
+    }
+
+    // Non-Windows fallback: move leftward first when expanding from right edge to avoid 1-frame overshoot
+    if nx < cur_pos.x {
+        let _ = pill.set_position(PhysicalPosition::new(nx, ny));
+        let _ = pill.set_size(PhysicalSize::new(target_w, target_h));
+    } else {
+        let _ = pill.set_size(PhysicalSize::new(target_w, target_h));
+        let _ = pill.set_position(PhysicalPosition::new(nx, ny));
     }
 }
 
@@ -411,13 +530,15 @@ fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
-    let (cx, cy) = compute_pill_target_pos(&pill, engine, platform);
+    let (tx, ty, tw, th) = compute_pill_initial_bounds(&pill, engine, platform);
     #[cfg(windows)]
     if let Ok(hwnd) = pill.hwnd() {
-        let _ = platform.show_non_activating_pill(hwnd.0 as usize, cx, cy);
+        let _ = platform.resize_and_move_non_activating_pill(hwnd.0 as usize, tx, ty, tw, th);
+        let _ = platform.show_non_activating_pill(hwnd.0 as usize, tx, ty);
         return;
     }
-    let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+    let _ = pill.set_size(PhysicalSize::new(tw, th));
+    let _ = pill.set_position(PhysicalPosition::new(tx, ty));
     let _ = pill.show();
 }
 
@@ -601,16 +722,19 @@ fn dispatch_nag_toast(
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-/// Renders a crisp 32x32 anti-aliased status badge icon in pure Rust (zero image-crate bloat)
-/// so the system tray icon dynamically changes color by highest session urgency (PRD §3.1.3).
+/// Renders a crisp 32x32 anti-aliased radar telemetry icon in pure Rust (zero image-crate bloat)
+/// so the system tray icon dynamically reflects highest session urgency:
+/// Blue = Running, Green = Completed, Amber = Waiting Approval/Input, Crimson = Error, Slate = Idle/DND.
 fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
     const W: usize = 32;
     const H: usize = 32;
     let mut rgba = vec![0u8; W * H * 4];
     let center = 15.5_f32;
     let outer_r = 14.2_f32;
-    let ring_r = 12.6_f32;
-    let dot_r = 7.4_f32;
+    let border_r = 12.8_f32;
+    let radar_ring_outer = 10.2_f32;
+    let radar_ring_inner = 8.6_f32;
+    let dot_r = 4.6_f32;
 
     for y in 0..H {
         for x in 0..W {
@@ -624,15 +748,27 @@ fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
             }
             let outer_alpha = ((outer_r + 0.8 - dist).clamp(0.0, 1.0) * 255.0) as u8;
 
-            // Dark slate base `#0f172a` with subtle `#334155` border ring and glowing status core
-            let (mut r, mut g, mut b) = if dist > ring_r {
-                (51.0_f32, 65.0_f32, 85.0_f32)
+            // Monochrome charcoal base `#111113` with subtle `#323238` outer rim
+            let (mut r, mut g, mut b) = if dist > border_r {
+                (52.0_f32, 52.0_f32, 58.0_f32)
             } else {
-                (15.0_f32, 23.0_f32, 42.0_f32)
+                (17.0_f32, 17.0_f32, 19.0_f32)
             };
 
-            if dist < dot_r + 1.0 {
-                let t = (dot_r + 0.8 - dist).clamp(0.0, 1.0);
+            // Open concentric radar arc (leaves upper-right aperture like the TrackA emblem)
+            let angle = dy.atan2(dx);
+            let in_gap = angle > -1.05 && angle < -0.15;
+            if !in_gap && dist >= radar_ring_inner - 0.5 && dist <= radar_ring_outer + 0.5 {
+                let edge = ((dist - (radar_ring_inner - 0.5)).min((radar_ring_outer + 0.5) - dist))
+                    .clamp(0.0, 1.0)
+                    * 0.55;
+                r = r * (1.0 - edge) + (core_rgb.0 as f32) * edge;
+                g = g * (1.0 - edge) + (core_rgb.1 as f32) * edge;
+                b = b * (1.0 - edge) + (core_rgb.2 as f32) * edge;
+            }
+
+            if dist < dot_r + 0.9 {
+                let t = (dot_r + 0.7 - dist).clamp(0.0, 1.0);
                 r = r * (1.0 - t) + (core_rgb.0 as f32) * t;
                 g = g * (1.0 - t) + (core_rgb.1 as f32) * t;
                 b = b * (1.0 - t) + (core_rgb.2 as f32) * t;
@@ -654,23 +790,23 @@ fn refresh_tray_appearance(app: &AppHandle, engine: &TrackaEngine) {
     let counts = engine.summary_counts();
     let dnd = engine.get_settings().dnd;
     let rgb = if dnd {
-        (148, 163, 184) // DND Slate
+        (113, 113, 122) // DND Zinc Slate
     } else if counts.error > 0 {
-        (251, 113, 133) // Error Rose
+        (224, 90, 109) // Error Crimson
     } else if counts.waiting_action > 0 {
-        (251, 191, 36) // Waiting Approval/Input Amber
+        (229, 169, 60) // Waiting Approval/Input Amber
     } else if counts.running > 0 {
-        (52, 211, 153) // Running Emerald
+        (56, 189, 248) // Running Telemetry Blue
     } else if counts.completed_unread > 0 {
-        (56, 189, 248) // Completed Unread Sky
+        (61, 166, 120) // Completed Calibrated Green
     } else {
-        (100, 116, 139) // Idle Cool Slate
+        (100, 116, 139) // Idle Neutral Slate
     };
     let _ = tray.set_icon(Some(generate_tray_status_icon(rgb)));
 
     let dnd_tag = if dnd { " [勿扰]" } else { "" };
     let tip = format!(
-        "TrackA{} · {} 待处理 · {} 运行中 · {} 未读",
+        "TrackA{} · {} 待处理 · {} 进行中 · {} 已完成",
         dnd_tag,
         counts.waiting_action + counts.error,
         counts.running,
@@ -744,7 +880,9 @@ fn setup_system_tray(
                 let mut s = menu_engine.get_settings();
                 s.dnd = !s.dnd;
                 let _ = menu_engine.update_settings(&s);
-                let _ = app.emit("settings:updated", &s);
+                let saved = menu_engine.get_settings();
+                let _ = app.emit("settings:updated", &saved);
+                sync_pill_window_bounds(app, &menu_engine, menu_platform.as_ref());
                 refresh_tray_appearance(app, &menu_engine);
             }
             "open_settings" => {
@@ -917,9 +1055,10 @@ pub fn run() {
             );
             let _ = app.global_shortcut().register("Alt+Shift+A");
 
-            // Push live session snapshots + dynamically recolor tray icon & tooltip on changes
+            // Push live session snapshots + dynamically morph pill & recolor tray icon on changes
             let emit_handle = handle.clone();
             let weak_engine = Arc::downgrade(&engine);
+            let emit_platform = Arc::clone(&platform);
             engine.on_sessions_changed(Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
                     let counts = eng.summary_counts();
@@ -928,6 +1067,7 @@ pub fn run() {
                         counts,
                     };
                     let _ = emit_handle.emit("sessions:updated", payload);
+                    sync_pill_window_bounds(&emit_handle, &eng, emit_platform.as_ref());
                     refresh_tray_appearance(&emit_handle, &eng);
                 }
             }));

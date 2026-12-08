@@ -1,8 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DrawerView } from "./components/DrawerView";
 import { PillView } from "./components/PillView";
+import {
+  applyAppearance,
+  DEFAULT_FONT_PRESET,
+  DEFAULT_THEME,
+  getCachedAppearance,
+} from "./theme";
 import type {
   AppSettings,
   IngestStatsSnapshot,
@@ -25,6 +32,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   hide_pill_in_fullscreen: false,
   pill_x: null,
   pill_y: null,
+  theme: DEFAULT_THEME,
+  font_preset: DEFAULT_FONT_PRESET,
 };
 
 export default function App() {
@@ -37,9 +46,58 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [sessionsRev, setSessionsRev] = useState<number>(0);
   const [counts, setCounts] = useState<SessionSummaryCounts>(EMPTY_COUNTS);
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<AppSettings>(() => ({
+    ...DEFAULT_SETTINGS,
+    ...getCachedAppearance(),
+  }));
+  const lastOrderSigRef = useRef<string>("");
+
+  // Keep :root theme, font preset, and color-scheme synchronized across BOTH pill and drawer windows
+  useEffect(() => {
+    applyAppearance(settings.theme, settings.font_preset);
+  }, [settings.theme, settings.font_preset]);
 
   useEffect(() => {
+    const applySessions = (nextSessions: SessionRecord[], nextCounts?: SessionSummaryCounts) => {
+      const nextSig = nextSessions.map((s) => s.session_id).join("|");
+      const orderChanged =
+        lastOrderSigRef.current.length > 0 && nextSig !== lastOrderSigRef.current;
+      lastOrderSigRef.current = nextSig;
+
+      const commit = () => {
+        setSessions(nextSessions);
+        if (nextCounts) setCounts(nextCounts);
+        setSessionsRev((r) => r + 1);
+      };
+
+      const prefersReduced =
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      const docWithVt = document as Document & {
+        startViewTransition?: (cb: () => void) => unknown;
+      };
+
+      // Smoothly slide rows via View Transitions only when drawer is visible and order changed
+      if (
+        windowKind === "drawer" &&
+        document.visibilityState === "visible" &&
+        orderChanged &&
+        !prefersReduced &&
+        typeof docWithVt.startViewTransition === "function"
+      ) {
+        try {
+          docWithVt.startViewTransition(() => {
+            flushSync(commit);
+          });
+          return;
+        } catch {
+          // Fall back cleanly if transition is interrupted
+        }
+      }
+      commit();
+    };
+
     void invoke<IngestStatsSnapshot>("cmd_get_ingest_status")
       .then((res) => {
         if (res) setStats(res);
@@ -49,10 +107,7 @@ export default function App() {
       includeArchived: false,
     })
       .then((list) => {
-        if (list) {
-          setSessions(list);
-          setSessionsRev((r) => r + 1);
-        }
+        if (list) applySessions(list);
       })
       .catch(() => {});
     void invoke<SessionSummaryCounts>("cmd_get_summary_counts")
@@ -69,9 +124,7 @@ export default function App() {
     const unlistenSessions = listen<SessionsPayload>(
       "sessions:updated",
       (event) => {
-        setSessions(event.payload.sessions);
-        setCounts(event.payload.counts);
-        setSessionsRev((r) => r + 1);
+        applySessions(event.payload.sessions, event.payload.counts);
       },
     );
     const unlistenSettings = listen<AppSettings>(
@@ -85,7 +138,7 @@ export default function App() {
       void unlistenSessions.then((u) => u());
       void unlistenSettings.then((u) => u());
     };
-  }, []);
+  }, [windowKind]);
 
   if (windowKind === "drawer") {
     return (
@@ -100,5 +153,12 @@ export default function App() {
     );
   }
 
-  return <PillView stats={stats} counts={counts} settings={settings} />;
+  return (
+    <PillView
+      stats={stats}
+      sessions={sessions}
+      counts={counts}
+      settings={settings}
+    />
+  );
 }

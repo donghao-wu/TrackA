@@ -1,99 +1,275 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type {
-  AppSettings,
-  IngestStatsSnapshot,
-  SessionSummaryCounts,
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  formatElapsed,
+  isActionableSession,
+  type AppSettings,
+  type IngestStatsSnapshot,
+  type SessionRecord,
+  type SessionSummaryCounts,
 } from "../types";
+import { AgentLogo, ChevronDownIcon, CloseIcon } from "./Icons";
+
+const DRAG_THRESHOLD_PX = 4;
+
+function shortBlockerVerb(s: SessionRecord): string {
+  if (s.status === "ERROR") {
+    return s.status_reason ? s.status_reason.slice(0, 18) : "执行异常";
+  }
+  if (s.status === "WAITING_APPROVAL") {
+    if (s.context.last_tool_call) {
+      const tool = s.context.last_tool_call.split(/[\s:(]/)[0];
+      if (tool) return `${tool} 审批`;
+    }
+    return "待审批";
+  }
+  if (s.status === "WAITING_INPUT") return "待回复";
+  return "待处理";
+}
 
 export function PillView({
   stats,
+  sessions,
   counts,
   settings,
 }: {
   stats: IngestStatsSnapshot | null;
+  sessions: SessionRecord[];
   counts: SessionSummaryCounts;
   settings: AppSettings;
 }) {
-  const urgentCount = counts.waiting_action + counts.error;
-  const hasUrgent = urgentCount > 0;
-  const hasError = counts.error > 0;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
 
-  const handleMouseUp = () => {
-    void invoke("cmd_snap_pill_position");
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const urgentCount = counts.waiting_action + counts.error;
+  const isAlertExpanded = !settings.dnd && urgentCount > 0;
+  const hasError = !settings.dnd && counts.error > 0;
+
+  const topUrgent = useMemo(() => {
+    if (!isAlertExpanded) return null;
+    return (
+      sessions.find((s) => s.status === "ERROR") ??
+      sessions.find(isActionableSession) ??
+      null
+    );
+  }, [isAlertExpanded, sessions]);
+
+  // Unified pointer gesture: < 4px movement toggles the drawer; >= 4px initiates native OS drag.
+  const handleBodyPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("[data-pill-no-drag]")) return;
+    dragOriginRef.current = { x: e.clientX, y: e.clientY };
   };
 
-  return (
-    <div className="h-screen w-screen p-0.5" onMouseUp={handleMouseUp}>
-      <div
-        data-tauri-drag-region
-        className={`group flex h-full w-full items-center justify-between rounded-full border px-2.5 text-xs text-slate-100 shadow-[0_6px_20px_rgba(0,0,0,0.45)] backdrop-blur-md transition-colors ${
-          hasError
-            ? "border-rose-400/85 bg-slate-950/95 shadow-rose-500/25"
-            : hasUrgent
-              ? "border-amber-400/85 bg-slate-950/95 shadow-amber-500/25"
-              : "border-slate-500/70 bg-slate-950/95"
-        }`}
-      >
+  const handleBodyPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    if ((e.buttons & 1) === 0) {
+      dragOriginRef.current = null;
+      return;
+    }
+    const dist = Math.hypot(e.clientX - origin.x, e.clientY - origin.y);
+    if (dist >= DRAG_THRESHOLD_PX) {
+      dragOriginRef.current = null;
+      void getCurrentWindow()
+        .startDragging()
+        .finally(() => {
+          void invoke("cmd_snap_pill_position");
+        });
+    }
+  };
+
+  const handleBodyPointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if (dragOriginRef.current) {
+      dragOriginRef.current = null;
+      void invoke("cmd_toggle_drawer");
+    }
+  };
+
+  const handleBodyKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      void invoke("cmd_toggle_drawer");
+    }
+  };
+
+  // Calm / Running / Completed / Idle / DND micro-pill:
+  // Fills the 96x38 OS window cleanly (zero invisible dead zone on either left or right screen edge).
+  if (!isAlertExpanded) {
+    const ledClass = settings.dnd
+      ? "led-idle"
+      : counts.running > 0
+        ? "led-running"
+        : counts.completed_unread > 0
+          ? "led-done"
+          : "led-idle";
+
+    const primaryCount = settings.dnd
+      ? counts.total_active
+      : counts.running > 0
+        ? counts.running
+        : counts.completed_unread > 0
+          ? counts.completed_unread
+          : counts.total_active;
+
+    const statusHint = settings.dnd
+      ? "勿扰模式"
+      : counts.running > 0
+        ? `${counts.running} 个任务进行中`
+        : counts.completed_unread > 0
+          ? `${counts.completed_unread} 个任务已完成`
+          : "待命";
+
+    return (
+      <div className="flex h-screen w-screen items-center justify-center p-1">
         <div
-          data-tauri-drag-region
-          className="flex items-center gap-2 font-medium tracking-tight"
+          role="button"
+          tabIndex={0}
+          onPointerDown={handleBodyPointerDown}
+          onPointerMove={handleBodyPointerMove}
+          onPointerUp={handleBodyPointerUp}
+          onKeyDown={handleBodyKeyDown}
+          className="pill-shell pill-calm group flex h-7.5 w-full cursor-grab items-center justify-between rounded-full px-2.5 backdrop-blur-md active:cursor-grabbing"
+          style={{ boxShadow: "var(--pill-shadow)" }}
+          title={
+            stats
+              ? `TrackA · ${statusHint} (点击展开 / 按住拖动 · :${stats.port})`
+              : `TrackA · ${statusHint} (点击展开 / 按住拖动)`
+          }
+          aria-label={`打开 TrackA 抽屉，${statusHint}`}
         >
-          <span
-            className={`inline-block h-2.5 w-2.5 rounded-full ${
-              hasError
-                ? "animate-pulse bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.95)]"
-                : hasUrgent
-                  ? "animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.95)]"
-                  : counts.running > 0
-                    ? "animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]"
-                    : counts.completed_unread > 0
-                      ? "bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.8)]"
-                      : "bg-slate-500"
-            }`}
-          />
-          <span data-tauri-drag-region className="text-[12px] font-semibold">
-            TrackA
-          </span>
-          {settings.dnd && (
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+            <span className={`led-dot ${ledClass}`} />
             <span
-              className="rounded bg-slate-800 px-1 py-0.5 text-[9px] text-slate-400"
-              title="Do Not Disturb enabled"
+              className="font-mono-tabular leading-none"
+              style={{ color: "var(--ink)" }}
             >
-              勿扰
+              {primaryCount}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-0.5">
+            <span
+              className="flex h-4.5 w-4.5 items-center justify-center rounded-full opacity-45 transition-opacity group-hover:opacity-100"
+              style={{ color: "var(--ink-2)" }}
+              aria-hidden="true"
+            >
+              <ChevronDownIcon size={11} />
+            </span>
+            <button
+              type="button"
+              data-pill-no-drag
+              onClick={(e) => {
+                e.stopPropagation();
+                void invoke("cmd_hide_pill");
+              }}
+              className="hidden h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
+              style={{ color: "var(--ink-3)" }}
+              title="收进系统托盘"
+              aria-label="收进系统托盘"
+            >
+              <CloseIcon size={10} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Action-Required / Error Expanded Telemetry Ticker:
+  const borderColor = hasError ? "var(--st-error-border)" : "var(--st-wait-border)";
+  const ledClass = hasError ? "led-error" : "led-wait";
+  const verbColor = hasError ? "var(--st-error)" : "var(--st-wait)";
+  const elapsed = topUrgent
+    ? formatElapsed(topUrgent.status_changed_at_ms, nowMs)
+    : "";
+
+  return (
+    <div className="flex h-screen w-screen items-center justify-center p-1">
+      <div
+        role="button"
+        tabIndex={0}
+        onPointerDown={handleBodyPointerDown}
+        onPointerMove={handleBodyPointerMove}
+        onPointerUp={handleBodyPointerUp}
+        onKeyDown={handleBodyKeyDown}
+        className="pill-shell pill-alert group flex h-9 w-full cursor-grab items-center justify-between gap-2 rounded-full px-3 backdrop-blur-md active:cursor-grabbing"
+        style={{
+          border: `1px solid ${borderColor}`,
+          boxShadow: "var(--pill-shadow)",
+        }}
+        title={
+          topUrgent
+            ? `${topUrgent.project_name} · ${topUrgent.status_reason ?? shortBlockerVerb(topUrgent)} (点击查看 / 按住拖动)`
+            : "点击查看待处理会话 / 按住拖动"
+        }
+        aria-label="打开 TrackA 待处理会话抽屉"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[12px]">
+          <span className={`led-dot ${ledClass}`} />
+          {topUrgent && <AgentLogo agent={topUrgent.agent} size={13} />}
+          <span
+            className="max-w-[92px] truncate font-semibold"
+            style={{ color: "var(--ink)" }}
+          >
+            {topUrgent ? topUrgent.project_name : "TrackA"}
+          </span>
+          <span
+            className="min-w-0 truncate text-[11.5px] font-medium"
+            style={{ color: verbColor }}
+          >
+            {topUrgent ? shortBlockerVerb(topUrgent) : "待处理"}
+          </span>
+          {elapsed && (
+            <span
+              className="font-mono-tabular shrink-0 text-[11px]"
+              style={{ color: "var(--ink-3)" }}
+            >
+              {elapsed}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => void invoke("cmd_toggle_drawer")}
-            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-800/90 px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-slate-700"
-            title={
-              stats
-                ? `打开 TrackA 抽屉 (Alt+Shift+A) · :${stats.port}`
-                : "打开 TrackA 抽屉 (Alt+Shift+A)"
-            }
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            className="h-3.5 w-px"
+            style={{ background: "var(--hairline)" }}
+          />
+          <span
+            className="font-mono-tabular px-1 text-[11px]"
+            style={{ color: hasError ? "var(--st-error)" : "var(--ink-2)" }}
           >
-            {counts.waiting_action > 0 && (
-              <span className="text-amber-300">▲{counts.waiting_action}</span>
-            )}
-            {counts.error > 0 && (
-              <span className="text-rose-300">!{counts.error}</span>
-            )}
-            <span className="text-emerald-300">●{counts.running}</span>
-            {counts.completed_unread > 0 && (
-              <span className="text-sky-300">✓{counts.completed_unread}</span>
-            )}
-          </button>
-
+            {counts.total_active > 0
+              ? `${urgentCount}/${counts.total_active}`
+              : `${urgentCount}`}
+          </span>
           <button
             type="button"
-            onClick={() => void invoke("cmd_hide_pill")}
-            className="hidden h-5 w-5 cursor-pointer items-center justify-center rounded-full text-[11px] text-slate-500 transition hover:bg-slate-800 hover:text-slate-200 group-hover:flex"
+            data-pill-no-drag
+            onClick={(e) => {
+              e.stopPropagation();
+              void invoke("cmd_hide_pill");
+            }}
+            className="hidden h-5 w-5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
+            style={{ color: "var(--ink-3)" }}
             title="收进系统托盘"
+            aria-label="收进系统托盘"
           >
-            ×
+            <CloseIcon size={10} />
           </button>
         </div>
       </div>

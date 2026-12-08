@@ -36,3 +36,6 @@ Thumbs.db
 .idea/
 *.swp
 *.log
+
+# Stitch Downloaded Binary Mockups (DESIGN.md & metadata.json stay tracked)
+.stitch/designs/

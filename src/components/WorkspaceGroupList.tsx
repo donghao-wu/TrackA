@@ -1,5 +1,11 @@
 import { useMemo, useState } from "react";
-import { formatAgentLabel, type SessionRecord } from "../types";
+import {
+  agentKey,
+  isActionableSession,
+  isRunningSession,
+  type SessionRecord,
+} from "../types";
+import { AgentLogo, ChevronDownIcon } from "./Icons";
 import { SessionCard } from "./SessionCard";
 
 interface WorkspaceGroup {
@@ -7,16 +13,20 @@ interface WorkspaceGroup {
   projectName: string;
   workspacePath: string | null;
   branches: string[];
-  agentLabels: string[];
+  uniqueAgents: Array<string | { custom: string }>;
   actionCount: number;
   runningCount: number;
-  unreadDoneCount: number;
+  doneCount: number;
   sessions: SessionRecord[];
 }
 
 function normalizeWorkspaceKey(s: SessionRecord): string {
   if (s.workspace_path && s.workspace_path.trim().length > 0) {
-    return s.workspace_path.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return s.workspace_path
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
   }
   return `project:${s.project_name.trim().toLowerCase()}`;
 }
@@ -30,8 +40,6 @@ export function WorkspaceGroupList({
 }) {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
 
-  // Preserve the incoming urgency sort order: the first session seen for a workspace
-  // determines that workspace group's position in the radar!
   const groups = useMemo<WorkspaceGroup[]>(() => {
     const byKey = new Map<string, WorkspaceGroup>();
     for (const s of sessions) {
@@ -43,10 +51,10 @@ export function WorkspaceGroupList({
           projectName: s.project_name,
           workspacePath: s.workspace_path,
           branches: [],
-          agentLabels: [],
+          uniqueAgents: [],
           actionCount: 0,
           runningCount: 0,
-          unreadDoneCount: 0,
+          doneCount: 0,
           sessions: [],
         };
         byKey.set(key, grp);
@@ -56,23 +64,14 @@ export function WorkspaceGroupList({
       if (s.git_branch && !grp.branches.includes(s.git_branch)) {
         grp.branches.push(s.git_branch);
       }
-      const ag = formatAgentLabel(s.agent);
-      if (!grp.agentLabels.includes(ag)) {
-        grp.agentLabels.push(ag);
+      const agKey = agentKey(s.agent);
+      if (!grp.uniqueAgents.some((a) => agentKey(a) === agKey)) {
+        grp.uniqueAgents.push(s.agent);
       }
 
-      const isAction =
-        (s.status === "WAITING_APPROVAL" && s.approval_confidence === "confirmed") ||
-        s.status === "WAITING_INPUT" ||
-        s.status === "ERROR";
-      const isRunning =
-        s.status === "RUNNING" ||
-        s.status === "STALLED" ||
-        (s.status === "WAITING_APPROVAL" && s.approval_confidence === "suspected");
-
-      if (isAction) grp.actionCount += 1;
-      else if (isRunning) grp.runningCount += 1;
-      else if (s.status === "COMPLETED" && s.flags.unread) grp.unreadDoneCount += 1;
+      if (isActionableSession(s)) grp.actionCount += 1;
+      else if (isRunningSession(s)) grp.runningCount += 1;
+      else if (s.status === "COMPLETED") grp.doneCount += 1;
     }
     return Array.from(byKey.values());
   }, [sessions]);
@@ -82,83 +81,93 @@ export function WorkspaceGroupList({
   };
 
   return (
-    <div className="space-y-3">
+    <div>
       {groups.map((grp) => {
         const collapsed = Boolean(collapsedMap[grp.key]);
-        const headerBorder =
-          grp.actionCount > 0
-            ? "border-amber-500/40 bg-slate-800/75"
-            : grp.runningCount > 0
-              ? "border-emerald-500/30 bg-slate-800/55"
-              : "border-slate-800 bg-slate-800/35";
-
         return (
-          <section
-            key={grp.key}
-            className={`overflow-hidden rounded-xl border ${headerBorder}`}
-          >
+          <section key={grp.key}>
             <button
               type="button"
               onClick={() => toggleGroup(grp.key)}
               title={grp.workspacePath ?? grp.projectName}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs transition hover:bg-slate-800/80"
+              className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-[11.5px] transition-colors hover:bg-[var(--hover)]"
+              style={{
+                background: "var(--well)",
+                borderBottom: "1px solid var(--hairline)",
+              }}
             >
               <div className="flex min-w-0 items-center gap-1.5">
-                <span className="text-[10px] text-slate-400">
-                  {collapsed ? "▸" : "▾"}
+                <span
+                  className="inline-flex shrink-0 transition-transform duration-150"
+                  style={{
+                    color: "var(--ink-3)",
+                    transform: collapsed ? "rotate(-90deg)" : "rotate(0deg)",
+                  }}
+                >
+                  <ChevronDownIcon size={11} />
                 </span>
-                <span className="truncate font-semibold text-slate-100">
+                <span
+                  className="truncate font-semibold"
+                  style={{ color: "var(--ink)" }}
+                >
                   {grp.projectName}
                 </span>
                 {grp.branches.length > 0 && (
-                  <span className="truncate font-mono text-[10px] text-slate-400">
+                  <span
+                    className="font-mono-tabular truncate text-[10.5px]"
+                    style={{ color: "var(--ink-3)" }}
+                  >
                     ({grp.branches.join(", ")})
                   </span>
                 )}
-                <span className="shrink-0 rounded bg-slate-900/80 px-1.5 py-0.5 text-[10px] text-slate-400">
-                  {grp.sessions.length} 会话
+                <span
+                  className="font-mono-tabular shrink-0 text-[10.5px]"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  {grp.sessions.length}
                 </span>
               </div>
 
-              <div className="flex shrink-0 items-center gap-1">
-                {grp.actionCount > 0 && (
-                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                    ▲ {grp.actionCount}
-                  </span>
-                )}
-                {grp.runningCount > 0 && (
-                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                    ● {grp.runningCount}
-                  </span>
-                )}
-                {grp.unreadDoneCount > 0 && (
-                  <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
-                    ✓ {grp.unreadDoneCount}
-                  </span>
-                )}
-                <span className="hidden max-w-[120px] truncate rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-300 sm:inline">
-                  {grp.agentLabels.join(" + ")}
-                </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <div className="flex items-center gap-1">
+                  {grp.uniqueAgents.slice(0, 4).map((ag) => (
+                    <AgentLogo key={agentKey(ag)} agent={ag} size={13} />
+                  ))}
+                </div>
+                <div className="font-mono-tabular flex items-center gap-1.5 text-[10.5px]">
+                  {grp.actionCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      style={{ color: "var(--st-wait)" }}
+                    >
+                      <span className="led-dot led-wait" />
+                      {grp.actionCount}
+                    </span>
+                  )}
+                  {grp.runningCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      style={{ color: "var(--st-running)" }}
+                    >
+                      <span className="led-dot led-running" />
+                      {grp.runningCount}
+                    </span>
+                  )}
+                  {grp.doneCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1"
+                      style={{ color: "var(--st-done)" }}
+                    >
+                      <span className="led-dot led-done" />
+                      {grp.doneCount}
+                    </span>
+                  )}
+                </div>
               </div>
             </button>
 
-            {/* Agent matrix sub-bar when multiple agents collaborate on the same repo */}
-            {grp.agentLabels.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1 border-t border-slate-800/70 bg-slate-900/40 px-3 py-1 text-[10px] text-slate-400">
-                <span>并行协作:</span>
-                {grp.agentLabels.map((ag) => (
-                  <span
-                    key={ag}
-                    className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-200"
-                  >
-                    {ag}
-                  </span>
-                ))}
-              </div>
-            )}
-
             {!collapsed && (
-              <div className="space-y-2 border-t border-slate-800/80 bg-slate-950/35 p-2">
+              <div>
                 {grp.sessions.map((s) => (
                   <SessionCard key={s.session_id} session={s} nowMs={nowMs} />
                 ))}

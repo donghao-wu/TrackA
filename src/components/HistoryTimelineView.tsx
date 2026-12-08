@@ -6,12 +6,29 @@ import {
   type SessionRecord,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
+import {
+  AgentLogo,
+  CheckIcon,
+  CopyIcon,
+  JumpIcon,
+  NoteIcon,
+  SearchIcon,
+  TrashIcon,
+} from "./Icons";
 
 function formatDayBucket(epochMs: number): string {
   const d = new Date(epochMs);
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const itemStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const todayStart = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const itemStart = new Date(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate(),
+  ).getTime();
   const diffDays = Math.round((todayStart - itemStart) / 86_400_000);
   if (diffDays === 0) return "今天";
   if (diffDays === 1) return "昨天";
@@ -28,33 +45,34 @@ function formatClock(epochMs: number): string {
   return `${hh}:${mm}`;
 }
 
-function statusShortLabel(s: SessionRecord): { text: string; cls: string } {
+function historyStatusVisual(s: SessionRecord): {
+  label: string;
+  ledClass: string;
+} {
   if (s.flags.archived || s.status === "ARCHIVED") {
-    return { text: "已归档", cls: "bg-slate-800 text-slate-400 border-slate-700" };
+    return { label: "已归档", ledClass: "led-idle" };
   }
   switch (s.status) {
     case "WAITING_APPROVAL":
-      return { text: "待审批", cls: "bg-amber-500/20 text-amber-300 border-amber-500/40" };
+      return { label: "待审批", ledClass: "led-wait" };
     case "WAITING_INPUT":
-      return { text: "待回复", cls: "bg-yellow-500/20 text-yellow-200 border-yellow-500/40" };
+      return { label: "待回复", ledClass: "led-wait" };
     case "ERROR":
-      return { text: "异常", cls: "bg-rose-500/20 text-rose-300 border-rose-500/40" };
+      return { label: "异常", ledClass: "led-error" };
     case "RUNNING":
-      return { text: "运行中", cls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40" };
+      return { label: "进行中", ledClass: "led-running" };
     case "STALLED":
-      return { text: "疑似卡死", cls: "bg-purple-500/20 text-purple-300 border-purple-500/40" };
+      return { label: "疑似卡死", ledClass: "led-wait" };
     case "COMPLETED":
-      return { text: "已完成", cls: "bg-sky-500/20 text-sky-300 border-sky-500/40" };
+      return { label: "已完成", ledClass: "led-done" };
     default:
-      return { text: "待命", cls: "bg-slate-800 text-slate-400 border-slate-700" };
+      return { label: "待命", ledClass: "led-idle" };
   }
 }
 
-export function HistoryTimelineView({
-  liveSignal,
-}: {
-  liveSignal: number;
-}) {
+const INITIAL_FOLD_COUNT = 8;
+
+export function HistoryTimelineView({ liveSignal }: { liveSignal: number }) {
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
   const [allProjects, setAllProjects] = useState<string[]>([]);
@@ -62,7 +80,6 @@ export function HistoryTimelineView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Load distinct 30-day project list whenever live sessions change
   useEffect(() => {
     void invoke<SessionRecord[]>("cmd_search_history", {
       days: 30,
@@ -70,15 +87,14 @@ export function HistoryTimelineView({
       project: null,
     })
       .then((all) => {
-        const names = Array.from(new Set(all.map((r) => r.project_name))).sort((a, b) =>
-          a.localeCompare(b),
+        const names = Array.from(new Set(all.map((r) => r.project_name))).sort(
+          (a, b) => a.localeCompare(b),
         );
         setAllProjects(names);
       })
       .catch(() => {});
   }, [liveSignal]);
 
-  // Query filtered 30-day history
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void invoke<SessionRecord[]>("cmd_search_history", {
@@ -93,20 +109,23 @@ export function HistoryTimelineView({
   }, [query, projectFilter, liveSignal]);
 
   const groupedByDay = useMemo(() => {
-    const buckets: { day: string; items: SessionRecord[] }[] = [];
-    for (const rec of records) {
+    const buckets: {
+      day: string;
+      items: { rec: SessionRecord; flatIdx: number }[];
+    }[] = [];
+    records.forEach((rec, flatIdx) => {
       const day = formatDayBucket(rec.status_changed_at_ms);
       const last = buckets[buckets.length - 1];
       if (last && last.day === day) {
-        last.items.push(rec);
+        last.items.push({ rec, flatIdx });
       } else {
-        buckets.push({ day, items: [rec] });
+        buckets.push({ day, items: [{ rec, flatIdx }] });
       }
-    }
+    });
     return buckets;
   }, [records]);
 
-  const handleCopyHandoff = async (sessionId: string) => {
+  const handleCopySummary = async (sessionId: string) => {
     try {
       const md = await invoke<string>("cmd_export_handoff_markdown", {
         sessionId,
@@ -115,7 +134,7 @@ export function HistoryTimelineView({
         setCopiedId(sessionId);
         setTimeout(() => {
           setCopiedId((cur) => (cur === sessionId ? null : cur));
-        }, 2000);
+        }, 1800);
       }
     } catch (err) {
       setFeedback(`导出失败: ${String(err)}`);
@@ -129,7 +148,7 @@ export function HistoryTimelineView({
         sessionId,
       });
       if (outcome === "not_found") {
-        setFeedback("原窗口已关闭，可点击「复制接力 MD」在新会话继续");
+        setFeedback("原窗口已关闭，可点击「复制摘要」在新会话延续");
         setTimeout(() => setFeedback(null), 3000);
       }
     } catch {
@@ -150,20 +169,41 @@ export function HistoryTimelineView({
 
   return (
     <div className="flex h-full flex-col">
-      {/* Search & Project Filter Bar */}
-      <div className="space-y-2 border-b border-slate-800/60 px-3 py-2">
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="全文检索 30 天目标、改动文件名、结论、分支或备忘..."
-          className="w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-slate-600"
-        />
-        <div className="flex items-center justify-between gap-2 text-[11px]">
+      {/* Compact Search & Project Filter Bar */}
+      <div
+        className="shrink-0 space-y-2 px-3.5 py-2"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center gap-2">
+          <div className="relative flex min-w-0 flex-1 items-center">
+            <SearchIcon
+              size={12}
+              className="pointer-events-none absolute left-2.5 text-[var(--ink-3)]"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="检索目标、改动文件、结论或备忘..."
+              className="h-7 w-full rounded-md pl-7 pr-2.5 text-[11.5px] outline-none transition-colors focus:border-[var(--accent-border)]"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink)",
+              }}
+            />
+          </div>
+
           <select
             value={projectFilter}
             onChange={(e) => setProjectFilter(e.target.value)}
-            className="max-w-[220px] cursor-pointer rounded-lg border border-slate-800 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-slate-600"
+            aria-label="按项目筛选历史"
+            className="h-7 max-w-[130px] shrink-0 cursor-pointer rounded-md px-2 text-[11px] outline-none"
+            style={{
+              background: "var(--well)",
+              border: "1px solid var(--hairline)",
+              color: "var(--ink-2)",
+            }}
           >
             <option value="">全部项目 ({allProjects.length})</option>
             {allProjects.map((p) => (
@@ -172,146 +212,187 @@ export function HistoryTimelineView({
               </option>
             ))}
           </select>
-          <span className="text-[10px] text-slate-500">
-            近 30 天共 {records.length} 条记录（超期归档自动清理）
-          </span>
         </div>
-        {feedback && (
-          <p className="text-[10px] text-amber-300">{feedback}</p>
-        )}
+
+        <div
+          className="font-mono-tabular flex items-center justify-between text-[10.5px]"
+          style={{ color: "var(--ink-3)" }}
+        >
+          <span>近 30 天 · {records.length} 条</span>
+          {feedback && (
+            <span style={{ color: "var(--st-wait)" }}>{feedback}</span>
+          )}
+        </div>
       </div>
 
-      {/* Timeline Body */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+      {/* Chronological Hairline Timeline */}
+      <div className="hud-scroller min-h-0 flex-1 text-[12px]">
         {groupedByDay.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center px-4 text-center text-xs text-slate-400">
-            <p className="font-medium text-slate-300">未检索到匹配的 30 天会话历史</p>
-            <p className="mt-1 text-[11px] text-slate-500">
-              支持按项目名、Git 分支、任务目标、改动文件路径或个人备忘检索
-            </p>
+          <div
+            className="flex h-full items-center justify-center px-6 text-center text-[12px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            暂无匹配的 30 天记录
           </div>
         ) : (
           groupedByDay.map((bucket) => (
-            <section key={bucket.day} className="space-y-2">
-              <div className="sticky top-0 z-10 flex items-center gap-2 bg-slate-900/95 py-0.5 text-[10px] font-semibold text-slate-400 backdrop-blur">
+            <section key={bucket.day}>
+              <div
+                className="sticky top-0 z-10 flex items-center justify-between px-3.5 py-1.5 text-[10.5px] font-medium backdrop-blur-md"
+                style={{
+                  background: "var(--well)",
+                  borderBottom: "1px solid var(--hairline)",
+                  color: "var(--ink-3)",
+                }}
+              >
                 <span>{bucket.day}</span>
-                <span className="h-px flex-1 bg-slate-800" />
-                <span>{bucket.items.length} 条</span>
+                <span className="font-mono-tabular">{bucket.items.length}</span>
               </div>
 
-              {bucket.items.map((s) => {
-                const st = statusShortLabel(s);
+              {bucket.items.map(({ rec: s, flatIdx }) => {
+                const vis = historyStatusVisual(s);
                 const isActive = !s.flags.archived && s.status !== "ARCHIVED";
+                const deferredClass =
+                  flatIdx >= INITIAL_FOLD_COUNT ? "history-deferred" : "";
+
                 return (
                   <div
                     key={s.session_id}
-                    className="rounded-xl border border-slate-800 bg-slate-800/45 p-2.5 transition hover:border-slate-700"
+                    className={`px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)] ${deferredClass}`}
+                    style={{ borderBottom: "1px solid var(--hairline)" }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                        <span
+                          className="font-mono-tabular shrink-0 text-[10.5px]"
+                          style={{ color: "var(--ink-3)" }}
+                        >
                           {formatClock(s.status_changed_at_ms)}
                         </span>
                         <span
-                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-semibold ${st.cls}`}
+                          className={`led-dot ${vis.ledClass}`}
+                          title={vis.label}
+                        />
+                        <span
+                          className="truncate text-[12px] font-semibold"
+                          style={{ color: "var(--ink)" }}
                         >
-                          {st.text}
-                        </span>
-                        <span className="truncate font-semibold text-slate-100">
                           {s.project_name}
                         </span>
                         {s.git_branch && (
-                          <span className="truncate font-mono text-[10px] text-slate-400">
+                          <span
+                            className="font-mono-tabular truncate text-[10.5px]"
+                            style={{ color: "var(--ink-3)" }}
+                          >
                             ({s.git_branch})
                           </span>
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-1.5">
                         {s.environment.type === "wsl" && (
-                          <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9px] text-indigo-300">
+                          <span
+                            className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                            style={{
+                              background: "var(--well)",
+                              border: "1px solid var(--hairline)",
+                              color: "var(--ink-2)",
+                            }}
+                          >
                             WSL:{s.environment.distro || "Linux"}
                           </span>
                         )}
-                        <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                          {formatAgentLabel(s.agent)}
+                        <span title={formatAgentLabel(s.agent)}>
+                          <AgentLogo agent={s.agent} size={14} />
                         </span>
                       </div>
                     </div>
 
                     {s.context.goal && (
-                      <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-slate-200">
+                      <p
+                        className="mt-1 line-clamp-2 text-[11.5px] leading-snug"
+                        style={{ color: "var(--ink-2)" }}
+                      >
                         {s.context.goal}
                       </p>
                     )}
 
                     {s.context.user_note && (
-                      <p className="mt-1 text-[11px] text-amber-200/90">
-                        📝 {s.context.user_note}
-                      </p>
+                      <div
+                        className="mt-1 flex items-center gap-1.5 text-[11px]"
+                        style={{ color: "var(--ink)" }}
+                      >
+                        <NoteIcon size={11} className="shrink-0 opacity-70" />
+                        <span className="truncate">{s.context.user_note}</span>
+                      </div>
                     )}
 
                     {s.context.last_agent_conclusion && (
-                      <div className="mt-1.5 line-clamp-2 rounded bg-slate-900/70 px-2 py-1 text-[10px] text-slate-300">
-                        <span className="mr-1 font-semibold text-sky-400">结论:</span>
+                      <p
+                        className="mt-1 line-clamp-1 pl-2 text-[11px]"
+                        style={{
+                          borderLeft: "2px solid var(--hairline)",
+                          color: "var(--ink-3)",
+                        }}
+                      >
                         {s.context.last_agent_conclusion}
-                      </div>
+                      </p>
                     )}
 
-                    {s.context.modified_files.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {s.context.modified_files.slice(-5).map((f) => (
-                          <span
-                            key={f}
-                            title={f}
-                            className="max-w-[180px] truncate rounded bg-slate-900/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-400"
-                          >
-                            {f}
-                          </span>
-                        ))}
-                        {s.context.modified_files.length > 5 && (
-                          <span className="px-1 text-[9px] text-slate-500">
-                            +{s.context.modified_files.length - 5}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-1.5 text-[10px]">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyHandoff(s.session_id)}
-                          className={`cursor-pointer rounded px-1.5 py-0.5 transition ${
-                            copiedId === s.session_id
-                              ? "bg-emerald-500/20 font-semibold text-emerald-300"
-                              : "bg-slate-900/70 text-slate-300 hover:bg-slate-700/70"
-                          }`}
-                        >
-                          {copiedId === s.session_id ? "已复制接力卡片 ✓" : "复制接力 MD"}
-                        </button>
-                        <span className="text-slate-500">
-                          工具 {s.context.tool_call_count} 次 · 文件{" "}
-                          {s.context.modified_files.length} 个
-                        </span>
-                      </div>
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                      <span
+                        className="font-mono-tabular"
+                        style={{ color: "var(--ink-3)" }}
+                      >
+                        {s.context.tool_call_count} tools ·{" "}
+                        {s.context.modified_files.length} files
+                      </span>
 
                       <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySummary(s.session_id)}
+                          className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded px-1.5 transition-colors hover:bg-[var(--well)]"
+                          style={{
+                            color:
+                              copiedId === s.session_id
+                                ? "var(--st-done)"
+                                : "var(--ink-2)",
+                          }}
+                          title="复制脱敏 Markdown 上下文摘要"
+                        >
+                          {copiedId === s.session_id ? (
+                            <CheckIcon size={11} />
+                          ) : (
+                            <CopyIcon size={11} />
+                          )}
+                          <span>
+                            {copiedId === s.session_id ? "已复制" : "复制摘要"}
+                          </span>
+                        </button>
+
                         {isActive && (
                           <button
                             type="button"
                             onClick={() => void handleJump(s.session_id)}
-                            className="cursor-pointer rounded bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-300 hover:bg-emerald-500/30"
+                            className="inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded px-1.5 transition-colors hover:bg-[var(--accent-soft)]"
+                            style={{ color: "var(--accent)" }}
+                            title="跳回窗口"
                           >
-                            跳回 ↗
+                            <span>跳回</span>
+                            <JumpIcon size={10} />
                           </button>
                         )}
+
                         <button
                           type="button"
                           onClick={() => void handleDelete(s.session_id)}
-                          className="cursor-pointer rounded px-1.5 py-0.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                          className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--st-error-soft)] hover:text-[var(--st-error)]"
+                          style={{ color: "var(--ink-3)" }}
+                          title="删除记录"
+                          aria-label="删除历史记录"
                         >
-                          删除
+                          <TrashIcon size={11} />
                         </button>
                       </div>
                     </div>

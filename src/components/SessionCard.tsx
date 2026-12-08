@@ -1,17 +1,35 @@
-import { useState } from "react";
+import {
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
   formatElapsed,
+  toViewTransitionName,
   type FocusOutcome,
   type SessionRecord,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
+import {
+  AgentLogo,
+  ArchiveIcon,
+  BellOffIcon,
+  CheckIcon,
+  CircleOutlineIcon,
+  CopyIcon,
+  JumpIcon,
+  NoteIcon,
+  PinIcon,
+} from "./Icons";
 
 interface StatusMeta {
   label: string;
-  badgeClass: string;
-  borderAccent: string;
+  ledClass: string;
+  textColor: string;
+  railColor: string | null;
 }
 
 function getStatusMeta(s: SessionRecord): StatusMeta {
@@ -19,54 +37,60 @@ function getStatusMeta(s: SessionRecord): StatusMeta {
     if (s.approval_confidence === "confirmed") {
       return {
         label: "待审批",
-        badgeClass: "bg-amber-500/20 text-amber-300 border-amber-500/50",
-        borderAccent: "border-l-amber-400",
+        ledClass: "led-wait",
+        textColor: "var(--st-wait)",
+        railColor: "var(--st-wait)",
       };
     }
     return {
       label: "疑似等待",
-      badgeClass: "bg-amber-500/10 text-amber-200/80 border-amber-500/30",
-      borderAccent: "border-l-amber-300/60",
+      ledClass: "led-wait",
+      textColor: "var(--st-wait)",
+      railColor: null,
     };
   }
   switch (s.status) {
     case "WAITING_INPUT":
       return {
         label: "待回复",
-        badgeClass: "bg-yellow-500/20 text-yellow-200 border-yellow-500/45",
-        borderAccent: "border-l-yellow-400",
+        ledClass: "led-wait",
+        textColor: "var(--st-wait)",
+        railColor: "var(--st-wait)",
       };
     case "ERROR":
       return {
         label: "异常",
-        badgeClass: "bg-rose-500/20 text-rose-300 border-rose-500/50",
-        borderAccent: "border-l-rose-500",
+        ledClass: "led-error",
+        textColor: "var(--st-error)",
+        railColor: "var(--st-error)",
       };
     case "RUNNING":
       return {
-        label: "运行中",
-        badgeClass: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-        borderAccent: "border-l-emerald-400",
+        label: "进行中",
+        ledClass: "led-running",
+        textColor: "var(--st-running)",
+        railColor: null,
       };
     case "STALLED":
       return {
         label: "疑似卡死",
-        badgeClass: "bg-purple-500/20 text-purple-300 border-purple-500/45",
-        borderAccent: "border-l-purple-400",
+        ledClass: "led-wait",
+        textColor: "var(--st-wait)",
+        railColor: "var(--st-wait)",
       };
     case "COMPLETED":
       return {
         label: s.flags.unread ? "已完成" : "已阅",
-        badgeClass: s.flags.unread
-          ? "bg-sky-500/20 text-sky-300 border-sky-500/45"
-          : "bg-slate-700/50 text-slate-300 border-slate-600/40",
-        borderAccent: s.flags.unread ? "border-l-sky-400" : "border-l-slate-600",
+        ledClass: "led-done",
+        textColor: "var(--st-done)",
+        railColor: null,
       };
     default:
       return {
         label: "待命",
-        badgeClass: "bg-slate-700/40 text-slate-400 border-slate-600/40",
-        borderAccent: "border-l-slate-700",
+        ledClass: "led-idle",
+        textColor: "var(--ink-3)",
+        railColor: null,
       };
   }
 }
@@ -74,19 +98,17 @@ function getStatusMeta(s: SessionRecord): StatusMeta {
 export function SessionCard({
   session,
   nowMs,
+  enableViewTransition = false,
 }: {
   session: SessionRecord;
   nowMs: number;
+  enableViewTransition?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(
-    session.status === "WAITING_APPROVAL" ||
-      session.status === "WAITING_INPUT" ||
-      session.status === "ERROR",
-  );
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
-  const [copiedHandoff, setCopiedHandoff] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const skipNextBlurSaveRef = useRef(false);
 
   const meta = getStatusMeta(session);
   const elapsed = formatElapsed(session.status_changed_at_ms, nowMs);
@@ -95,6 +117,18 @@ export function SessionCard({
   ).length;
   const totalSteps = session.context.steps.length;
   const pct = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : 0;
+  const isBlocker =
+    session.status === "WAITING_APPROVAL" ||
+    session.status === "WAITING_INPUT" ||
+    session.status === "ERROR";
+
+  const summaryLine =
+    isBlocker && session.status_reason
+      ? session.status_reason
+      : session.context.goal ??
+        session.context.current_focus ??
+        session.context.last_tool_call ??
+        "等待任务输入...";
 
   const saveNote = async () => {
     setEditingNote(false);
@@ -106,13 +140,15 @@ export function SessionCard({
     });
   };
 
-  const handleJump = async () => {
+  const handleJump = async (e?: MouseEvent) => {
+    e?.preventDefault();
+    e?.stopPropagation();
     try {
       const outcome = await invoke<FocusOutcome>("cmd_jump_to_session", {
         sessionId: session.session_id,
       });
       if (outcome === "not_found") {
-        setJumpFeedback("未找到原窗口，请手动切回对应终端/IDE");
+        setJumpFeedback("未找到原窗口，请手动切回对应终端或 IDE");
         setTimeout(() => setJumpFeedback(null), 3000);
       }
     } catch {
@@ -121,15 +157,15 @@ export function SessionCard({
     }
   };
 
-  const handleCopyHandoff = async () => {
+  const handleCopySummary = async () => {
     try {
       const md = await invoke<string>("cmd_export_handoff_markdown", {
         sessionId: session.session_id,
       });
       const ok = await copyTextToClipboard(md);
       if (ok) {
-        setCopiedHandoff(true);
-        setTimeout(() => setCopiedHandoff(false), 2000);
+        setCopiedSummary(true);
+        setTimeout(() => setCopiedSummary(false), 1800);
       } else {
         setJumpFeedback("复制剪贴板失败");
         setTimeout(() => setJumpFeedback(null), 2500);
@@ -140,313 +176,434 @@ export function SessionCard({
     }
   };
 
+  const rowStyle: CSSProperties = {
+    borderBottom: "1px solid var(--hairline)",
+    ...(enableViewTransition
+      ? { viewTransitionName: toViewTransitionName(session.session_id) }
+      : {}),
+  };
+
   return (
-    <div
-      className={`rounded-xl border border-slate-800 border-l-[3px] ${meta.borderAccent} bg-slate-800/55 p-3 text-xs transition hover:border-slate-700`}
+    <details
+      className={`session-details relative ${enableViewTransition ? "session-vt-row" : ""}`}
+      style={rowStyle}
     >
-      {/* Top Row: Status + Elapsed + Project + Branch + Agent */}
-      <div
-        className="flex cursor-pointer items-center justify-between gap-2"
-        onClick={() => setExpanded((v) => !v)}
-      >
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span
-            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
-          >
-            {meta.label} · {elapsed}
-          </span>
-          <span className="truncate font-semibold text-slate-100">
-            {session.project_name}
-            {session.disambiguation_index > 0
-              ? ` #${session.disambiguation_index}`
-              : ""}
-          </span>
-          {session.git_branch && (
-            <span className="truncate font-mono text-[10px] text-slate-400">
-              ({session.git_branch})
-            </span>
-          )}
-          {session.flags.pinned && (
-            <span className="text-[10px] text-amber-300" title="已置顶">
-              📌
-            </span>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {session.environment.type === "wsl" && (
-            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9px] text-indigo-300">
-              WSL:{session.environment.distro || "Linux"}
-            </span>
-          )}
-          <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-            {formatAgentLabel(session.agent)}
-          </span>
-        </div>
-      </div>
-
-      {/* Goal Line */}
-      {session.context.goal && (
-        <p
-          onClick={() => setExpanded((v) => !v)}
-          className="mt-1.5 cursor-pointer line-clamp-2 text-[11px] leading-relaxed text-slate-200"
-        >
-          {session.context.goal}
-        </p>
+      {meta.railColor && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-0 w-[2px]"
+          style={{ background: meta.railColor }}
+        />
       )}
 
-      {/* Blocker / Status Reason */}
-      {session.status_reason &&
-        session.status !== "RUNNING" &&
-        session.status !== "IDLE" && (
-          <div className="mt-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">
-            {session.status_reason}
-          </div>
-        )}
-
-      {/* Dual-Mode Progress Row (Structured Steps Bar OR Tool/File Stats Fallback) */}
-      <div
-        className="mt-2 flex cursor-pointer items-center justify-between gap-2 text-[10px] text-slate-400"
-        onClick={() => setExpanded((v) => !v)}
-      >
-        {totalSteps > 0 ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-slate-700">
-              <div
-                className="h-full rounded-full bg-emerald-400 transition-all"
-                style={{ width: `${pct}%` }}
-              />
-            </div>
-            <span className="shrink-0 font-mono text-slate-300">
-              {doneSteps}/{totalSteps}
+      {/* Default Collapsed Row: 1-second scan (Status + Elapsed + Project/Branch + Official Logo + Jump) */}
+      <summary className="cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)]">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
+            <span className={`led-dot ${meta.ledClass}`} />
+            <span
+              className="shrink-0 text-[11.5px] font-medium"
+              style={{ color: meta.textColor }}
+            >
+              {meta.label}
             </span>
-            {session.context.current_focus && (
-              <span className="truncate text-slate-400">
-                · {session.context.current_focus}
+            <span
+              className="font-mono-tabular shrink-0 text-[11px]"
+              style={{ color: "var(--ink-3)" }}
+            >
+              {elapsed}
+            </span>
+            <span style={{ color: "var(--ink-3)" }}>·</span>
+            <span
+              className="truncate text-[12.5px] font-semibold"
+              style={{ color: "var(--ink)" }}
+            >
+              {session.project_name}
+              {session.disambiguation_index > 0
+                ? ` #${session.disambiguation_index}`
+                : ""}
+            </span>
+            {session.git_branch && (
+              <span
+                className="font-mono-tabular truncate text-[11px]"
+                style={{ color: "var(--ink-3)" }}
+              >
+                ({session.git_branch})
+              </span>
+            )}
+            {session.flags.pinned && (
+              <span
+                className="shrink-0"
+                style={{ color: "var(--st-wait)" }}
+                title="已置顶"
+              >
+                <PinIcon size={11} />
               </span>
             )}
           </div>
-        ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
-            <span>
-              已执行 {session.context.tool_call_count} 次工具 · 改动{" "}
-              {session.context.modified_files.length} 个文件
-            </span>
-            {session.context.last_tool_call && (
-              <span className="truncate text-slate-500">
-                · {session.context.last_tool_call}
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {session.environment.type === "wsl" && (
+              <span
+                className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                style={{
+                  border: "1px solid var(--hairline)",
+                  background: "var(--well)",
+                  color: "var(--ink-2)",
+                }}
+              >
+                WSL:{session.environment.distro || "Linux"}
               </span>
             )}
-          </div>
-        )}
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {session.active_subagent_count > 0 && (
-            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9px] text-emerald-300">
-              +{session.active_subagent_count} 子代理
+            <span
+              className="inline-flex items-center"
+              title={formatAgentLabel(session.agent)}
+            >
+              <AgentLogo agent={session.agent} size={14} />
             </span>
-          )}
-          <span className="text-slate-500">{expanded ? "▲" : "▼"}</span>
+            <button
+              type="button"
+              onClick={(e) => void handleJump(e)}
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+              style={{ color: "var(--ink-3)" }}
+              title="跳回对应窗口"
+              aria-label={`跳回 ${session.project_name} 窗口`}
+            >
+              <JumpIcon size={12} />
+            </button>
+          </div>
         </div>
-      </div>
 
-      {/* Expandable 3-Second Context Recovery Details */}
-      {expanded && (
-        <div className="mt-2.5 space-y-2 border-t border-slate-700/60 pt-2">
-          {totalSteps > 0 && (
-            <ul className="space-y-1 text-[11px]">
-              {session.context.steps.map((st, idx) => (
-                <li key={idx} className="flex items-start gap-1.5">
-                  <span className="mt-0.5 shrink-0 font-mono text-[10px]">
-                    {st.status === "done" ? (
-                      <span className="text-emerald-400">☑</span>
-                    ) : st.status === "in_progress" ? (
-                      <span className="text-amber-300">◉</span>
-                    ) : (
-                      <span className="text-slate-500">☐</span>
-                    )}
-                  </span>
-                  <span
-                    className={
-                      st.status === "done"
-                        ? "text-slate-400 line-through"
-                        : st.status === "in_progress"
-                          ? "font-medium text-slate-100"
-                          : "text-slate-300"
-                    }
-                  >
-                    {st.title}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
+        <p
+          className="mt-1 truncate text-[12px] leading-snug"
+          style={{ color: isBlocker ? "var(--ink)" : "var(--ink-2)" }}
+        >
+          {summaryLine}
+        </p>
+      </summary>
 
-          {session.context.last_agent_conclusion && (
-            <div className="rounded-lg bg-slate-900/75 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-300">
-              <span className="mr-1 text-[10px] font-semibold text-sky-400">
-                最新结论:
-              </span>
-              {session.context.last_agent_conclusion}
+      {/* Click-to-Expand Detail Well (3-Second Full Context Recovery) */}
+      <div className="px-3.5 pb-3 pt-0.5">
+        <div
+          className="hud-well space-y-2.5 rounded-lg p-2.5 text-[11.5px]"
+          style={{
+            background: "var(--well)",
+            border: "1px solid var(--hairline)",
+          }}
+        >
+          {/* Full Goal if collapsed line showed blocker reason */}
+          {isBlocker && session.status_reason && session.context.goal && (
+            <div className="leading-relaxed" style={{ color: "var(--ink-2)" }}>
+              {session.context.goal}
             </div>
           )}
 
-          {session.context.modified_files.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {session.context.modified_files.slice(-8).map((f) => (
-                <span
-                  key={f}
-                  className="max-w-[190px] truncate rounded bg-slate-900/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
-                  title={f}
+          {/* Dual-Mode Progress: Linear Bar + Step Ratio OR Tool/File Telemetry */}
+          {totalSteps > 0 ? (
+            <div className="space-y-2">
+              <div className="flex items-center gap-2.5">
+                <div
+                  className="h-[3px] flex-1 overflow-hidden rounded-full"
+                  style={{ background: "var(--hairline)" }}
                 >
-                  {f}
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${pct}%`,
+                      background:
+                        session.status === "COMPLETED" || doneSteps === totalSteps
+                          ? "var(--st-done)"
+                          : "var(--st-running)",
+                    }}
+                  />
+                </div>
+                <span
+                  className="font-mono-tabular shrink-0 text-[11px]"
+                  style={{ color: "var(--ink-2)" }}
+                >
+                  {doneSteps}/{totalSteps}
                 </span>
-              ))}
-              {session.context.modified_files.length > 8 && (
-                <span className="px-1 text-[10px] text-slate-500">
-                  +{session.context.modified_files.length - 8}
+              </div>
+
+              <ul className="space-y-1">
+                {session.context.steps.map((st, idx) => (
+                  <li key={idx} className="flex items-start gap-2">
+                    <span className="mt-0.5 shrink-0">
+                      {st.status === "done" ? (
+                        <CheckIcon
+                          size={12}
+                          className="text-[var(--st-done)]"
+                        />
+                      ) : st.status === "in_progress" ? (
+                        <span
+                          className={`led-dot mt-[2px] ${isBlocker ? "led-wait" : "led-running"}`}
+                        />
+                      ) : (
+                        <CircleOutlineIcon
+                          size={11}
+                          className="text-[var(--ink-3)]"
+                        />
+                      )}
+                    </span>
+                    <span
+                      style={{
+                        color:
+                          st.status === "done"
+                            ? "var(--ink-3)"
+                            : st.status === "in_progress"
+                              ? "var(--ink)"
+                              : "var(--ink-2)",
+                      }}
+                    >
+                      {st.title}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div
+              className="font-mono-tabular flex items-center justify-between gap-2 text-[11px]"
+              style={{ color: "var(--ink-3)" }}
+            >
+              <span className="truncate">
+                {session.context.tool_call_count} tools ·{" "}
+                {session.context.modified_files.length} files
+                {session.context.last_tool_call
+                  ? ` · ${session.context.last_tool_call}`
+                  : ""}
+              </span>
+              {session.active_subagent_count > 0 && (
+                <span
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                  style={{
+                    background: "var(--st-running-soft)",
+                    color: "var(--st-running)",
+                  }}
+                >
+                  +{session.active_subagent_count} sub
                 </span>
               )}
             </div>
           )}
 
-          {/* Inline Editable Personal Context Note */}
-          <div className="text-[11px]">
+          {/* Modified Files */}
+          {session.context.modified_files.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {session.context.modified_files.slice(-6).map((f) => (
+                <span
+                  key={f}
+                  title={f}
+                  className="font-mono-tabular max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10.5px]"
+                  style={{
+                    background: "var(--shell-solid)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-2)",
+                  }}
+                >
+                  {f}
+                </span>
+              ))}
+              {session.context.modified_files.length > 6 && (
+                <span
+                  className="font-mono-tabular px-1 text-[10.5px]"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  +{session.context.modified_files.length - 6}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Latest Agent Conclusion */}
+          {session.context.last_agent_conclusion && (
+            <div
+              className="pl-2.5 leading-relaxed"
+              style={{
+                borderLeft: "2px solid var(--accent)",
+                color: "var(--ink-2)",
+              }}
+            >
+              {session.context.last_agent_conclusion}
+            </div>
+          )}
+
+          {/* Inline Personal Context Note */}
+          <div>
             {editingNote ? (
               <input
                 type="text"
                 autoFocus
                 value={noteDraft}
                 onChange={(e) => setNoteDraft(e.target.value)}
-                onBlur={() => void saveNote()}
+                onBlur={() => {
+                  if (skipNextBlurSaveRef.current) {
+                    skipNextBlurSaveRef.current = false;
+                    return;
+                  }
+                  void saveNote();
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void saveNote();
-                  if (e.key === "Escape") {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipNextBlurSaveRef.current = true;
+                    void saveNote();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipNextBlurSaveRef.current = true;
                     setNoteDraft(session.context.user_note ?? "");
                     setEditingNote(false);
                   }
                 }}
-                placeholder="输入一句个人备忘（回车保存）..."
-                className="w-full rounded-md border border-sky-500/60 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 outline-none"
+                placeholder="输入个人备忘，回车保存..."
+                className="h-7 w-full rounded-md px-2 text-[11.5px] outline-none"
+                style={{
+                  background: "var(--shell-solid)",
+                  border: "1px solid var(--accent-border)",
+                  color: "var(--ink)",
+                }}
               />
             ) : (
               <button
                 type="button"
                 onClick={() => {
+                  skipNextBlurSaveRef.current = false;
                   setNoteDraft(session.context.user_note ?? "");
                   setEditingNote(true);
                 }}
-                className="w-full cursor-pointer rounded-md border border-dashed border-slate-700/80 bg-slate-900/40 px-2 py-1 text-left text-[11px] text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+                className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[11.5px] transition-colors hover:border-[var(--rim)]"
+                style={{
+                  background: "var(--shell-solid)",
+                  border: "1px solid var(--hairline)",
+                  color: session.context.user_note ? "var(--ink)" : "var(--ink-3)",
+                }}
               >
-                {session.context.user_note ? (
-                  <span className="text-amber-200/90">
-                    📝 {session.context.user_note}
-                  </span>
-                ) : (
-                  "+ 添加个人备忘..."
-                )}
+                <NoteIcon size={11} className="shrink-0 opacity-70" />
+                <span className="truncate">
+                  {session.context.user_note || "添加个人备忘..."}
+                </span>
               </button>
             )}
           </div>
 
-          {session.host_window.host_app && (
-            <div className="text-[10px] text-slate-500">
-              宿主窗口: {session.host_window.host_app} · 目录:{" "}
-              {session.project_name}
+          {jumpFeedback && (
+            <p className="text-[10.5px]" style={{ color: "var(--st-wait)" }}>
+              {jumpFeedback}
+            </p>
+          )}
+
+          {/* Quiet Utility Toolbar + Primary Jump CTA */}
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void invoke("cmd_set_pinned", {
+                    sessionId: session.session_id,
+                    pinned: !session.flags.pinned,
+                  })
+                }
+                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
+                style={{
+                  color: session.flags.pinned ? "var(--st-wait)" : "var(--ink-3)",
+                  background: session.flags.pinned
+                    ? "var(--st-wait-soft)"
+                    : "transparent",
+                }}
+                title={session.flags.pinned ? "取消置顶" : "置顶"}
+                aria-label={session.flags.pinned ? "取消置顶" : "置顶"}
+              >
+                <PinIcon size={12} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  void invoke("cmd_set_muted", {
+                    sessionId: session.session_id,
+                    muted: !session.flags.muted,
+                  })
+                }
+                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
+                style={{
+                  color: session.flags.muted ? "var(--ink)" : "var(--ink-3)",
+                  background: session.flags.muted ? "var(--hover)" : "transparent",
+                }}
+                title={session.flags.muted ? "取消静音" : "静音通知"}
+                aria-label={session.flags.muted ? "取消静音" : "静音通知"}
+              >
+                <BellOffIcon size={12} />
+              </button>
+
+              {session.flags.unread && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke("cmd_mark_read", {
+                      sessionId: session.session_id,
+                    })
+                  }
+                  className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--st-done-soft)]"
+                  style={{ color: "var(--st-done)" }}
+                  title="标记已读"
+                  aria-label="标记已读"
+                >
+                  <CheckIcon size={12} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => void handleCopySummary()}
+                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] transition-colors hover:bg-[var(--hover)]"
+                style={{
+                  color: copiedSummary ? "var(--st-done)" : "var(--ink-2)",
+                  background: copiedSummary
+                    ? "var(--st-done-soft)"
+                    : "transparent",
+                }}
+                title="复制脱敏 Markdown 上下文摘要，便于粘贴给其他 Agent 延续任务"
+              >
+                {copiedSummary ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+                <span>{copiedSummary ? "已复制" : "复制摘要"}</span>
+              </button>
+
+              {!session.flags.archived && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke("cmd_archive_session", {
+                      sessionId: session.session_id,
+                    })
+                  }
+                  className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
+                  style={{ color: "var(--ink-3)" }}
+                  title="归档会话"
+                  aria-label="归档会话"
+                >
+                  <ArchiveIcon size={12} />
+                </button>
+              )}
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Jump feedback & Action Footer */}
-      {jumpFeedback && (
-        <p className="mt-1.5 text-[10px] text-amber-300">{jumpFeedback}</p>
-      )}
-
-      <div className="mt-2.5 flex items-center justify-between gap-1 border-t border-slate-800/80 pt-2">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() =>
-              void invoke("cmd_set_pinned", {
-                sessionId: session.session_id,
-                pinned: !session.flags.pinned,
-              })
-            }
-            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition ${
-              session.flags.pinned
-                ? "bg-amber-500/20 text-amber-300"
-                : "text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
-            }`}
-          >
-            {session.flags.pinned ? "取消置顶" : "置顶"}
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              void invoke("cmd_set_muted", {
-                sessionId: session.session_id,
-                muted: !session.flags.muted,
-              })
-            }
-            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition ${
-              session.flags.muted
-                ? "bg-slate-700 text-slate-200"
-                : "text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
-            }`}
-          >
-            {session.flags.muted ? "已静音" : "静音"}
-          </button>
-          {session.flags.unread && (
             <button
               type="button"
-              onClick={() =>
-                void invoke("cmd_mark_read", { sessionId: session.session_id })
-              }
-              className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/20"
+              onClick={(e) => void handleJump(e)}
+              className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-opacity hover:opacity-90 active:scale-[0.98]"
+              style={{
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent-border)",
+                color: "var(--accent)",
+              }}
             >
-              已读
+              <span>跳回窗口</span>
+              <JumpIcon size={11} />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleCopyHandoff()}
-            title="一键复制脱敏 Markdown 会话接力卡片，粘贴给另一个 Agent 继续推进"
-            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition ${
-              copiedHandoff
-                ? "bg-emerald-500/20 font-semibold text-emerald-300"
-                : "text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
-            }`}
-          >
-            {copiedHandoff ? "已复制 ✓" : "接力 MD"}
-          </button>
-          {session.flags.archived ? (
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-500">
-              已归档
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() =>
-                void invoke("cmd_archive_session", {
-                  sessionId: session.session_id,
-                })
-              }
-              className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
-            >
-              归档
-            </button>
-          )}
+          </div>
         </div>
-
-        <button
-          type="button"
-          onClick={() => void handleJump()}
-          className="cursor-pointer rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition hover:bg-emerald-500/30"
-        >
-          跳回窗口 ↗
-        </button>
       </div>
-    </div>
+    </details>
   );
 }
