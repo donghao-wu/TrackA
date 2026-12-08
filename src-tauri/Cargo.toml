@@ -17,5 +17,7 @@ tracka-protocol = { path = "../crates/tracka-protocol" }
 tracka-engine = { path = "../crates/tracka-engine" }
 tracka-platform = { path = "../crates/tracka-platform" }
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
 serde.workspace = true
 serde_json.workspace = true

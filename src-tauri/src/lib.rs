@@ -2,24 +2,37 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, PhysicalPosition, State,
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent,
 };
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{
-    DetectReport, EngineConfig, HookBackupRecord, IngestStatsSnapshot, TrackaEngine,
+    AppSettings, DetectReport, EngineConfig, HookBackupRecord, IngestStatsSnapshot,
+    StatusTransitionEvent, TrackaEngine,
+};
+use tracka_platform::{
+    create_platform_bridge, foreground_matches_session, FocusOutcome, ForegroundInfo,
+    PlatformBridge,
 };
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, RawHookEnvelope, SessionRecord, SessionSummaryCounts,
-    StaleNagEvent,
+    tracka_data_dir, AgentKind, RawHookEnvelope, SessionRecord, SessionStatus,
+    SessionSummaryCounts, StaleNagEvent,
 };
 
-/// Holds an immutable `Arc<TrackaEngine>` (no outer `Mutex`!) so re-entrant listener callbacks
-/// invoked during `update_user_note` / `set_pinned` / `mark_read` / `archive_session` can NEVER deadlock.
+const DWELL_AUTO_ACK_SECS: u64 = 3;
+
 struct AppState {
     engine: Arc<TrackaEngine>,
+    platform: Arc<dyn PlatformBridge>,
+    drawer_pinned: Arc<AtomicBool>,
+    user_hid_pill: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Serialize)]
@@ -72,6 +85,15 @@ fn cmd_set_pinned(
 }
 
 #[tauri::command]
+fn cmd_set_muted(
+    state: State<'_, AppState>,
+    session_id: String,
+    muted: bool,
+) -> Result<(), String> {
+    state.engine.set_muted(&session_id, muted)
+}
+
+#[tauri::command]
 fn cmd_mark_read(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.engine.mark_read(&session_id)
 }
@@ -79,6 +101,50 @@ fn cmd_mark_read(state: State<'_, AppState>, session_id: String) -> Result<(), S
 #[tauri::command]
 fn cmd_archive_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
     state.engine.archive_session(&session_id)
+}
+
+#[tauri::command]
+fn cmd_jump_to_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<FocusOutcome, String> {
+    let session = state
+        .engine
+        .get_session(&session_id)
+        .ok_or_else(|| "Session not found".to_string())?;
+    let outcome = state
+        .platform
+        .focus_session_window(&session.host_window)
+        .map_err(|e| e.to_string())?;
+    let _ = state.engine.mark_read(&session_id);
+    if !state.drawer_pinned.load(Ordering::Relaxed) {
+        if let Some(drawer) = app.get_webview_window("drawer") {
+            let _ = drawer.hide();
+        }
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+fn cmd_get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.engine.get_settings()
+}
+
+#[tauri::command]
+fn cmd_update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state.engine.update_settings(&settings)?;
+    let _ = app.emit("settings:updated", &settings);
+    Ok(settings)
+}
+
+#[tauri::command]
+fn cmd_set_drawer_pinned(state: State<'_, AppState>, pinned: bool) {
+    state.drawer_pinned.store(pinned, Ordering::Relaxed);
 }
 
 #[tauri::command]
@@ -111,8 +177,8 @@ fn cmd_uninstall_agent_hooks(
 }
 
 #[tauri::command]
-fn cmd_toggle_drawer(app: AppHandle) {
-    toggle_drawer_window(&app);
+fn cmd_toggle_drawer(app: AppHandle, state: State<'_, AppState>) {
+    toggle_drawer_window(&app, state.platform.as_ref());
 }
 
 #[tauri::command]
@@ -120,6 +186,19 @@ fn cmd_hide_drawer(app: AppHandle) {
     if let Some(drawer) = app.get_webview_window("drawer") {
         let _ = drawer.hide();
     }
+}
+
+#[tauri::command]
+fn cmd_hide_pill(app: AppHandle, state: State<'_, AppState>) {
+    state.user_hid_pill.store(true, Ordering::Relaxed);
+    if let Some(pill) = app.get_webview_window("pill") {
+        let _ = pill.hide();
+    }
+}
+
+#[tauri::command]
+fn cmd_snap_pill_position(app: AppHandle, state: State<'_, AppState>) {
+    snap_and_save_pill(&app, &state.engine, state.platform.as_ref());
 }
 
 fn stage_stable_hook_binary() -> Result<PathBuf, String> {
@@ -157,17 +236,46 @@ fn stage_stable_hook_binary() -> Result<PathBuf, String> {
     }
 }
 
-fn toggle_pill_window(app: &AppHandle) {
-    if let Some(pill) = app.get_webview_window("pill") {
-        if pill.is_visible().unwrap_or(false) {
-            let _ = pill.hide();
-        } else {
-            let _ = pill.show();
+fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+        let (cx, cy) = platform.clamp_to_visible_monitors(pos.x, pos.y, size.width, size.height);
+        if cx != pos.x || cy != pos.y {
+            let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+        }
+        let mut settings = engine.get_settings();
+        if settings.pill_x != Some(cx) || settings.pill_y != Some(cy) {
+            settings.pill_x = Some(cx);
+            settings.pill_y = Some(cy);
+            let _ = engine.update_settings(&settings);
         }
     }
 }
 
-fn toggle_drawer_window(app: &AppHandle) {
+fn toggle_pill_window(app: &AppHandle, user_hid: &AtomicBool, platform: &dyn PlatformBridge) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        if pill.is_visible().unwrap_or(false) {
+            user_hid.store(true, Ordering::Relaxed);
+            let _ = pill.hide();
+        } else {
+            user_hid.store(false, Ordering::Relaxed);
+            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+                let (cx, cy) =
+                    platform.clamp_to_visible_monitors(pos.x, pos.y, size.width, size.height);
+                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+            }
+            let _ = pill.show();
+            #[cfg(windows)]
+            if let Ok(hwnd) = pill.hwnd() {
+                let _ = platform.configure_non_activating_pill(hwnd.0 as usize);
+            }
+        }
+    }
+}
+
+fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
     let Some(drawer) = app.get_webview_window("drawer") else {
         return;
     };
@@ -177,11 +285,32 @@ fn toggle_drawer_window(app: &AppHandle) {
         return;
     }
 
+    let drawer_size = drawer
+        .outer_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((444, 584));
+
     if let Some(pill) = app.get_webview_window("pill") {
-        if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
-            let target_x = pos.x.max(16);
-            let target_y = pos.y + (size.height as i32) + 8;
-            let _ = drawer.set_position(PhysicalPosition::new(target_x, target_y));
+        if pill.is_visible().unwrap_or(false) {
+            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+                let (dx, dy) = platform.compute_drawer_anchor(
+                    pos.x,
+                    pos.y,
+                    size.width,
+                    size.height,
+                    drawer_size.0,
+                    drawer_size.1,
+                );
+                let _ = drawer.set_position(PhysicalPosition::new(dx, dy));
+            }
+        } else {
+            // Pill hidden: center drawer on primary monitor
+            let monitors = platform.monitor_work_rects();
+            if let Some(primary) = monitors.first() {
+                let cx = primary.left + (primary.width() - drawer_size.0 as i32) / 2;
+                let cy = primary.top + (primary.height() - drawer_size.1 as i32) / 3;
+                let _ = drawer.set_position(PhysicalPosition::new(cx.max(16), cy.max(16)));
+            }
         }
     }
 
@@ -189,32 +318,162 @@ fn toggle_drawer_window(app: &AppHandle) {
     let _ = drawer.set_focus();
 }
 
-fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
-    let toggle_drawer_item =
-        MenuItem::with_id(app, "toggle_drawer", "Open / Hide Drawer", true, None::<&str>)?;
-    let toggle_pill_item =
-        MenuItem::with_id(app, "toggle_pill", "Show / Hide Floating Pill", true, None::<&str>)?;
+fn dispatch_status_toast(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+    tr: &StatusTransitionEvent,
+) {
+    let settings = engine.get_settings();
+    if settings.dnd {
+        return;
+    }
+    let s = &tr.session;
+    if s.status == SessionStatus::Completed && !settings.notify_on_completed {
+        return;
+    }
+    // Fine-grained focus suppression: suppress ONLY when exact active window + project title matches!
+    if let Some(fg) = platform.get_foreground_window_info() {
+        if foreground_matches_session(&fg, s.host_window.host_app.as_deref(), &s.project_name) {
+            return;
+        }
+    }
+
+    let status_label = match s.status {
+        SessionStatus::WaitingApproval => "待审批",
+        SessionStatus::WaitingInput => "待回复",
+        SessionStatus::Error => "执行异常",
+        SessionStatus::Stalled => "疑似卡死",
+        SessionStatus::Completed => "已完成",
+        _ => return,
+    };
+
+    let idx_suffix = if s.disambiguation_index > 0 {
+        format!(" #{}", s.disambiguation_index)
+    } else {
+        String::new()
+    };
+    let title = format!(
+        "[{}] {}{} · {}",
+        s.agent.display_name(),
+        s.project_name,
+        idx_suffix,
+        status_label
+    );
+
+    let body = s
+        .status_reason
+        .clone()
+        .or_else(|| s.context.last_agent_conclusion.clone())
+        .or_else(|| s.context.goal.clone())
+        .unwrap_or_else(|| "点击 TrackA 查看最新上下文进度".to_string());
+
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn dispatch_nag_toast(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+    nag: &StaleNagEvent,
+) {
+    let settings = engine.get_settings();
+    if settings.dnd {
+        return;
+    }
+    if let Some(session) = engine.get_session(&nag.session_id) {
+        if let Some(fg) = platform.get_foreground_window_info() {
+            if foreground_matches_session(
+                &fg,
+                session.host_window.host_app.as_deref(),
+                &session.project_name,
+            ) {
+                let _ = engine.mark_read(&nag.session_id);
+                return;
+            }
+        }
+    }
+    let mins = (nag.waited_ms / 60_000).max(1);
+    let title = format!(
+        "[{}] {} 已搁置 {} 分钟",
+        nag.agent.display_name(),
+        nag.project_name,
+        mins
+    );
+    let body = nag
+        .status_reason
+        .clone()
+        .unwrap_or_else(|| "该会话正在等待你的关注与处理".to_string());
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn setup_system_tray(
+    app: &AppHandle,
+    engine: Arc<TrackaEngine>,
+    platform: Arc<dyn PlatformBridge>,
+    user_hid_pill: Arc<AtomicBool>,
+) -> tauri::Result<()> {
+    let toggle_drawer_item = MenuItem::with_id(
+        app,
+        "toggle_drawer",
+        "Open / Hide Drawer (Alt+Shift+A)",
+        true,
+        None::<&str>,
+    )?;
+    let toggle_pill_item = MenuItem::with_id(
+        app,
+        "toggle_pill",
+        "Show / Hide Floating Pill",
+        true,
+        None::<&str>,
+    )?;
+    let toggle_dnd_item = MenuItem::with_id(
+        app,
+        "toggle_dnd",
+        "Toggle Do Not Disturb",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit TrackA", true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&toggle_drawer_item, &toggle_pill_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &toggle_drawer_item,
+            &toggle_pill_item,
+            &toggle_dnd_item,
+            &quit_item,
+        ],
+    )?;
 
-    let mut builder = TrayIconBuilder::new()
+    let menu_platform = Arc::clone(&platform);
+    let click_platform = Arc::clone(&platform);
+    let menu_engine = Arc::clone(&engine);
+    let menu_hid = Arc::clone(&user_hid_pill);
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("TrackA - Multi-Agent Session Radar")
         .menu(&menu)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "toggle_drawer" => toggle_drawer_window(app),
-            "toggle_pill" => toggle_pill_window(app),
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "toggle_drawer" => toggle_drawer_window(app, menu_platform.as_ref()),
+            "toggle_pill" => toggle_pill_window(app, menu_hid.as_ref(), menu_platform.as_ref()),
+            "toggle_dnd" => {
+                let mut s = menu_engine.get_settings();
+                s.dnd = !s.dnd;
+                let _ = menu_engine.update_settings(&s);
+                let _ = app.emit("settings:updated", &s);
+            }
             "quit" => app.exit(0),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                toggle_drawer_window(tray.app_handle());
+                toggle_drawer_window(tray.app_handle(), click_platform.as_ref());
             }
         });
 
@@ -229,33 +488,198 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
-            setup_system_tray(&handle)?;
+            let platform = create_platform_bridge();
+            let drawer_pinned = Arc::new(AtomicBool::new(false));
+            let user_hid_pill = Arc::new(AtomicBool::new(false));
+            let auto_hidden_fullscreen = Arc::new(AtomicBool::new(false));
 
             let engine = Arc::new(
                 TrackaEngine::start(EngineConfig::default())
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?,
             );
 
+            if let Some(desk) = platform.current_desktop_name() {
+                if !desk.eq_ignore_ascii_case("Default") {
+                    eprintln!(
+                        "[TrackA] WARNING: Running on isolated desktop '{desk}' (not 'Default'). \
+                         Floating pill & tray icon will NOT be visible on your main desktop. \
+                         Please launch from a standard Windows Terminal / PowerShell window."
+                    );
+                }
+            }
+
+            setup_system_tray(
+                &handle,
+                Arc::clone(&engine),
+                Arc::clone(&platform),
+                Arc::clone(&user_hid_pill),
+            )?;
+
+            // Configure Win32 non-activating pill + restore clamped screen position
+            if let Some(pill) = app.get_webview_window("pill") {
+                let _ = pill.set_focusable(false);
+                #[cfg(windows)]
+                if let Ok(hwnd) = pill.hwnd() {
+                    let _ = platform.configure_non_activating_pill(hwnd.0 as usize);
+                }
+
+                let settings = engine.get_settings();
+                let size = pill
+                    .outer_size()
+                    .map(|s| (s.width, s.height))
+                    .unwrap_or((248, 42));
+                if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
+                    let (cx, cy) = platform.clamp_to_visible_monitors(sx, sy, size.0, size.1);
+                    let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+                } else {
+                    // Default position: top-right of primary monitor below standard titlebar controls
+                    let monitors = platform.monitor_work_rects();
+                    if let Some(primary) = monitors.first() {
+                        let rx = (primary.right - (size.0 as i32) - 24).max(primary.left + 16);
+                        let ry = primary.top + 64;
+                        let _ = pill.set_position(PhysicalPosition::new(rx, ry));
+                    }
+                }
+            }
+
+            // Auto-hide drawer when clicking outside (unless pinned)
+            if let Some(drawer) = app.get_webview_window("drawer") {
+                let drawer_win = drawer.clone();
+                let pin_flag = Arc::clone(&drawer_pinned);
+                drawer.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        if !pin_flag.load(Ordering::Relaxed) {
+                            let _ = drawer_win.hide();
+                        }
+                    }
+                });
+            }
+
+            // Register Global Shortcut: Alt+Shift+A -> toggle drawer
+            let shortcut_platform = Arc::clone(&platform);
+            let _ = app.handle().plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(move |app, shortcut, event| {
+                        if event.state() == ShortcutState::Pressed
+                            && shortcut.matches(Modifiers::ALT | Modifiers::SHIFT, Code::KeyA)
+                        {
+                            toggle_drawer_window(app, shortcut_platform.as_ref());
+                        }
+                    })
+                    .build(),
+            );
+            let _ = app.global_shortcut().register("Alt+Shift+A");
+
+            // Push live session snapshots + update tray tooltip on changes
             let emit_handle = handle.clone();
             let weak_engine = Arc::downgrade(&engine);
             engine.on_sessions_changed(Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
+                    let counts = eng.summary_counts();
                     let payload = SessionsPayload {
                         sessions: eng.list_sessions(false),
-                        counts: eng.summary_counts(),
+                        counts: counts.clone(),
                     };
                     let _ = emit_handle.emit("sessions:updated", payload);
+                    if let Some(tray) = emit_handle.tray_by_id("main-tray") {
+                        let tip = format!(
+                            "TrackA · {} 待处理 · {} 运行中 · {} 未读",
+                            counts.waiting_action + counts.error,
+                            counts.running,
+                            counts.completed_unread
+                        );
+                        let _ = tray.set_tooltip(Some(tip));
+                    }
                 }
             }));
 
-            let nag_handle = handle.clone();
-            engine.on_stale_nag(Arc::new(move |nag: &StaleNagEvent| {
-                let _ = nag_handle.emit("sessions:stale_nag", nag);
+            // Focus-Aware Native Toast Router on status transitions
+            let toast_handle = handle.clone();
+            let toast_engine = Arc::downgrade(&engine);
+            let toast_platform = Arc::clone(&platform);
+            engine.on_status_transition(Arc::new(move |tr: &StatusTransitionEvent| {
+                if let Some(eng) = toast_engine.upgrade() {
+                    dispatch_status_toast(&toast_handle, &eng, toast_platform.as_ref(), tr);
+                }
             }));
 
-            app.manage(AppState { engine });
+            // Stale Nag Toast Router
+            let nag_handle = handle.clone();
+            let nag_engine = Arc::downgrade(&engine);
+            let nag_platform = Arc::clone(&platform);
+            engine.on_stale_nag(Arc::new(move |nag: &StaleNagEvent| {
+                let _ = nag_handle.emit("sessions:stale_nag", nag);
+                if let Some(eng) = nag_engine.upgrade() {
+                    dispatch_nag_toast(&nag_handle, &eng, nag_platform.as_ref(), nag);
+                }
+            }));
+
+            // Win32 EVENT_SYSTEM_FOREGROUND Hook:
+            // (1) Fullscreen auto-hide/restore for pill
+            // (2) 3-second dwell Auto-Acknowledge (automatically marks unread sessions read!)
+            let dwell_gen = Arc::new(AtomicU64::new(0));
+            let fg_handle = handle.clone();
+            let fg_engine = Arc::downgrade(&engine);
+            let fg_user_hid = Arc::clone(&user_hid_pill);
+            let fg_fs_hidden = Arc::clone(&auto_hidden_fullscreen);
+            let fg_platform = Arc::clone(&platform);
+            let _ = platform.start_foreground_watcher(Arc::new(move |fg: ForegroundInfo| {
+                // (1) Fullscreen auto-hide
+                if let Some(pill) = fg_handle.get_webview_window("pill") {
+                    if fg.is_fullscreen {
+                        if pill.is_visible().unwrap_or(false) {
+                            fg_fs_hidden.store(true, Ordering::Relaxed);
+                            let _ = pill.hide();
+                        }
+                    } else if fg_fs_hidden.swap(false, Ordering::Relaxed)
+                        && !fg_user_hid.load(Ordering::Relaxed)
+                    {
+                        let _ = pill.show();
+                        #[cfg(windows)]
+                        if let Ok(hwnd) = pill.hwnd() {
+                            let _ = fg_platform.configure_non_activating_pill(hwnd.0 as usize);
+                        }
+                    }
+                }
+
+                // (2) 3-second dwell Auto-Acknowledge
+                let my_gen = dwell_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let gen_ref = Arc::clone(&dwell_gen);
+                let eng_ref = fg_engine.clone();
+                let fg_owned = fg.clone();
+                let _ = thread::Builder::new()
+                    .name("tracka-dwell-ack".to_string())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_secs(DWELL_AUTO_ACK_SECS));
+                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        let Some(eng) = eng_ref.upgrade() else {
+                            return;
+                        };
+                        for s in eng.list_sessions(false) {
+                            if s.flags.unread
+                                && foreground_matches_session(
+                                    &fg_owned,
+                                    s.host_window.host_app.as_deref(),
+                                    &s.project_name,
+                                )
+                            {
+                                let _ = eng.mark_read(&s.session_id);
+                            }
+                        }
+                    });
+            }));
+
+            app.manage(AppState {
+                engine,
+                platform,
+                drawer_pinned,
+                user_hid_pill,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -265,14 +689,21 @@ pub fn run() {
             cmd_get_summary_counts,
             cmd_update_user_note,
             cmd_set_pinned,
+            cmd_set_muted,
             cmd_mark_read,
             cmd_archive_session,
+            cmd_jump_to_session,
+            cmd_get_settings,
+            cmd_update_settings,
+            cmd_set_drawer_pinned,
             cmd_detect_agents,
             cmd_list_hook_backups,
             cmd_install_agent_hooks,
             cmd_uninstall_agent_hooks,
             cmd_toggle_drawer,
-            cmd_hide_drawer
+            cmd_hide_drawer,
+            cmd_hide_pill,
+            cmd_snap_pill_position
         ])
         .run(tauri::generate_context!())
         .expect("error while running TrackA desktop application");

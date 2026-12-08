@@ -4,7 +4,9 @@ pub mod ingest;
 pub mod storage;
 pub mod watchdog;
 
-pub use engine::{default_phase1_adapters, EngineConfig, TrackaEngine};
+pub use engine::{
+    default_phase1_adapters, AppSettings, EngineConfig, StatusTransitionEvent, TrackaEngine,
+};
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 pub use storage::{HookBackupRecord, SessionStore, StorageError};
 pub use tracka_adapters::{AgentAdapter, DetectReport};

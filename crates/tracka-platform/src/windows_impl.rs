@@ -1,0 +1,481 @@
+use crate::{
+    FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorRect, PlatformBridge, PlatformError,
+};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use tracka_protocol::HostWindowRef;
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+};
+
+#[derive(Debug, Default)]
+pub struct Win32PlatformBridge;
+
+static FOREGROUND_LISTENERS: OnceLock<Mutex<Vec<ForegroundCallback>>> = OnceLock::new();
+static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn listeners_vec() -> &'static Mutex<Vec<ForegroundCallback>> {
+    FOREGROUND_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if let Some(info) = query_window_info(hwnd) {
+        let cbs: Vec<ForegroundCallback> = listeners_vec()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for cb in cbs {
+            cb(info.clone());
+        }
+    }
+}
+
+fn query_exe_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+    }
+}
+
+fn query_window_title(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn query_window_class(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn is_window_fullscreen(hwnd: HWND) -> bool {
+    unsafe {
+        let class = query_window_class(hwnd);
+        if matches!(
+            class.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+        ) {
+            return false;
+        }
+        // Maximized desktop apps (IDEs, browsers, terminals) on secondary monitors without
+        // a taskbar or with auto-hide taskbar cover rcMonitor — never treat them as fullscreen!
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if IsZoomed(hwnd).as_bool() && (style & (WS_CAPTION.0 as isize)) != 0 {
+            return false;
+        }
+        let mut wrect = RECT::default();
+        if GetWindowRect(hwnd, &mut wrect).is_err() {
+            return false;
+        }
+        if (wrect.right - wrect.left) < 640 || (wrect.bottom - wrect.top) < 480 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        // True borderless / exclusive fullscreen covers the monitor without maximized invisible borders
+        wrect.left <= m.left
+            && wrect.top <= m.top
+            && wrect.right >= m.right
+            && wrect.bottom >= m.bottom
+            && (style & (WS_CAPTION.0 as isize)) == 0
+    }
+}
+
+fn query_window_info(hwnd: HWND) -> Option<ForegroundInfo> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let app_name = query_exe_name_for_pid(pid);
+        let window_title = query_window_title(hwnd);
+        let is_fullscreen = is_window_fullscreen(hwnd);
+        Some(ForegroundInfo {
+            hwnd: hwnd.0 as usize,
+            process_id: pid,
+            app_name,
+            window_title,
+            is_fullscreen,
+        })
+    }
+}
+
+struct EnumWindowEntry {
+    hwnd: HWND,
+    pid: u32,
+    exe_lower: String,
+    title: String,
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let title = query_window_title(hwnd);
+    if title.trim().is_empty() {
+        return BOOL(1);
+    }
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let exe_lower = query_exe_name_for_pid(pid).to_ascii_lowercase();
+    let list = &mut *(lparam.0 as *mut Vec<EnumWindowEntry>);
+    list.push(EnumWindowEntry {
+        hwnd,
+        pid,
+        exe_lower,
+        title,
+    });
+    BOOL(1)
+}
+
+fn enumerate_visible_windows() -> Vec<EnumWindowEntry> {
+    let mut list = Vec::with_capacity(64);
+    unsafe {
+        let ptr = &mut list as *mut Vec<EnumWindowEntry> as isize;
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(ptr));
+    }
+    list
+}
+
+fn collect_ancestor_pids(start_pid: u32) -> Vec<u32> {
+    let mut chain = vec![start_pid];
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return chain;
+        };
+        let mut table: HashMap<u32, u32> = HashMap::with_capacity(256);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                table.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let mut cur = start_pid;
+        for _ in 0..8 {
+            let Some(&ppid) = table.get(&cur) else {
+                break;
+            };
+            if ppid == 0 || ppid == cur || chain.contains(&ppid) {
+                break;
+            }
+            chain.push(ppid);
+            cur = ppid;
+        }
+    }
+    chain
+}
+
+fn activate_hwnd(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        // Fallback: briefly attach input thread to foreground window to satisfy Win32 focus lock
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        if fg_tid != 0 && fg_tid != cur_tid {
+            let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let ok = SetForegroundWindow(hwnd).as_bool();
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+            return ok;
+        }
+        let _ = BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+fn open_uri_via_shell(uri: &str) -> bool {
+    let op_wide: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let uri_wide: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            PCWSTR(op_wide.as_ptr()),
+            PCWSTR(uri_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        (res.0 as isize) > 32
+    }
+}
+
+unsafe extern "system" fn enum_monitors_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let out = &mut *(lparam.0 as *mut Vec<MonitorRect>);
+        out.push(MonitorRect {
+            left: mi.rcWork.left,
+            top: mi.rcWork.top,
+            right: mi.rcWork.right,
+            bottom: mi.rcWork.bottom,
+            is_primary: (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        });
+    }
+    BOOL(1)
+}
+
+impl PlatformBridge for Win32PlatformBridge {
+    fn configure_non_activating_pill(&self, raw_window_handle: usize) -> Result<(), PlatformError> {
+        if raw_window_handle == 0 {
+            return Err(PlatformError::WindowOp("null HWND".to_string()));
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_style = (cur_style & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_NOACTIVATE.0 as isize)
+                | (WS_EX_TOOLWINDOW.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        Ok(())
+    }
+
+    fn get_foreground_window_info(&self) -> Option<ForegroundInfo> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            query_window_info(hwnd)
+        }
+    }
+
+    fn start_foreground_watcher(&self, callback: ForegroundCallback) -> Result<(), PlatformError> {
+        if let Ok(mut list) = listeners_vec().lock() {
+            list.push(callback);
+        }
+        WATCHER_STARTED.get_or_init(|| {
+            let _ = thread::Builder::new()
+                .name("tracka-win32-focus-hook".to_string())
+                .spawn(|| unsafe {
+                    let hook = SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(foreground_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    );
+                    if hook.is_invalid() {
+                        return;
+                    }
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                });
+        });
+        Ok(())
+    }
+
+    fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError> {
+        let windows = enumerate_visible_windows();
+        let host_lower = target
+            .host_app
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let ws_lower = target
+            .workspace_matcher
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 2);
+
+        // Tier 1: Exact App + Workspace Title Match (most accurate across multi-window IDEs & terminals)
+        if let Some(ref ws) = ws_lower {
+            if let Some(ref host) = host_lower {
+                if let Some(win) = windows.iter().find(|w| {
+                    (w.exe_lower == *host
+                        || (crate::is_terminal_exe(&w.exe_lower) && crate::is_terminal_exe(host)))
+                        && w.title.to_ascii_lowercase().contains(ws)
+                }) {
+                    activate_hwnd(win.hwnd);
+                    return Ok(FocusOutcome::FocusedExactWindow);
+                }
+            }
+            // Also match title across known dev IDEs/terminals even if host_app was unknown
+            if let Some(win) = windows.iter().find(|w| {
+                let is_dev_app = matches!(
+                    w.exe_lower.as_str(),
+                    "cursor.exe" | "code.exe" | "antigravity.exe"
+                ) || crate::is_terminal_exe(&w.exe_lower);
+                is_dev_app && w.title.to_ascii_lowercase().contains(ws)
+            }) {
+                activate_hwnd(win.hwnd);
+                return Ok(FocusOutcome::FocusedExactWindow);
+            }
+        }
+
+        // Tier 2: IDE Deep-Link URI (e.g., `cursor://file/D:/Coding/App`)
+        if let Some(ref uri) = target.deep_link_uri {
+            if open_uri_via_shell(uri) {
+                return Ok(FocusOutcome::OpenedViaDeepLink);
+            }
+        }
+
+        // Tier 3: Process Ancestor Tree HWND or Host App fallback
+        if let Some(agent_pid) = target.agent_pid {
+            let ancestors = collect_ancestor_pids(agent_pid);
+            if let Some(win) = windows.iter().find(|w| ancestors.contains(&w.pid)) {
+                activate_hwnd(win.hwnd);
+                return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+            }
+        }
+
+        if let Some(ref host) = host_lower {
+            if let Some(win) = windows.iter().find(|w| w.exe_lower == *host) {
+                activate_hwnd(win.hwnd);
+                return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+            }
+        }
+
+        Ok(FocusOutcome::NotFound)
+    }
+
+    fn monitor_work_rects(&self) -> Vec<MonitorRect> {
+        let mut rects: Vec<MonitorRect> = Vec::new();
+        unsafe {
+            let ptr = &mut rects as *mut Vec<MonitorRect> as isize;
+            let _ = EnumDisplayMonitors(None, None, Some(enum_monitors_proc), LPARAM(ptr));
+        }
+        // Sort primary monitor first
+        rects.sort_by_key(|m| !m.is_primary);
+        rects
+    }
+
+    fn current_desktop_name(&self) -> Option<String> {
+        unsafe {
+            let hdesk = GetThreadDesktop(GetCurrentThreadId()).ok()?;
+            let mut buf = [0u16; 128];
+            let mut needed: u32 = 0;
+            GetUserObjectInformationW(
+                windows::Win32::Foundation::HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+            .ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let name = String::from_utf16_lossy(&buf[..len]);
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        }
+    }
+}

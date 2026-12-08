@@ -14,13 +14,40 @@ use std::time::Duration;
 use tracka_adapters::{
     AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter, CursorAdapter, DetectReport,
 };
+use serde::{Deserialize, Serialize};
 use tracka_protocol::{
-    now_epoch_ms, AgentKind, EnvContext, RawHookEnvelope, SessionRecord, SessionSummaryCounts,
-    StaleNagEvent,
+    now_epoch_ms, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionRecord,
+    SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub dnd: bool,
+    pub notify_on_completed: bool,
+    pub pill_x: Option<i32>,
+    pub pill_y: Option<i32>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dnd: false,
+            notify_on_completed: true,
+            pill_x: None,
+            pill_y: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusTransitionEvent {
+    pub session: SessionRecord,
+    pub previous_status: Option<SessionStatus>,
+}
 
 pub type SessionsChangedCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 pub type StaleNagCallback = Arc<dyn Fn(&StaleNagEvent) + Send + Sync + 'static>;
+pub type StatusTransitionCallback = Arc<dyn Fn(&StatusTransitionEvent) + Send + Sync + 'static>;
 
 pub struct EngineConfig {
     pub ingest: IngestConfig,
@@ -46,6 +73,7 @@ struct CoreShared {
     inspector: Box<dyn ProcessInspector>,
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
+    transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
 }
 
 impl CoreShared {
@@ -93,23 +121,48 @@ impl CoreShared {
         }
 
         let mut any_changed = false;
+        let mut transitions: Vec<StatusTransitionEvent> = Vec::new();
         for ev in events {
             if let Ok(outcome) = apply_normalized_event(&self.store, adapter.as_ref(), ev) {
-                if matches!(
-                    outcome,
-                    FsmApplyOutcome::Updated { .. }
-                        | FsmApplyOutcome::FoldedSubagent {
-                            parent_session_id: Some(_)
+                match outcome {
+                    FsmApplyOutcome::Updated {
+                        session,
+                        status_changed,
+                        previous_status,
+                    } => {
+                        any_changed = true;
+                        if status_changed && is_notifiable_session(&session) {
+                            transitions.push(StatusTransitionEvent {
+                                session,
+                                previous_status,
+                            });
                         }
-                        | FsmApplyOutcome::FilteredTransient { .. }
-                ) {
-                    any_changed = true;
+                    }
+                    FsmApplyOutcome::FoldedSubagent {
+                        parent_session_id: Some(_),
+                    }
+                    | FsmApplyOutcome::FilteredTransient { .. } => {
+                        any_changed = true;
+                    }
+                    _ => {}
                 }
             }
         }
 
         if any_changed {
             self.notify_listeners();
+        }
+        if !transitions.is_empty() {
+            let cbs: Vec<StatusTransitionCallback> = self
+                .transition_listeners
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for tr in &transitions {
+                for cb in &cbs {
+                    cb(tr);
+                }
+            }
         }
     }
 
@@ -170,6 +223,7 @@ impl TrackaEngine {
             inspector,
             change_listeners: Mutex::new(Vec::new()),
             nag_listeners: Mutex::new(Vec::new()),
+            transition_listeners: Mutex::new(Vec::new()),
         });
 
         let sub_core = Arc::clone(&core);
@@ -215,6 +269,12 @@ impl TrackaEngine {
 
     pub fn on_stale_nag(&self, callback: StaleNagCallback) {
         if let Ok(mut list) = self.core.nag_listeners.lock() {
+            list.push(callback);
+        }
+    }
+
+    pub fn on_status_transition(&self, callback: StatusTransitionCallback) {
+        if let Ok(mut list) = self.core.transition_listeners.lock() {
             list.push(callback);
         }
     }
@@ -265,6 +325,34 @@ impl TrackaEngine {
             .set_pinned(session_id, pinned)
             .map_err(|e| e.to_string())?;
         self.core.notify_listeners();
+        Ok(())
+    }
+
+    pub fn set_muted(&self, session_id: &str, muted: bool) -> Result<(), String> {
+        self.core
+            .store
+            .set_muted(session_id, muted)
+            .map_err(|e| e.to_string())?;
+        self.core.notify_listeners();
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> AppSettings {
+        self.core
+            .store
+            .get_setting("app_settings")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn update_settings(&self, settings: &AppSettings) -> Result<(), String> {
+        let raw = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        self.core
+            .store
+            .set_setting("app_settings", &raw)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -355,6 +443,20 @@ impl TrackaEngine {
 impl Drop for TrackaEngine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn is_notifiable_session(s: &SessionRecord) -> bool {
+    if s.flags.muted || s.flags.archived {
+        return false;
+    }
+    match s.status {
+        SessionStatus::WaitingApproval => {
+            s.approval_confidence == Some(ApprovalConfidence::Confirmed)
+        }
+        SessionStatus::WaitingInput | SessionStatus::Error | SessionStatus::Stalled => true,
+        SessionStatus::Completed => s.flags.unread,
+        _ => false,
     }
 }
 
