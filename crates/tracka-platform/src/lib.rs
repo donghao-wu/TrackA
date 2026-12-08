@@ -74,6 +74,7 @@ impl MonitorRect {
 }
 
 pub type ForegroundCallback = Arc<dyn Fn(ForegroundInfo) + Send + Sync + 'static>;
+pub type MonitorChangeCallback = Arc<dyn Fn(Vec<MonitorRect>) + Send + Sync + 'static>;
 
 /// Pure monitor clamping logic: pulls off-screen coordinates back into the nearest/primary monitor work area.
 pub fn clamp_rect_to_monitors(
@@ -215,6 +216,14 @@ pub trait PlatformBridge: Send + Sync {
         let _ = (x, y);
         self.configure_non_activating_pill(raw_window_handle)
     }
+    fn move_non_activating_pill(
+        &self,
+        _raw_window_handle: usize,
+        _x: i32,
+        _y: i32,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn hide_pill_window(&self, _raw_window_handle: usize) -> Result<(), PlatformError> {
         Ok(())
     }
@@ -223,6 +232,9 @@ pub trait PlatformBridge: Send + Sync {
     }
     fn get_foreground_window_info(&self) -> Option<ForegroundInfo>;
     fn start_foreground_watcher(&self, callback: ForegroundCallback) -> Result<(), PlatformError>;
+    fn start_monitor_watcher(&self, _callback: MonitorChangeCallback) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError>;
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;
 

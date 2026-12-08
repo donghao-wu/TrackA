@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   IngestStatsSnapshot,
@@ -9,7 +10,7 @@ import type {
 import { AgentsSettingsPanel } from "./AgentsSettingsPanel";
 import { SessionCard } from "./SessionCard";
 
-type FilterMode = "all" | "action" | "running" | "unread";
+type FilterMode = "all" | "action" | "running" | "unread" | "archived";
 
 export function DrawerView({
   stats,
@@ -28,12 +29,33 @@ export function DrawerView({
   const [filter, setFilter] = useState<FilterMode>("all");
   const [query, setQuery] = useState("");
   const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [archivedSessions, setArchivedSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
     return () => window.clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const unlistenTab = listen<string>("drawer:switch_tab", (event) => {
+      if (event.payload === "settings" || event.payload === "sessions") {
+        setTab(event.payload);
+      }
+    });
+    return () => {
+      void unlistenTab.then((u) => u());
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filter !== "archived") return;
+    void invoke<SessionRecord[]>("cmd_list_sessions", { includeArchived: true })
+      .then((all) => {
+        if (all) setArchivedSessions(all.filter((s) => s.flags.archived));
+      })
+      .catch(() => {});
+  }, [filter, sessions]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -47,7 +69,8 @@ export function DrawerView({
 
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return sessions.filter((s) => {
+    const sourceList = filter === "archived" ? archivedSessions : sessions;
+    return sourceList.filter((s) => {
       if (filter === "action") {
         const isAction =
           (s.status === "WAITING_APPROVAL" &&
@@ -82,7 +105,7 @@ export function DrawerView({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [sessions, filter, query]);
+  }, [sessions, archivedSessions, filter, query]);
 
   const togglePinDrawer = () => {
     const next = !pinnedOpen;
@@ -191,7 +214,7 @@ export function DrawerView({
                 placeholder="搜索项目名、分支、目标或备忘..."
                 className="w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-slate-600"
               />
-              <div className="flex items-center gap-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 {(
                   [
                     ["all", `全部 (${sessions.length})`],
@@ -201,6 +224,7 @@ export function DrawerView({
                     ],
                     ["running", `运行中 (${counts.running})`],
                     ["unread", `未读 (${counts.completed_unread})`],
+                    ["archived", "已归档"],
                   ] as [FilterMode, string][]
                 ).map(([key, label]) => (
                   <button

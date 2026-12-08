@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, State, WindowEvent,
@@ -143,6 +144,7 @@ fn cmd_update_settings(
         show_pill_silently(&app, &state.engine, state.platform.as_ref());
     }
     let _ = app.emit("settings:updated", &settings);
+    refresh_tray_appearance(&app, &state.engine);
     Ok(settings)
 }
 
@@ -216,27 +218,55 @@ fn stage_stable_hook_binary() -> Result<PathBuf, String> {
         "tracka-hook"
     };
 
-    let mut candidates = Vec::new();
+    // Collect `(is_release_preferred, path)` candidates so `release` beats `debug` when available
+    // (unless `debug` is strictly newer and `release` hasn't been rebuilt).
+    let mut raw_candidates: Vec<(bool, PathBuf)> = Vec::new();
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
-            candidates.push(dir.join(bin_name));
+            let cur_is_release = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("release"))
+                .unwrap_or(false);
             if let Some(target_dir) = dir.parent() {
-                candidates.push(target_dir.join("release").join(bin_name));
-                candidates.push(target_dir.join("debug").join(bin_name));
+                raw_candidates.push((true, target_dir.join("release").join(bin_name)));
+                raw_candidates.push((false, target_dir.join("debug").join(bin_name)));
             }
+            raw_candidates.push((cur_is_release, dir.join(bin_name)));
         }
     }
 
-    let source = candidates
+    let source = raw_candidates
         .into_iter()
-        .find(|p| p.exists())
+        .filter(|(_, p)| p.is_file())
+        .max_by_key(|(is_rel, p)| {
+            let mtime = fs::metadata(p).and_then(|m| m.modified()).ok();
+            // Prefer release binary first; fall back to mtime ordering
+            (*is_rel, mtime)
+        })
+        .map(|(_, p)| p)
         .ok_or_else(|| format!("{} binary not found next to desktop executable", bin_name))?;
 
     let data_dir = tracka_data_dir().ok_or_else(|| "TrackA data dir unavailable".to_string())?;
     let bin_dir = data_dir.join("bin");
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let dest = bin_dir.join(bin_name);
-    let _ = fs::copy(&source, &dest);
+    let staging = bin_dir.join(format!("{}.staging", bin_name));
+    let prev = bin_dir.join(format!("{}.prev", bin_name));
+
+    // Clean up old `.prev` binary from earlier swaps if no longer locked
+    let _ = fs::remove_file(&prev);
+
+    if fs::copy(&source, &staging).is_ok() {
+        if dest.exists() && fs::remove_file(&dest).is_err() {
+            // Windows allows renaming a currently-executing `.exe` even while locked!
+            let _ = fs::rename(&dest, &prev);
+        }
+        let _ = fs::rename(&staging, &dest);
+    } else {
+        let _ = fs::copy(&source, &dest);
+    }
+
     if dest.exists() {
         Ok(dest)
     } else {
@@ -248,10 +278,22 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
+    if !pill_is_visible(&pill, platform) {
+        return;
+    }
     if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
         let (cx, cy) = platform.clamp_to_visible_monitors(pos.x, pos.y, size.width, size.height);
         if cx != pos.x || cy != pos.y {
-            let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+            #[cfg(windows)]
+            if let Ok(hwnd) = pill.hwnd() {
+                let _ = platform.move_non_activating_pill(hwnd.0 as usize, cx, cy);
+            } else {
+                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+            }
         }
         let mut settings = engine.get_settings();
         if settings.pill_x != Some(cx) || settings.pill_y != Some(cy) {
@@ -397,6 +439,25 @@ fn dispatch_status_toast(
     // Fine-grained focus suppression: suppress ONLY when exact active window + project title matches!
     if let Some(fg) = platform.get_foreground_window_info() {
         if foreground_matches_session(&fg, s.host_window.host_app.as_deref(), &s.project_name) {
+            // If user was ALREADY focused on this session window when it finished, schedule 3s dwell auto-ack!
+            if s.flags.unread {
+                let sid = s.session_id.clone();
+                let proj = s.project_name.clone();
+                let host_app = s.host_window.host_app.clone();
+                let app_clone = app.clone();
+                let _ = thread::Builder::new()
+                    .name("tracka-inline-dwell-ack".to_string())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_secs(DWELL_AUTO_ACK_SECS));
+                        if let Some(st) = app_clone.try_state::<AppState>() {
+                            if let Some(cur_fg) = st.platform.get_foreground_window_info() {
+                                if foreground_matches_session(&cur_fg, host_app.as_deref(), &proj) {
+                                    let _ = st.engine.mark_read(&sid);
+                                }
+                            }
+                        }
+                    });
+            }
             return;
         }
     }
@@ -469,6 +530,84 @@ fn dispatch_nag_toast(
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
+/// Renders a crisp 32x32 anti-aliased status badge icon in pure Rust (zero image-crate bloat)
+/// so the system tray icon dynamically changes color by highest session urgency (PRD §3.1.3).
+fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
+    const W: usize = 32;
+    const H: usize = 32;
+    let mut rgba = vec![0u8; W * H * 4];
+    let center = 15.5_f32;
+    let outer_r = 14.2_f32;
+    let ring_r = 12.6_f32;
+    let dot_r = 7.4_f32;
+
+    for y in 0..H {
+        for x in 0..W {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * W + x) * 4;
+
+            if dist > outer_r + 0.8 {
+                continue;
+            }
+            let outer_alpha = ((outer_r + 0.8 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+
+            // Dark slate base `#0f172a` with subtle `#334155` border ring and glowing status core
+            let (mut r, mut g, mut b) = if dist > ring_r {
+                (51.0_f32, 65.0_f32, 85.0_f32)
+            } else {
+                (15.0_f32, 23.0_f32, 42.0_f32)
+            };
+
+            if dist < dot_r + 1.0 {
+                let t = (dot_r + 0.8 - dist).clamp(0.0, 1.0);
+                r = r * (1.0 - t) + (core_rgb.0 as f32) * t;
+                g = g * (1.0 - t) + (core_rgb.1 as f32) * t;
+                b = b * (1.0 - t) + (core_rgb.2 as f32) * t;
+            }
+
+            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = outer_alpha;
+        }
+    }
+    Image::new_owned(rgba, W as u32, H as u32)
+}
+
+fn refresh_tray_appearance(app: &AppHandle, engine: &TrackaEngine) {
+    let Some(tray) = app.tray_by_id("main-tray") else {
+        return;
+    };
+    let counts = engine.summary_counts();
+    let dnd = engine.get_settings().dnd;
+    let rgb = if dnd {
+        (148, 163, 184) // DND Slate
+    } else if counts.error > 0 {
+        (251, 113, 133) // Error Rose
+    } else if counts.waiting_action > 0 {
+        (251, 191, 36) // Waiting Approval/Input Amber
+    } else if counts.running > 0 {
+        (52, 211, 153) // Running Emerald
+    } else if counts.completed_unread > 0 {
+        (56, 189, 248) // Completed Unread Sky
+    } else {
+        (100, 116, 139) // Idle Cool Slate
+    };
+    let _ = tray.set_icon(Some(generate_tray_status_icon(rgb)));
+
+    let dnd_tag = if dnd { " [勿扰]" } else { "" };
+    let tip = format!(
+        "TrackA{} · {} 待处理 · {} 运行中 · {} 未读",
+        dnd_tag,
+        counts.waiting_action + counts.error,
+        counts.running,
+        counts.completed_unread
+    );
+    let _ = tray.set_tooltip(Some(tip));
+}
+
 fn setup_system_tray(
     app: &AppHandle,
     engine: Arc<TrackaEngine>,
@@ -478,25 +617,32 @@ fn setup_system_tray(
     let toggle_drawer_item = MenuItem::with_id(
         app,
         "toggle_drawer",
-        "Open / Hide Drawer (Alt+Shift+A)",
+        "打开 / 收起会话抽屉 (Alt+Shift+A)",
         true,
         None::<&str>,
     )?;
     let toggle_pill_item = MenuItem::with_id(
         app,
         "toggle_pill",
-        "Show / Hide Floating Pill",
+        "显示 / 隐藏悬浮胶囊",
         true,
         None::<&str>,
     )?;
     let toggle_dnd_item = MenuItem::with_id(
         app,
         "toggle_dnd",
-        "Toggle Do Not Disturb",
+        "切换全局勿扰模式",
         true,
         None::<&str>,
     )?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit TrackA", true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(
+        app,
+        "open_settings",
+        "接入与设置...",
+        true,
+        None::<&str>,
+    )?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 TrackA", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -504,6 +650,7 @@ fn setup_system_tray(
             &toggle_drawer_item,
             &toggle_pill_item,
             &toggle_dnd_item,
+            &settings_item,
             &quit_item,
         ],
     )?;
@@ -513,7 +660,8 @@ fn setup_system_tray(
     let menu_engine = Arc::clone(&engine);
     let menu_hid = Arc::clone(&user_hid_pill);
 
-    let mut builder = TrayIconBuilder::with_id("main-tray")
+    let builder = TrayIconBuilder::with_id("main-tray")
+        .icon(generate_tray_status_icon((100, 116, 139)))
         .tooltip("TrackA - Multi-Agent Session Radar")
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -526,6 +674,17 @@ fn setup_system_tray(
                 s.dnd = !s.dnd;
                 let _ = menu_engine.update_settings(&s);
                 let _ = app.emit("settings:updated", &s);
+                refresh_tray_appearance(app, &menu_engine);
+            }
+            "open_settings" => {
+                if let Some(drawer) = app.get_webview_window("drawer") {
+                    if !drawer.is_visible().unwrap_or(false) {
+                        toggle_drawer_window(app, menu_platform.as_ref());
+                    } else {
+                        let _ = drawer.set_focus();
+                    }
+                    let _ = app.emit("drawer:switch_tab", "settings");
+                }
             }
             "quit" => app.exit(0),
             _ => {}
@@ -541,11 +700,8 @@ fn setup_system_tray(
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-
     let _ = builder.build(app)?;
+    refresh_tray_appearance(app, &engine);
     Ok(())
 }
 
@@ -598,7 +754,44 @@ pub fn run() {
                 } else {
                     show_pill_silently(&handle, &engine, platform.as_ref());
                 }
+
+                // Native Win32 drag completion listener (`WindowEvent::Moved` with 400ms debounce)
+                // reliably saves & clamps pill position even when WebView2 DOM `mouseup` is swallowed by HTCAPTION!
+                let move_gen = Arc::new(AtomicU64::new(0));
+                let move_handle = handle.clone();
+                let move_engine = Arc::downgrade(&engine);
+                let move_platform = Arc::clone(&platform);
+                pill.on_window_event(move |event| {
+                    if let WindowEvent::Moved(_) = event {
+                        let my_gen = move_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let gen_ref = Arc::clone(&move_gen);
+                        let h_ref = move_handle.clone();
+                        let e_ref = move_engine.clone();
+                        let p_ref = Arc::clone(&move_platform);
+                        let _ = thread::Builder::new()
+                            .name("tracka-pill-move-save".to_string())
+                            .spawn(move || {
+                                thread::sleep(Duration::from_millis(400));
+                                if gen_ref.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                if let Some(eng) = e_ref.upgrade() {
+                                    snap_and_save_pill(&h_ref, &eng, p_ref.as_ref());
+                                }
+                            });
+                    }
+                });
             }
+
+            // Real-time multi-monitor hot-unplug / resolution-change auto-clamp (PRD §3.1.1 & §4.1 F4)
+            let mon_handle = handle.clone();
+            let mon_engine = Arc::downgrade(&engine);
+            let mon_platform = Arc::clone(&platform);
+            let _ = platform.start_monitor_watcher(Arc::new(move |_monitors| {
+                if let Some(eng) = mon_engine.upgrade() {
+                    snap_and_save_pill(&mon_handle, &eng, mon_platform.as_ref());
+                }
+            }));
 
             // Auto-hide drawer when clicking outside (unless pinned)
             if let Some(drawer) = app.get_webview_window("drawer") {
@@ -628,7 +821,7 @@ pub fn run() {
             );
             let _ = app.global_shortcut().register("Alt+Shift+A");
 
-            // Push live session snapshots + update tray tooltip on changes
+            // Push live session snapshots + dynamically recolor tray icon & tooltip on changes
             let emit_handle = handle.clone();
             let weak_engine = Arc::downgrade(&engine);
             engine.on_sessions_changed(Arc::new(move || {
@@ -636,18 +829,10 @@ pub fn run() {
                     let counts = eng.summary_counts();
                     let payload = SessionsPayload {
                         sessions: eng.list_sessions(false),
-                        counts: counts.clone(),
+                        counts,
                     };
                     let _ = emit_handle.emit("sessions:updated", payload);
-                    if let Some(tray) = emit_handle.tray_by_id("main-tray") {
-                        let tip = format!(
-                            "TrackA · {} 待处理 · {} 运行中 · {} 未读",
-                            counts.waiting_action + counts.error,
-                            counts.running,
-                            counts.completed_unread
-                        );
-                        let _ = tray.set_tooltip(Some(tip));
-                    }
+                    refresh_tray_appearance(&emit_handle, &eng);
                 }
             }));
 

@@ -1,5 +1,6 @@
 use crate::{
-    FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorRect, PlatformBridge, PlatformError,
+    FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorChangeCallback, MonitorRect,
+    PlatformBridge, PlatformError,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -43,15 +44,98 @@ use windows::Win32::System::StationsAndDesktops::{
 pub struct Win32PlatformBridge;
 
 static FOREGROUND_LISTENERS: OnceLock<Mutex<Vec<ForegroundCallback>>> = OnceLock::new();
+static MONITOR_LISTENERS: OnceLock<Mutex<Vec<MonitorChangeCallback>>> = OnceLock::new();
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool)>> = OnceLock::new();
+static LAST_MONITOR_RECTS: OnceLock<Mutex<Vec<MonitorRect>>> = OnceLock::new();
 
 fn listeners_vec() -> &'static Mutex<Vec<ForegroundCallback>> {
     FOREGROUND_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn monitor_listeners_vec() -> &'static Mutex<Vec<MonitorChangeCallback>> {
+    MONITOR_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 fn last_watched_state() -> &'static Mutex<(usize, bool)> {
     LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false)))
+}
+
+fn last_monitor_rects() -> &'static Mutex<Vec<MonitorRect>> {
+    LAST_MONITOR_RECTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn collect_monitor_work_rects() -> Vec<MonitorRect> {
+    let mut rects: Vec<MonitorRect> = Vec::new();
+    unsafe {
+        let ptr = &mut rects as *mut Vec<MonitorRect> as isize;
+        let _ = EnumDisplayMonitors(None, None, Some(enum_monitors_proc), LPARAM(ptr));
+    }
+    rects.sort_by_key(|m| !m.is_primary);
+    rects
+}
+
+fn check_and_dispatch_monitor_changes() {
+    let current = collect_monitor_work_rects();
+    if current.is_empty() {
+        return;
+    }
+    let changed = if let Ok(mut prev) = last_monitor_rects().lock() {
+        if prev.is_empty() {
+            *prev = current.clone();
+            false
+        } else if *prev != current {
+            *prev = current.clone();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if changed {
+        let cbs: Vec<MonitorChangeCallback> = monitor_listeners_vec()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for cb in cbs {
+            cb(current.clone());
+        }
+    }
+}
+
+fn ensure_win32_watcher_thread() {
+    WATCHER_STARTED.get_or_init(|| {
+        if let Ok(mut prev) = last_monitor_rects().lock() {
+            *prev = collect_monitor_work_rects();
+        }
+        let _ = thread::Builder::new()
+            .name("tracka-win32-focus-hook".to_string())
+            .spawn(|| unsafe {
+                let hook = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(foreground_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if hook.is_invalid() {
+                    return;
+                }
+                let _ = SetTimer(None, 0, 600, None);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_TIMER {
+                        let fg = GetForegroundWindow();
+                        dispatch_foreground_info(fg, false);
+                        check_and_dispatch_monitor_changes();
+                    }
+                }
+            });
+    });
 }
 
 fn dispatch_foreground_info(hwnd: HWND, force_if_same_hwnd: bool) {
@@ -424,6 +508,30 @@ impl PlatformBridge for Win32PlatformBridge {
         Ok(())
     }
 
+    fn move_non_activating_pill(
+        &self,
+        raw_window_handle: usize,
+        x: i32,
+        y: i32,
+    ) -> Result<(), PlatformError> {
+        if raw_window_handle == 0 {
+            return Err(PlatformError::WindowOp("null HWND".to_string()));
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        Ok(())
+    }
+
     fn hide_pill_window(&self, raw_window_handle: usize) -> Result<(), PlatformError> {
         if raw_window_handle == 0 {
             return Ok(());
@@ -456,35 +564,15 @@ impl PlatformBridge for Win32PlatformBridge {
         if let Ok(mut list) = listeners_vec().lock() {
             list.push(callback);
         }
-        WATCHER_STARTED.get_or_init(|| {
-            let _ = thread::Builder::new()
-                .name("tracka-win32-focus-hook".to_string())
-                .spawn(|| unsafe {
-                    let hook = SetWinEventHook(
-                        EVENT_SYSTEM_FOREGROUND,
-                        EVENT_SYSTEM_FOREGROUND,
-                        None,
-                        Some(foreground_event_proc),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    );
-                    if hook.is_invalid() {
-                        return;
-                    }
-                    // Also poll foreground fullscreen state every 600ms via Win32 WM_TIMER so
-                    // same-window HTML5 video / F11 fullscreen transitions (where HWND doesn't change
-                    // and EVENT_SYSTEM_FOREGROUND never fires) still auto-hide the pill immediately!
-                    let _ = SetTimer(None, 0, 600, None);
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                        if msg.message == WM_TIMER {
-                            let fg = GetForegroundWindow();
-                            dispatch_foreground_info(fg, false);
-                        }
-                    }
-                });
-        });
+        ensure_win32_watcher_thread();
+        Ok(())
+    }
+
+    fn start_monitor_watcher(&self, callback: MonitorChangeCallback) -> Result<(), PlatformError> {
+        if let Ok(mut list) = monitor_listeners_vec().lock() {
+            list.push(callback);
+        }
+        ensure_win32_watcher_thread();
         Ok(())
     }
 
@@ -562,14 +650,7 @@ impl PlatformBridge for Win32PlatformBridge {
     }
 
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
-        let mut rects: Vec<MonitorRect> = Vec::new();
-        unsafe {
-            let ptr = &mut rects as *mut Vec<MonitorRect> as isize;
-            let _ = EnumDisplayMonitors(None, None, Some(enum_monitors_proc), LPARAM(ptr));
-        }
-        // Sort primary monitor first
-        rects.sort_by_key(|m| !m.is_primary);
-        rects
+        collect_monitor_work_rects()
     }
 
     fn current_desktop_name(&self) -> Option<String> {

@@ -380,9 +380,13 @@ fn parse_args() -> Option<CliArgs> {
     })
 }
 
-/// Fire-and-forget forwarder for pre-existing chained notify hooks (e.g. Codex Desktop `codex-computer-use.exe`).
-/// Never waits for child exit and never writes to stdout/stderr.
-fn spawn_chained_command(chain_file: &PathBuf, trailing_payload: Option<&str>) {
+/// Fire-and-forget forwarder for pre-existing chained notify hooks (e.g. Codex Desktop `codex-computer-use.exe`
+/// or Linux notify scripts inside WSL2). Never waits for child exit and never writes to stdout/stderr.
+fn spawn_chained_command(
+    chain_file: &PathBuf,
+    env_ctx: &EnvContext,
+    trailing_payload: Option<&str>,
+) {
     let Ok(raw) = fs::read_to_string(chain_file) else {
         return;
     };
@@ -395,8 +399,21 @@ fn spawn_chained_command(chain_file: &PathBuf, trailing_payload: Option<&str>) {
     if exe.trim().is_empty() {
         return;
     }
-    let mut cmd = Command::new(exe);
-    cmd.args(rest);
+
+    let mut cmd = match env_ctx {
+        EnvContext::Wsl { distro } if !exe.to_ascii_lowercase().ends_with(".exe") => {
+            let mut wsl_cmd = Command::new("wsl.exe");
+            wsl_cmd.args(["-d", distro, "--", exe]);
+            wsl_cmd.args(rest);
+            wsl_cmd
+        }
+        _ => {
+            let mut native_cmd = Command::new(exe);
+            native_cmd.args(rest);
+            native_cmd
+        }
+    };
+
     if let Some(payload) = trailing_payload {
         cmd.arg(payload);
     }
@@ -480,7 +497,11 @@ fn main() -> ExitCode {
             };
             match serde_json::from_slice::<serde_json::Value>(slice) {
                 Ok(val) => (val, truncated),
-                Err(_) => (serde_json::Value::String(raw_arg.clone()), truncated),
+                // Strictly bound fallback string to `slice` (`MAX_STDIN_BYTES`), never cloning oversized `raw_arg`!
+                Err(_) => (
+                    serde_json::Value::String(String::from_utf8_lossy(slice).into_owned()),
+                    truncated,
+                ),
             }
         } else {
             read_stdin_payload()
@@ -507,7 +528,7 @@ fn main() -> ExitCode {
 
         best_effort_send(&envelope);
         if let Some(ref chain) = cli.chain_file {
-            spawn_chained_command(chain, cli.payload_arg.as_deref());
+            spawn_chained_command(chain, &envelope.environment, cli.payload_arg.as_deref());
         }
         emit_contract_stdout(contract);
     });

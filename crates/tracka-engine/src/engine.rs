@@ -195,6 +195,29 @@ impl CoreShared {
         if outcome.changed_count > 0 {
             self.notify_listeners();
         }
+        if !outcome.status_transitions.is_empty() {
+            let notifiable: Vec<StatusTransitionEvent> = outcome
+                .status_transitions
+                .iter()
+                .filter(|(s, _)| is_notifiable_session(s))
+                .map(|(s, prev)| StatusTransitionEvent {
+                    session: s.clone(),
+                    previous_status: *prev,
+                })
+                .collect();
+            if !notifiable.is_empty() {
+                let cbs: Vec<StatusTransitionCallback> = self
+                    .transition_listeners
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                for tr in &notifiable {
+                    for cb in &cbs {
+                        cb(tr);
+                    }
+                }
+            }
+        }
         if !outcome.nag_events.is_empty() {
             let cbs: Vec<StaleNagCallback> = self
                 .nag_listeners

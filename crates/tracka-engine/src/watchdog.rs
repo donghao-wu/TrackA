@@ -2,7 +2,8 @@ use crate::storage::{SessionStore, StorageError};
 use std::collections::{HashMap, HashSet};
 use tracka_adapters::{resolve_host_readable_path, AgentAdapter};
 use tracka_protocol::{
-    AgentKind, ApprovalConfidence, EnvContext, GoalSource, SessionStatus, StaleNagEvent,
+    AgentKind, ApprovalConfidence, EnvContext, GoalSource, SessionRecord, SessionStatus,
+    StaleNagEvent,
 };
 
 pub const STALL_THRESHOLD_MS: i64 = 5 * 60 * 1000; // 5 minutes
@@ -15,6 +16,7 @@ pub const NAG_COMPLETED_UNREAD_MS: i64 = 20 * 60 * 1000; // 20 minutes
 pub struct ReconcileOutcome {
     pub changed_count: usize,
     pub nag_events: Vec<StaleNagEvent>,
+    pub status_transitions: Vec<(SessionRecord, Option<SessionStatus>)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -235,6 +237,7 @@ pub fn reconcile_active_sessions(
     let mut outcome = ReconcileOutcome::default();
 
     for mut rec in sessions {
+        let prev_status = rec.status;
         let mut dirty = false;
 
         // 1) Incremental JSONL transcript pull (resolving WSL Linux paths to \\wsl.localhost\...)
@@ -393,6 +396,11 @@ pub fn reconcile_active_sessions(
         if dirty {
             store.upsert_session(&rec)?;
             outcome.changed_count += 1;
+            if rec.status != prev_status {
+                outcome
+                    .status_transitions
+                    .push((rec, Some(prev_status)));
+            }
         }
     }
 

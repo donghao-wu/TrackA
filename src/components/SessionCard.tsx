@@ -387,17 +387,23 @@ export function SessionCard({
               已读
             </button>
           )}
-          <button
-            type="button"
-            onClick={() =>
-              void invoke("cmd_archive_session", {
-                sessionId: session.session_id,
-              })
-            }
-            className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
-          >
-            归档
-          </button>
+          {session.flags.archived ? (
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-500">
+              已归档
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() =>
+                void invoke("cmd_archive_session", {
+                  sessionId: session.session_id,
+                })
+              }
+              className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
+            >
+              归档
+            </button>
+          )}
         </div>
 
         <button

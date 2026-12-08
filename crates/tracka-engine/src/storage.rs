@@ -398,8 +398,10 @@ impl SessionStore {
 
     pub fn mark_read(&self, session_id: &str) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        // Set `nag_sent = 1` so acknowledging an active waiting session does NOT re-trigger
+        // a duplicate stale nag 5s later; genuine new turns/transitions reset `nag_sent = 0` in FSM.
         conn.execute(
-            "UPDATE sessions SET unread = 0, nag_sent = 0 WHERE session_id = ?1",
+            "UPDATE sessions SET unread = 0, nag_sent = 1 WHERE session_id = ?1",
             params![session_id],
         )?;
         Ok(())

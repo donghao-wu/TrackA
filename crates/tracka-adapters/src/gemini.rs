@@ -122,6 +122,35 @@ fn extract_gemini_message_text(val: &Value) -> Option<String> {
     None
 }
 
+fn wsl_or_home_gemini_binary_exists(home: &Path, env: &EnvContext) -> bool {
+    let user_bins = [
+        home.join(".local").join("bin").join("gemini"),
+        home.join(".npm-global").join("bin").join("gemini"),
+        home.join("bin").join("gemini"),
+    ];
+    if user_bins.iter().any(|p| p.is_file()) {
+        return true;
+    }
+    let nvm_nodes = home.join(".nvm").join("versions").join("node");
+    if let Ok(entries) = fs::read_dir(&nvm_nodes) {
+        for entry in entries.flatten() {
+            if entry.path().join("bin").join("gemini").is_file() {
+                return true;
+            }
+        }
+    }
+    if let EnvContext::Wsl { distro } = env {
+        let sys_bins = [
+            PathBuf::from(format!(r"\\wsl.localhost\{}\usr\local\bin\gemini", distro)),
+            PathBuf::from(format!(r"\\wsl.localhost\{}\usr\bin\gemini", distro)),
+        ];
+        if sys_bins.iter().any(|p| p.is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
 impl AgentAdapter for GeminiCliAdapter {
     fn kind(&self) -> AgentKind {
         AgentKind::GeminiCli
@@ -135,6 +164,7 @@ impl AgentAdapter for GeminiCliAdapter {
         // and `~/.gemini/config/hooks.json`): NEVER claim Gemini CLI is installed solely because `~/.gemini` exists!
         let installed = cfg.exists()
             || chats_tmp.exists()
+            || wsl_or_home_gemini_binary_exists(&home, env)
             || (self.home_override.is_none()
                 && !matches!(env, EnvContext::Wsl { .. })
                 && gemini_binary_on_path());
