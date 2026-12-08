@@ -1,7 +1,9 @@
 use crate::fsm::{apply_normalized_event, FsmApplyOutcome};
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
-use crate::storage::{SessionStore, StorageError};
-use crate::watchdog::{reconcile_active_sessions, OsProcessInspector, ProcessInspector};
+use crate::storage::{HookBackupRecord, SessionStore, StorageError};
+use crate::watchdog::{
+    reconcile_active_sessions, OsProcessInspector, ProcessInspector, ReconcileOutcome,
+};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,9 +16,11 @@ use tracka_adapters::{
 };
 use tracka_protocol::{
     now_epoch_ms, AgentKind, EnvContext, RawHookEnvelope, SessionRecord, SessionSummaryCounts,
+    StaleNagEvent,
 };
 
 pub type SessionsChangedCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub type StaleNagCallback = Arc<dyn Fn(&StaleNagEvent) + Send + Sync + 'static>;
 
 pub struct EngineConfig {
     pub ingest: IngestConfig,
@@ -41,6 +45,7 @@ struct CoreShared {
     adapters: HashMap<AgentKind, Box<dyn AgentAdapter>>,
     inspector: Box<dyn ProcessInspector>,
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
+    nag_listeners: Mutex<Vec<StaleNagCallback>>,
 }
 
 impl CoreShared {
@@ -108,13 +113,25 @@ impl CoreShared {
         }
     }
 
-    fn run_watchdog_tick(&self, now_ms: i64) -> Result<usize, StorageError> {
-        let changed =
+    fn run_watchdog_tick(&self, now_ms: i64) -> Result<ReconcileOutcome, StorageError> {
+        let outcome =
             reconcile_active_sessions(&self.store, &self.adapters, self.inspector.as_ref(), now_ms)?;
-        if changed > 0 {
+        if outcome.changed_count > 0 {
             self.notify_listeners();
         }
-        Ok(changed)
+        if !outcome.nag_events.is_empty() {
+            let cbs: Vec<StaleNagCallback> = self
+                .nag_listeners
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for nag in &outcome.nag_events {
+                for cb in &cbs {
+                    cb(nag);
+                }
+            }
+        }
+        Ok(outcome)
     }
 }
 
@@ -152,6 +169,7 @@ impl TrackaEngine {
             adapters,
             inspector,
             change_listeners: Mutex::new(Vec::new()),
+            nag_listeners: Mutex::new(Vec::new()),
         });
 
         let sub_core = Arc::clone(&core);
@@ -195,11 +213,17 @@ impl TrackaEngine {
         }
     }
 
+    pub fn on_stale_nag(&self, callback: StaleNagCallback) {
+        if let Ok(mut list) = self.core.nag_listeners.lock() {
+            list.push(callback);
+        }
+    }
+
     pub fn ingest_envelope(&self, envelope: &RawHookEnvelope) {
         self.core.handle_raw_envelope(envelope);
     }
 
-    pub fn tick_watchdog_now(&self, now_ms: i64) -> Result<usize, StorageError> {
+    pub fn tick_watchdog_now(&self, now_ms: i64) -> Result<ReconcileOutcome, StorageError> {
         self.core.run_watchdog_tick(now_ms)
     }
 
@@ -291,10 +315,21 @@ impl TrackaEngine {
             .adapters
             .get(agent)
             .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
-        adapter
+        let backup_opt = adapter
             .install_hooks(&env, hook_binary)
             .map_err(|e| e.to_string())?;
-        adapter.detect(&env).map_err(|e| e.to_string())
+        let report = adapter.detect(&env).map_err(|e| e.to_string())?;
+        if let (Some(backup_path), Some(target_path)) = (backup_opt, report.config_path.as_ref()) {
+            let _ = self
+                .core
+                .store
+                .record_hook_backup(agent, &env, target_path, &backup_path);
+        }
+        Ok(report)
+    }
+
+    pub fn list_hook_backups(&self) -> Vec<HookBackupRecord> {
+        self.core.store.list_hook_backups().unwrap_or_default()
     }
 
     pub fn uninstall_agent_hooks(&self, agent: &AgentKind) -> Result<DetectReport, String> {

@@ -11,6 +11,7 @@ use tracka_protocol::{
 
 const MAX_MODIFIED_FILES: usize = 25;
 const TRANSIENT_HEADLESS_THRESHOLD_MS: i64 = 5_000;
+const SHORT_TURN_SUPPRESS_MS: i64 = 8_000;
 
 #[derive(Debug, Clone)]
 pub enum FsmApplyOutcome {
@@ -81,7 +82,7 @@ pub fn apply_normalized_event(
                 workspace_path: ev.workspace_path.clone(),
                 git_branch,
                 model_name: ev.model_name.clone(),
-                status: SessionStatus::Running,
+                status: ev.status_transition.unwrap_or(SessionStatus::Idle),
                 approval_confidence: None,
                 status_reason: None,
                 host_window: HostWindowRef {
@@ -100,7 +101,11 @@ pub fn apply_normalized_event(
                 flags: SessionFlags::default(),
                 nag_sent: false,
                 created_at_ms: ev.timestamp_ms,
-                turn_started_at_ms: Some(ev.timestamp_ms),
+                turn_started_at_ms: if ev.status_transition == Some(SessionStatus::Running) {
+                    Some(ev.timestamp_ms)
+                } else {
+                    None
+                },
                 status_changed_at_ms: ev.timestamp_ms,
                 last_heartbeat_at_ms: ev.timestamp_ms,
             }
@@ -182,7 +187,17 @@ pub fn apply_normalized_event(
         rec.context.last_agent_conclusion = Some(scrub_secrets(&conclusion));
     }
 
-    if ev.is_new_turn {
+    // Detect multi-turn resume even if agent's invocationNum doesn't reset to 1
+    let resuming_new_turn = ev.is_new_turn
+        || (ev.status_transition == Some(SessionStatus::Running)
+            && matches!(
+                rec.status,
+                SessionStatus::Idle
+                    | SessionStatus::Completed
+                    | SessionStatus::WaitingInput
+                    | SessionStatus::Error
+            ));
+    if resuming_new_turn {
         rec.turn_started_at_ms = Some(ev.timestamp_ms);
         rec.flags.unread = false;
         rec.nag_sent = false;
@@ -205,6 +220,14 @@ pub fn apply_normalized_event(
                 if let Some(steps) = delta.latest_steps {
                     rec.context.steps = steps;
                 }
+                if let Some(focus) = delta.current_focus {
+                    rec.context.current_focus = Some(focus);
+                }
+                if let Some(gb) = delta.git_branch {
+                    if rec.git_branch.is_none() {
+                        rec.git_branch = Some(gb);
+                    }
+                }
                 if let Some(conc) = delta.last_agent_conclusion {
                     rec.context.last_agent_conclusion = Some(conc);
                 }
@@ -212,7 +235,7 @@ pub fn apply_normalized_event(
         }
     }
 
-    // 5) Status transition & <5s transient headless filter
+    // 5) Status transition, PRD <8s short-turn anti-noise rule, & <5s transient headless filter
     if let Some(next_status) = ev.status_transition {
         if rec.status != next_status || rec.approval_confidence != ev.approval_confidence {
             rec.status = next_status;
@@ -222,7 +245,7 @@ pub fn apply_normalized_event(
         rec.approval_confidence = ev.approval_confidence;
         if let Some(reason) = ev.status_reason {
             rec.status_reason = Some(scrub_secrets(&reason));
-        } else if next_status == SessionStatus::Running {
+        } else if matches!(next_status, SessionStatus::Running | SessionStatus::Idle) {
             rec.status_reason = None;
         }
 
@@ -234,9 +257,17 @@ pub fn apply_normalized_event(
             }
             SessionStatus::Completed => {
                 rec.active_subagent_count = 0;
-                rec.flags.unread = true;
+                // PRD §5 short-turn anti-noise rule: turns <8s with minimal tool work don't spam unread badges
+                let turn_elapsed = rec
+                    .turn_started_at_ms
+                    .map(|start| ev.timestamp_ms.saturating_sub(start))
+                    .unwrap_or(SHORT_TURN_SUPPRESS_MS);
+                let is_substantive = turn_elapsed >= SHORT_TURN_SUPPRESS_MS
+                    || rec.context.tool_call_count >= 2
+                    || !rec.context.modified_files.is_empty();
+                rec.flags.unread = is_substantive;
             }
-            SessionStatus::Running => {
+            SessionStatus::Running | SessionStatus::Idle => {
                 rec.approval_confidence = None;
             }
             _ => {}
@@ -286,6 +317,7 @@ fn relativize_file(file_path: &str, workspace_path: Option<&str>) -> String {
     if let Some(wp) = workspace_path {
         let prefix = format!("{}/", wp.trim_end_matches('/'));
         if norm_file.len() > prefix.len()
+            && norm_file.is_char_boundary(prefix.len())
             && norm_file[..prefix.len()].eq_ignore_ascii_case(&prefix)
         {
             return norm_file[prefix.len()..].to_string();

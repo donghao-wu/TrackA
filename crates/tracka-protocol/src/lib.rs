@@ -120,6 +120,7 @@ impl EnvContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SessionStatus {
+    Idle,
     Running,
     WaitingApproval,
     WaitingInput,
@@ -132,6 +133,7 @@ pub enum SessionStatus {
 impl SessionStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Idle => "IDLE",
             Self::Running => "RUNNING",
             Self::WaitingApproval => "WAITING_APPROVAL",
             Self::WaitingInput => "WAITING_INPUT",
@@ -144,6 +146,7 @@ impl SessionStatus {
 
     pub fn from_db_str(s: &str) -> Self {
         match s {
+            "IDLE" => Self::Idle,
             "WAITING_APPROVAL" => Self::WaitingApproval,
             "WAITING_INPUT" => Self::WaitingInput,
             "COMPLETED" => Self::Completed,
@@ -307,6 +310,17 @@ pub struct SessionSummaryCounts {
     pub total_active: u32,
 }
 
+/// Emitted by Watchdog when an actionable or unread session exceeds its stale reminder threshold.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaleNagEvent {
+    pub session_id: String,
+    pub project_name: String,
+    pub agent: AgentKind,
+    pub status: SessionStatus,
+    pub status_reason: Option<String>,
+    pub waited_ms: i64,
+}
+
 /// Local daemon discovery metadata persisted at `~/.tracka/runtime.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeDiscovery {
@@ -345,7 +359,13 @@ pub fn hook_stdout_contract(agent: &AgentKind, raw_event: &str) -> &'static [u8]
                 b"{}"
             }
         }
-        AgentKind::Cursor => b"{}",
+        AgentKind::Cursor => {
+            if ev.eq_ignore_ascii_case("beforeSubmitPrompt") {
+                b"{\"continue\":true}"
+            } else {
+                b"{}"
+            }
+        }
         AgentKind::CodexCli => b"",
         AgentKind::GeminiCli => b"{}",
         AgentKind::Custom(_) => b"",
@@ -432,6 +452,10 @@ mod tests {
             b"{}"
         );
         assert_eq!(hook_stdout_contract(&AgentKind::Cursor, "stop"), b"{}");
+        assert_eq!(
+            hook_stdout_contract(&AgentKind::Cursor, "beforeSubmitPrompt"),
+            b"{\"continue\":true}"
+        );
         assert_eq!(hook_stdout_contract(&AgentKind::CodexCli, "Stop"), b"");
         assert_eq!(
             hook_stdout_contract(&AgentKind::GeminiCli, "AfterAgent"),

@@ -217,7 +217,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
         match envelope.raw_event_name.as_str() {
             "SessionStart" => {
-                ev.status_transition = Some(SessionStatus::Running);
+                // Opening an interactive CLI at the empty prompt is Idle, NOT Running (prevents 5m STALLED false alarms!)
+                ev.status_transition = Some(SessionStatus::Idle);
             }
             "UserPromptSubmit" => {
                 ev.status_transition = Some(SessionStatus::Running);
@@ -261,7 +262,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 }
             }
             "PostToolUseFailure" => {
-                // Keep Running unless fatal Stop; record error context without false-positive red alarm.
+                // Restore Running if coming out of WaitingApproval; record error context without false-positive red alarm.
+                ev.status_transition = Some(SessionStatus::Running);
                 ev.increment_tool_count = true;
                 let err_msg = j
                     .get("error")
@@ -374,6 +376,19 @@ impl AgentAdapter for ClaudeCodeAdapter {
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+
+            // Verified real `~/.claude/projects/*/*.jsonl` fields:
+            // `type`: "user" | "assistant" | "summary" | "last-prompt" | "system"
+            // `isSidechain`: true for subagent entries (must not overwrite main conclusion)
+            // `gitBranch`: top-level string
+            if let Some(gb) = v.get("gitBranch").and_then(Value::as_str) {
+                if !gb.trim().is_empty() {
+                    delta.git_branch = Some(gb.trim().to_string());
+                }
+            }
+            if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
 
             match v.get("type").and_then(Value::as_str) {
                 Some("summary") => {

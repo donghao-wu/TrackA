@@ -2,19 +2,24 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, State,
 };
-use tracka_engine::{DetectReport, EngineConfig, IngestStatsSnapshot, TrackaEngine};
+use tracka_engine::{
+    DetectReport, EngineConfig, HookBackupRecord, IngestStatsSnapshot, TrackaEngine,
+};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, RawHookEnvelope, SessionRecord, SessionSummaryCounts,
+    StaleNagEvent,
 };
 
+/// Holds an immutable `Arc<TrackaEngine>` (no outer `Mutex`!) so re-entrant listener callbacks
+/// invoked during `update_user_note` / `set_pinned` / `mark_read` / `archive_session` can NEVER deadlock.
 struct AppState {
-    engine: Arc<Mutex<Option<TrackaEngine>>>,
+    engine: Arc<TrackaEngine>,
 }
 
 #[derive(Clone, Serialize)]
@@ -24,45 +29,28 @@ struct SessionsPayload {
 }
 
 #[tauri::command]
-fn cmd_get_ingest_status(state: State<'_, AppState>) -> Option<IngestStatsSnapshot> {
-    state
-        .engine
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.ingest_stats()))
+fn cmd_get_ingest_status(state: State<'_, AppState>) -> IngestStatsSnapshot {
+    state.engine.ingest_stats()
 }
 
 #[tauri::command]
 fn cmd_get_recent_events(state: State<'_, AppState>) -> Vec<RawHookEnvelope> {
-    state
-        .engine
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.recent_raw_events()))
-        .unwrap_or_default()
+    state.engine.recent_raw_events()
 }
 
 #[tauri::command]
-fn cmd_list_sessions(state: State<'_, AppState>, include_archived: Option<bool>) -> Vec<SessionRecord> {
+fn cmd_list_sessions(
+    state: State<'_, AppState>,
+    include_archived: Option<bool>,
+) -> Vec<SessionRecord> {
     state
         .engine
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref()
-                .map(|e| e.list_sessions(include_archived.unwrap_or(false)))
-        })
-        .unwrap_or_default()
+        .list_sessions(include_archived.unwrap_or(false))
 }
 
 #[tauri::command]
 fn cmd_get_summary_counts(state: State<'_, AppState>) -> SessionSummaryCounts {
-    state
-        .engine
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.summary_counts()))
-        .unwrap_or_default()
+    state.engine.summary_counts()
 }
 
 #[tauri::command]
@@ -71,9 +59,7 @@ fn cmd_update_user_note(
     session_id: String,
     note: Option<String>,
 ) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.update_user_note(&session_id, note)
+    state.engine.update_user_note(&session_id, note)
 }
 
 #[tauri::command]
@@ -82,33 +68,27 @@ fn cmd_set_pinned(
     session_id: String,
     pinned: bool,
 ) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.set_pinned(&session_id, pinned)
+    state.engine.set_pinned(&session_id, pinned)
 }
 
 #[tauri::command]
 fn cmd_mark_read(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.mark_read(&session_id)
+    state.engine.mark_read(&session_id)
 }
 
 #[tauri::command]
 fn cmd_archive_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.archive_session(&session_id)
+    state.engine.archive_session(&session_id)
 }
 
 #[tauri::command]
 fn cmd_detect_agents(state: State<'_, AppState>) -> Vec<DetectReport> {
-    state
-        .engine
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|e| e.detect_agents()))
-        .unwrap_or_default()
+    state.engine.detect_agents()
+}
+
+#[tauri::command]
+fn cmd_list_hook_backups(state: State<'_, AppState>) -> Vec<HookBackupRecord> {
+    state.engine.list_hook_backups()
 }
 
 #[tauri::command]
@@ -118,9 +98,7 @@ fn cmd_install_agent_hooks(
 ) -> Result<DetectReport, String> {
     let hook_bin = stage_stable_hook_binary()?;
     let kind = AgentKind::from_cli_str(&agent);
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.install_agent_hooks(&kind, &hook_bin)
+    state.engine.install_agent_hooks(&kind, &hook_bin)
 }
 
 #[tauri::command]
@@ -129,9 +107,7 @@ fn cmd_uninstall_agent_hooks(
     agent: String,
 ) -> Result<DetectReport, String> {
     let kind = AgentKind::from_cli_str(&agent);
-    let guard = state.engine.lock().map_err(|_| "state lock poisoned".to_string())?;
-    let engine = guard.as_ref().ok_or_else(|| "engine not initialized".to_string())?;
-    engine.uninstall_agent_hooks(&kind)
+    state.engine.uninstall_agent_hooks(&kind)
 }
 
 #[tauri::command]
@@ -146,8 +122,6 @@ fn cmd_hide_drawer(app: AppHandle) {
     }
 }
 
-/// Resolves `tracka-hook` executable and stages a copy into `~/.tracka/bin/tracka-hook(.exe)`
-/// so installed agent hooks never break if build directories move.
 fn stage_stable_hook_binary() -> Result<PathBuf, String> {
     let bin_name = if cfg!(windows) {
         "tracka-hook.exe"
@@ -159,7 +133,6 @@ fn stage_stable_hook_binary() -> Result<PathBuf, String> {
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
             candidates.push(dir.join(bin_name));
-            // Also check workspace release dir when running `tauri dev` from `target/debug`
             if let Some(target_dir) = dir.parent() {
                 candidates.push(target_dir.join("release").join(bin_name));
                 candidates.push(target_dir.join("debug").join(bin_name));
@@ -255,37 +228,34 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let engine_holder: Arc<Mutex<Option<TrackaEngine>>> = Arc::new(Mutex::new(None));
-
     tauri::Builder::default()
-        .manage(AppState {
-            engine: Arc::clone(&engine_holder),
-        })
-        .setup(move |app| {
+        .setup(|app| {
             let handle = app.handle().clone();
             setup_system_tray(&handle)?;
 
-            let engine = TrackaEngine::start(EngineConfig::default())
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let engine = Arc::new(
+                TrackaEngine::start(EngineConfig::default())
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?,
+            );
 
             let emit_handle = handle.clone();
-            let emit_engine_ref = Arc::clone(&engine_holder);
+            let weak_engine = Arc::downgrade(&engine);
             engine.on_sessions_changed(Arc::new(move || {
-                if let Ok(guard) = emit_engine_ref.lock() {
-                    if let Some(ref eng) = *guard {
-                        let payload = SessionsPayload {
-                            sessions: eng.list_sessions(false),
-                            counts: eng.summary_counts(),
-                        };
-                        let _ = emit_handle.emit("sessions:updated", payload);
-                    }
+                if let Some(eng) = weak_engine.upgrade() {
+                    let payload = SessionsPayload {
+                        sessions: eng.list_sessions(false),
+                        counts: eng.summary_counts(),
+                    };
+                    let _ = emit_handle.emit("sessions:updated", payload);
                 }
             }));
 
-            if let Ok(mut guard) = engine_holder.lock() {
-                *guard = Some(engine);
-            }
+            let nag_handle = handle.clone();
+            engine.on_stale_nag(Arc::new(move |nag: &StaleNagEvent| {
+                let _ = nag_handle.emit("sessions:stale_nag", nag);
+            }));
 
+            app.manage(AppState { engine });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -298,6 +268,7 @@ pub fn run() {
             cmd_mark_read,
             cmd_archive_session,
             cmd_detect_agents,
+            cmd_list_hook_backups,
             cmd_install_agent_hooks,
             cmd_uninstall_agent_hooks,
             cmd_toggle_drawer,

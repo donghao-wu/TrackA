@@ -78,13 +78,24 @@ fn strip_fenced_code_blocks(text: &str) -> String {
     out
 }
 
+fn looks_like_js_or_java_stack_frame(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("at ") else {
+        return false;
+    };
+    let trimmed = rest.trim();
+    // Real stack frames contain `(` + `)` with line numbers or package/file separators, e.g.:
+    // `at Object.openSync (node:fs:581:18)` or `at com.foo.Bar.run(Bar.java:42)` or `at /app/index.js:12:4`
+    (trimmed.contains('(') && trimmed.contains(')'))
+        || (trimmed.contains(':') && (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(".js:") || trimmed.contains(".ts:")))
+}
+
 fn is_stack_or_noise_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() {
         return true;
     }
     if t.starts_with("Traceback (most recent call last)")
-        || t.starts_with("at ")
+        || looks_like_js_or_java_stack_frame(t)
         || t.starts_with("File \"")
         || t.starts_with("Caused by:")
         || t.starts_with("--> ")
@@ -373,5 +384,12 @@ The current local time is: 2026-12-08T21:00:00+08:00.
             project_name_from_workspace(Some(r"d:\Coding\my_project\TrackA")),
             "TrackA"
         );
+    }
+
+    #[test]
+    fn english_sentence_starting_with_at_is_not_dropped_as_stack_trace() {
+        let prompt = "at startup the authentication middleware throws 500";
+        let goal = sanitize_prompt_for_goal(prompt).expect("must preserve real English prompt");
+        assert_eq!(goal, prompt);
     }
 }

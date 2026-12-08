@@ -1,11 +1,23 @@
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
+use tracka_adapters::cleaner::scrub_secrets;
 use tracka_protocol::{
-    AgentKind, ApprovalConfidence, ContextSnapshot, EnvContext, GoalSource, HostWindowRef,
-    SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts, StepItem,
+    now_epoch_ms, AgentKind, ApprovalConfidence, ContextSnapshot, EnvContext, GoalSource,
+    HostWindowRef, SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts, StepItem,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookBackupRecord {
+    pub backup_id: String,
+    pub agent: AgentKind,
+    pub environment: EnvContext,
+    pub target_path: String,
+    pub backup_path: String,
+    pub installed_at_ms: i64,
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -277,12 +289,71 @@ impl SessionStore {
         note: Option<String>,
     ) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
-        let clean = note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+        let clean = note
+            .map(|n| scrub_secrets(n.trim()))
+            .filter(|n| !n.is_empty());
         conn.execute(
             "UPDATE sessions SET user_note = ?1 WHERE session_id = ?2",
             params![clean, session_id],
         )?;
         Ok(())
+    }
+
+    pub fn record_hook_backup(
+        &self,
+        agent: &AgentKind,
+        environment: &EnvContext,
+        target_path: &Path,
+        backup_path: &Path,
+    ) -> Result<HookBackupRecord, StorageError> {
+        let now = now_epoch_ms();
+        let backup_id = format!("{}_{}", agent.as_str(), now);
+        let rec = HookBackupRecord {
+            backup_id: backup_id.clone(),
+            agent: agent.clone(),
+            environment: environment.clone(),
+            target_path: target_path.to_string_lossy().replace('\\', "/"),
+            backup_path: backup_path.to_string_lossy().replace('\\', "/"),
+            installed_at_ms: now,
+        };
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO hook_backups
+             (backup_id, agent_kind, environment, target_path, backup_path, installed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                rec.backup_id,
+                rec.agent.as_str(),
+                rec.environment.to_db_key(),
+                rec.target_path,
+                rec.backup_path,
+                rec.installed_at_ms,
+            ],
+        )?;
+        Ok(rec)
+    }
+
+    pub fn list_hook_backups(&self) -> Result<Vec<HookBackupRecord>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT backup_id, agent_kind, environment, target_path, backup_path, installed_at_ms
+             FROM hook_backups ORDER BY installed_at_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let agent_s: String = row.get(1)?;
+                let env_s: String = row.get(2)?;
+                Ok(HookBackupRecord {
+                    backup_id: row.get(0)?,
+                    agent: AgentKind::from_cli_str(&agent_s),
+                    environment: EnvContext::from_db_key(&env_s),
+                    target_path: row.get(3)?,
+                    backup_path: row.get(4)?,
+                    installed_at_ms: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn set_pinned(&self, session_id: &str, pinned: bool) -> Result<(), StorageError> {
@@ -430,6 +501,7 @@ fn urgency_rank(s: &SessionRecord) -> u8 {
         SessionStatus::Stalled => 5,
         SessionStatus::Completed if s.flags.unread => 6,
         SessionStatus::Completed => 7,
-        SessionStatus::Archived => 8,
+        SessionStatus::Idle => 8,
+        SessionStatus::Archived => 9,
     }
 }

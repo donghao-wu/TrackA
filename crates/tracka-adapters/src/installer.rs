@@ -38,8 +38,15 @@ pub const CURSOR_SAFE_EVENTS: &[&str] = &[
     "sessionEnd",
 ];
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Formats the hook shell command using forward slashes inside double quotes.
+/// Empirically verified on Windows 11: `"C:/.../tracka-hook.exe"` runs with exit 0
+/// in BOTH `cmd /c` AND Git Bash `bash -c` (whereas backslashes fail in Git Bash with exit 127).
 pub fn format_hook_command(hook_binary: &Path, agent: &AgentKind, event: &str) -> String {
-    let bin_str = hook_binary.to_string_lossy();
+    let bin_str = hook_binary.to_string_lossy().replace('\\', "/");
     format!("\"{}\" emit --agent {} --event {}", bin_str, agent.as_str(), event)
 }
 
@@ -52,7 +59,9 @@ pub fn backup_existing_file(
         return Ok(None);
     }
     fs::create_dir_all(backup_dir)?;
-    let backup_path = backup_dir.join(format!("{}_{}.bak", agent.as_str(), now_epoch_ms()));
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup_path =
+        backup_dir.join(format!("{}_{}_{}.bak", agent.as_str(), now_epoch_ms(), seq));
     fs::copy(target_path, &backup_path)?;
     Ok(Some(backup_path))
 }

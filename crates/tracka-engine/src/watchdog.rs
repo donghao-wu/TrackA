@@ -2,10 +2,21 @@ use crate::storage::{SessionStore, StorageError};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracka_adapters::AgentAdapter;
-use tracka_protocol::{AgentKind, ApprovalConfidence, GoalSource, SessionStatus};
+use tracka_protocol::{
+    AgentKind, ApprovalConfidence, GoalSource, SessionStatus, StaleNagEvent,
+};
 
 pub const STALL_THRESHOLD_MS: i64 = 5 * 60 * 1000; // 5 minutes
 pub const SUSPECTED_WAIT_THRESHOLD_MS: i64 = 12 * 1000; // 12s without children on non-explicit agents
+pub const NAG_APPROVAL_MS: i64 = 10 * 60 * 1000; // 10 minutes
+pub const NAG_INPUT_OR_ERROR_MS: i64 = 15 * 60 * 1000; // 15 minutes
+pub const NAG_COMPLETED_UNREAD_MS: i64 = 20 * 60 * 1000; // 20 minutes
+
+#[derive(Debug, Default)]
+pub struct ReconcileOutcome {
+    pub changed_count: usize,
+    pub nag_events: Vec<StaleNagEvent>,
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct ProcessSnapshot {
@@ -65,7 +76,8 @@ impl ProcessSnapshot {
             }
             cur = *next_ppid;
         }
-        (agent_pid.or(Some(start_ppid)), host_app)
+        // NEVER fall back to `Some(start_ppid)` when `start_ppid` already exited (e.g. dead cmd.exe wrapper)!
+        (agent_pid, host_app)
     }
 
     /// Checks whether `root_pid` currently has any descendant worker process running
@@ -214,14 +226,14 @@ pub fn reconcile_active_sessions(
     adapters: &HashMap<AgentKind, Box<dyn AgentAdapter>>,
     inspector: &dyn ProcessInspector,
     now_ms: i64,
-) -> Result<usize, StorageError> {
+) -> Result<ReconcileOutcome, StorageError> {
     let sessions = store.list_sessions(false)?;
     if sessions.is_empty() {
-        return Ok(0);
+        return Ok(ReconcileOutcome::default());
     }
 
     let proc_snap = inspector.capture_snapshot();
-    let mut changed_count = 0usize;
+    let mut outcome = ReconcileOutcome::default();
 
     for mut rec in sessions {
         let mut dirty = false;
@@ -251,9 +263,33 @@ pub fn reconcile_active_sessions(
                         dirty = true;
                     }
                 }
+                if let Some(focus) = delta.current_focus {
+                    if rec.context.current_focus.as_deref() != Some(focus.as_str()) {
+                        rec.context.current_focus = Some(focus);
+                        dirty = true;
+                    }
+                }
+                if let Some(gb) = delta.git_branch {
+                    if rec.git_branch.is_none() {
+                        rec.git_branch = Some(gb);
+                        dirty = true;
+                    }
+                }
                 if let Some(conc) = delta.last_agent_conclusion {
                     if rec.context.last_agent_conclusion.as_deref() != Some(conc.as_str()) {
                         rec.context.last_agent_conclusion = Some(conc);
+                        dirty = true;
+                    }
+                }
+                // Detect pending `ask_question` from Antigravity transcript.jsonl while user hasn't answered yet
+                if let Some(q) = delta.pending_question {
+                    if rec.status == SessionStatus::Running {
+                        rec.status = SessionStatus::WaitingInput;
+                        rec.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                        rec.status_reason = Some(q);
+                        rec.status_changed_at_ms = now_ms;
+                        rec.flags.unread = true;
+                        rec.nag_sent = false;
                         dirty = true;
                     }
                 }
@@ -261,6 +297,7 @@ pub fn reconcile_active_sessions(
         }
 
         // 2) Process liveness & child-process anti-false-positive check
+        // Note: `Idle` sessions (newly opened empty CLI prompt) are NEVER marked Stalled!
         if matches!(
             rec.status,
             SessionStatus::Running
@@ -270,7 +307,6 @@ pub fn reconcile_active_sessions(
         ) {
             if let Some(agent_pid) = rec.host_window.agent_pid {
                 if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
-                    // Host agent process terminated (e.g. Ctrl+C or closed terminal) -> eliminate zombie state!
                     rec.status = SessionStatus::Completed;
                     rec.approval_confidence = None;
                     rec.active_subagent_count = 0;
@@ -278,7 +314,6 @@ pub fn reconcile_active_sessions(
                     rec.status_changed_at_ms = now_ms;
                     dirty = true;
                 } else if proc_snap.has_active_descendant(agent_pid) {
-                    // Active child worker (e.g. cargo build, npm test) is running!
                     rec.last_heartbeat_at_ms = now_ms;
                     if rec.status == SessionStatus::WaitingApproval
                         && rec.approval_confidence == Some(ApprovalConfidence::Suspected)
@@ -304,7 +339,6 @@ pub fn reconcile_active_sessions(
                     } else if rec.agent == AgentKind::Cursor
                         && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
                     {
-                        // Gentle visual-only suspected badge for agents lacking explicit PermissionRequest
                         rec.status = SessionStatus::WaitingApproval;
                         rec.approval_confidence = Some(ApprovalConfidence::Suspected);
                         rec.status_reason = Some("疑似等待确认（无活跃子进程）".to_string());
@@ -315,11 +349,40 @@ pub fn reconcile_active_sessions(
             }
         }
 
+        // 3) PRD §5 Stale Nag Scheduler (fires at most once per waiting/unread state until reset)
+        if !rec.nag_sent && !rec.flags.muted {
+            let waited_ms = now_ms.saturating_sub(rec.status_changed_at_ms);
+            let threshold_opt = match rec.status {
+                SessionStatus::WaitingApproval
+                    if rec.approval_confidence == Some(ApprovalConfidence::Confirmed) =>
+                {
+                    Some(NAG_APPROVAL_MS)
+                }
+                SessionStatus::WaitingInput | SessionStatus::Error => Some(NAG_INPUT_OR_ERROR_MS),
+                SessionStatus::Completed if rec.flags.unread => Some(NAG_COMPLETED_UNREAD_MS),
+                _ => None,
+            };
+            if let Some(threshold) = threshold_opt {
+                if waited_ms >= threshold {
+                    rec.nag_sent = true;
+                    dirty = true;
+                    outcome.nag_events.push(StaleNagEvent {
+                        session_id: rec.session_id.clone(),
+                        project_name: rec.project_name.clone(),
+                        agent: rec.agent.clone(),
+                        status: rec.status,
+                        status_reason: rec.status_reason.clone(),
+                        waited_ms,
+                    });
+                }
+            }
+        }
+
         if dirty {
             store.upsert_session(&rec)?;
-            changed_count += 1;
+            outcome.changed_count += 1;
         }
     }
 
-    Ok(changed_count)
+    Ok(outcome)
 }

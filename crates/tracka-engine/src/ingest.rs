@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -64,7 +65,9 @@ struct SharedState {
 pub struct IngestServer {
     config: IngestConfig,
     shared: Arc<SharedState>,
+    dispatch_tx: Option<Sender<RawHookEnvelope>>,
     accept_thread: Option<JoinHandle<()>>,
+    worker_thread: Option<JoinHandle<()>>,
 }
 
 impl IngestServer {
@@ -93,15 +96,42 @@ impl IngestServer {
             shutdown: AtomicBool::new(false),
         });
 
+        let (tx, rx) = mpsc::channel::<RawHookEnvelope>();
+
+        let worker_state = Arc::clone(&shared);
+        let worker_thread = thread::Builder::new()
+            .name("tracka-ingest-worker".to_string())
+            .spawn(move || {
+                while let Ok(envelope) = rx.recv() {
+                    if let Ok(mut queue) = worker_state.recent_events.lock() {
+                        if queue.len() >= worker_state.ring_capacity {
+                            queue.pop_front();
+                        }
+                        queue.push_back(envelope.clone());
+                    }
+                    let callbacks: Vec<EventSubscriber> = worker_state
+                        .subscribers
+                        .lock()
+                        .map(|subs| subs.clone())
+                        .unwrap_or_default();
+                    for cb in callbacks {
+                        cb(&envelope);
+                    }
+                }
+            })?;
+
         let loop_state = Arc::clone(&shared);
+        let loop_tx = tx.clone();
         let accept_thread = thread::Builder::new()
             .name("tracka-ingest-listener".to_string())
-            .spawn(move || run_accept_loop(listener, loop_state))?;
+            .spawn(move || run_accept_loop(listener, loop_state, loop_tx))?;
 
         Ok(Self {
             config,
             shared,
+            dispatch_tx: Some(tx),
             accept_thread: Some(accept_thread),
+            worker_thread: Some(worker_thread),
         })
     }
 
@@ -145,6 +175,11 @@ impl IngestServer {
         }
 
         if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        // Drop sender so worker thread drains remaining events and exits cleanly.
+        self.dispatch_tx.take();
+        if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
 
@@ -204,20 +239,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn run_accept_loop(listener: TcpListener, state: Arc<SharedState>) {
+fn run_accept_loop(
+    listener: TcpListener,
+    state: Arc<SharedState>,
+    tx: Sender<RawHookEnvelope>,
+) {
     for incoming in listener.incoming() {
         if state.shutdown.load(Ordering::SeqCst) {
             break;
         }
         if let Ok(stream) = incoming {
-            let conn_state = Arc::clone(&state);
-            // Fast short-lived connection handler
-            handle_connection(stream, &conn_state);
+            handle_connection(stream, &state, &tx);
         }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &Arc<SharedState>,
+    tx: &Sender<RawHookEnvelope>,
+) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
@@ -322,26 +363,12 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<SharedState>) {
     let body_slice = &buf[body_start..body_start + content_len];
     match serde_json::from_slice::<RawHookEnvelope>(body_slice) {
         Ok(envelope) => {
-            // Reply immediately so the synchronous agent hook exits in <2ms!
+            // Reply immediately and hand off to async worker thread so accept() never blocks!
             let _ = write_http_response(&mut stream, "202 Accepted", b"{\"ok\":true}");
             drop(stream);
 
             state.events_accepted.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut queue) = state.recent_events.lock() {
-                if queue.len() >= state.ring_capacity {
-                    queue.pop_front();
-                }
-                queue.push_back(envelope.clone());
-            }
-
-            let callbacks: Vec<EventSubscriber> = state
-                .subscribers
-                .lock()
-                .map(|subs| subs.clone())
-                .unwrap_or_default();
-            for cb in callbacks {
-                cb(&envelope);
-            }
+            let _ = tx.send(envelope);
         }
         Err(_) => {
             state.malformed_requests.fetch_add(1, Ordering::Relaxed);

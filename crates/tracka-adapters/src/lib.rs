@@ -68,7 +68,10 @@ pub struct TranscriptDelta {
     pub new_offset: u64,
     pub summary_title: Option<String>,
     pub latest_steps: Option<Vec<StepItem>>,
+    pub current_focus: Option<String>,
     pub last_agent_conclusion: Option<String>,
+    pub git_branch: Option<String>,
+    pub pending_question: Option<String>,
 }
 
 pub trait AgentAdapter: Send + Sync {

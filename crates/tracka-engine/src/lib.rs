@@ -6,7 +6,7 @@ pub mod watchdog;
 
 pub use engine::{default_phase1_adapters, EngineConfig, TrackaEngine};
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
-pub use storage::{SessionStore, StorageError};
+pub use storage::{HookBackupRecord, SessionStore, StorageError};
 pub use tracka_adapters::{AgentAdapter, DetectReport};
 pub use tracka_platform::PlatformBridge;
-pub use watchdog::{OsProcessInspector, ProcessInspector, ProcessSnapshot};
+pub use watchdog::{OsProcessInspector, ProcessInspector, ProcessSnapshot, ReconcileOutcome};

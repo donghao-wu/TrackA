@@ -11,8 +11,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus,
-    StepItem,
+    tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
 };
 
 pub struct AntigravityAdapter {
@@ -209,7 +208,8 @@ impl AgentAdapter for AntigravityAdapter {
 
         match envelope.raw_event_name.as_str() {
             "SessionStart" => {
-                ev.status_transition = Some(SessionStatus::Running);
+                // Idle until PreInvocation actually starts an agent turn
+                ev.status_transition = Some(SessionStatus::Idle);
                 if is_child {
                     ev.subagent_delta = 1;
                 }
@@ -238,10 +238,10 @@ impl AgentAdapter for AntigravityAdapter {
                             }
                         }
                         "ask_question" => {
-                            ev.status_transition = Some(SessionStatus::WaitingInput);
-                            ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
-                            ev.status_reason = extract_agy_question(args)
-                                .or_else(|| Some("等待你选择问题答案".to_string()));
+                            // PostToolUse fires AFTER the user already answered `ask_question`!
+                            // So the agent is resuming `Running` (WaitingInput is detected via pending transcript entry).
+                            ev.status_transition = Some(SessionStatus::Running);
+                            ev.tool_summary = Some("用户已回复澄清问题".to_string());
                         }
                         "write_file" | "edit_file" => {
                             if let Some(p) = args.get("Path").and_then(Value::as_str) {
@@ -347,24 +347,49 @@ impl AgentAdapter for AntigravityAdapter {
                 continue;
             };
 
-            // Antigravity compact transcript entries
-            if let Some(resp_text) = v
-                .get("response")
-                .or_else(|| v.get("text"))
-                .or_else(|| v.pointer("/assistantMessage/content"))
-                .and_then(Value::as_str)
-            {
-                if let Some(c) = extract_agent_conclusion(resp_text) {
-                    delta.last_agent_conclusion = Some(c);
-                }
-            }
-
-            if v.get("toolName").and_then(Value::as_str) == Some("update_steps") {
-                if let Some(args) = v.get("args").or_else(|| v.get("toolArgs")) {
-                    if let Some(steps) = parse_agy_steps(args) {
-                        delta.latest_steps = Some(steps);
+            // Empirically verified Antigravity `transcript.jsonl` schema:
+            // - `type == "PLANNER_RESPONSE"`:
+            //     - `content` (string): assistant final/intermediate text reply
+            //     - `tool_calls`: array of `{ "name": "...", "args": { ... } }`
+            //       (`update_steps`, `update_focus`, `ask_question`, etc.)
+            // - `type == "GENERIC"` / `"USER_INPUT"`: tool completion or user reply clears pending question
+            match v.get("type").and_then(Value::as_str) {
+                Some("PLANNER_RESPONSE") => {
+                    if let Some(content) = v.get("content").and_then(Value::as_str) {
+                        if let Some(c) = extract_agent_conclusion(content) {
+                            delta.last_agent_conclusion = Some(c);
+                        }
+                    }
+                    if let Some(tcs) = v.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+                            let args = tc.get("args").unwrap_or(&Value::Null);
+                            match name {
+                                "update_steps" => {
+                                    if let Some(steps) = parse_agy_steps(args) {
+                                        delta.latest_steps = Some(steps);
+                                    }
+                                }
+                                "update_focus" => {
+                                    if let Some(f) = args.get("focus").and_then(Value::as_str) {
+                                        delta.current_focus =
+                                            Some(scrub_secrets(&truncate_chars(f, 80)));
+                                    }
+                                }
+                                "ask_question" => {
+                                    delta.pending_question = extract_agy_question(args)
+                                        .or_else(|| Some("等待你选择问题答案".to_string()));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
+                Some("GENERIC") | Some("USER_INPUT") => {
+                    // Subsequent tool response or user turn clears any earlier pending question in this batch
+                    delta.pending_question = None;
+                }
+                _ => {}
             }
         }
 

@@ -6,9 +6,11 @@ use crate::installer::{
 };
 use crate::{AdapterError, AgentAdapter, DetectReport, NormalizedEvent, TranscriptDelta};
 use serde_json::Value;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus,
+    tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
 };
 
 pub struct CursorAdapter {
@@ -163,7 +165,8 @@ impl AgentAdapter for CursorAdapter {
 
         match envelope.raw_event_name.as_str() {
             "sessionStart" => {
-                ev.status_transition = Some(SessionStatus::Running);
+                // Idle until user submits first prompt
+                ev.status_transition = Some(SessionStatus::Idle);
             }
             "beforeSubmitPrompt" => {
                 ev.status_transition = Some(SessionStatus::Running);
@@ -181,6 +184,7 @@ impl AgentAdapter for CursorAdapter {
                 ev.tool_summary = Some(scrub_secrets(&truncate_chars(tool, 80)));
             }
             "postToolUseFailure" => {
+                ev.status_transition = Some(SessionStatus::Running);
                 ev.increment_tool_count = true;
                 let err = j
                     .get("error")
@@ -219,8 +223,17 @@ impl AgentAdapter for CursorAdapter {
                 }
             }
             "stop" => {
-                ev.status_transition = Some(SessionStatus::Completed);
-                ev.status_reason = Some("Cursor Agent 已完成当前轮次".to_string());
+                let stop_status = j
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed");
+                if stop_status.eq_ignore_ascii_case("error") {
+                    ev.status_transition = Some(SessionStatus::Error);
+                    ev.status_reason = Some("Cursor Agent 执行异常停止".to_string());
+                } else {
+                    ev.status_transition = Some(SessionStatus::Completed);
+                    ev.status_reason = Some("Cursor Agent 已完成当前轮次".to_string());
+                }
                 if let Some(txt) = j
                     .get("text")
                     .or_else(|| j.get("response"))
@@ -240,12 +253,102 @@ impl AgentAdapter for CursorAdapter {
 
     fn parse_transcript_delta(
         &self,
-        _path: &Path,
+        path: &Path,
         from_offset: u64,
     ) -> Result<TranscriptDelta, AdapterError> {
-        Ok(TranscriptDelta {
-            new_offset: from_offset,
-            ..Default::default()
-        })
+        if !path.exists() {
+            return Ok(TranscriptDelta {
+                new_offset: from_offset,
+                ..Default::default()
+            });
+        }
+
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let start = if from_offset <= len { from_offset } else { 0 };
+        file.seek(SeekFrom::Start(start))?;
+
+        let mut reader = BufReader::new(file);
+        let mut cur_offset = start;
+        let mut line = String::new();
+        let mut delta = TranscriptDelta::default();
+
+        // Empirically verified `~/.cursor/projects/*/agent-transcripts/*.jsonl` schema:
+        // `{"role": "assistant"|"user", "message": {"content": [{"type": "text", "text": "..."}, {"type": "tool_use", "name": "...", "input": {...}}]}}`
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            cur_offset += n as u64;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            if v.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                                    if let Some(c) = extract_agent_conclusion(txt) {
+                                        delta.last_agent_conclusion = Some(c);
+                                    }
+                                }
+                            }
+                            Some("tool_use") => {
+                                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                                if name.eq_ignore_ascii_case("TodoWrite")
+                                    || name.eq_ignore_ascii_case("todo_write")
+                                {
+                                    if let Some(todos) =
+                                        block.pointer("/input/todos").and_then(Value::as_array)
+                                    {
+                                        let steps: Vec<StepItem> = todos
+                                            .iter()
+                                            .filter_map(|t| {
+                                                let title = t
+                                                    .get("content")
+                                                    .or_else(|| t.get("title"))
+                                                    .and_then(Value::as_str)?
+                                                    .trim();
+                                                if title.is_empty() {
+                                                    return None;
+                                                }
+                                                let st = t
+                                                    .get("status")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("pending");
+                                                let norm = match st {
+                                                    "completed" | "done" => "done",
+                                                    "in_progress" => "in_progress",
+                                                    _ => "pending",
+                                                };
+                                                Some(StepItem {
+                                                    title: scrub_secrets(&truncate_chars(title, 64)),
+                                                    status: norm.to_string(),
+                                                })
+                                            })
+                                            .collect();
+                                        if !steps.is_empty() {
+                                            delta.latest_steps = Some(steps);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        delta.new_offset = cur_offset;
+        Ok(delta)
     }
 }

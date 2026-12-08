@@ -3,6 +3,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::panic;
 use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 use tracka_protocol::{
     hook_stdout_contract, now_epoch_ms, read_runtime, AgentKind, EnvContext, RawHookEnvelope,
@@ -10,6 +12,7 @@ use tracka_protocol::{
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
+const STDIN_READ_TIMEOUT_MS: u64 = 15;
 const CONNECT_TIMEOUT_MS: u64 = 8;
 const WRITE_TIMEOUT_MS: u64 = 8;
 const READ_TIMEOUT_MS: u64 = 8;
@@ -21,14 +24,53 @@ struct CliArgs {
     parent_pid: Option<u32>,
 }
 
-/// Ultra-fast (~2 microseconds) parent PID lookup without enumerating system processes.
-/// Full ancestor tree (`agent_pid`, `host_app`) is resolved asynchronously in `tracka-engine`
-/// AFTER `202 Accepted` so synchronous hook execution stays under ~10ms.
+#[derive(Default)]
+struct AncestorInfo {
+    parent_pid: Option<u32>,
+    agent_pid: Option<u32>,
+    host_app: Option<String>,
+}
+
+fn is_transient_wrapper(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "tracka-hook.exe"
+            | "tracka-hook"
+            | "cmd.exe"
+            | "conhost.exe"
+            | "sh.exe"
+            | "bash.exe"
+            | "sh"
+            | "bash"
+            | "dash"
+    )
+}
+
+fn is_known_gui_host(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "windowsterminal.exe"
+            | "cursor.exe"
+            | "antigravity.exe"
+            | "code.exe"
+            | "wezterm-gui.exe"
+            | "alacritty.exe"
+            | "mintty.exe"
+            | "warp.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+    )
+}
+
+/// Walks ONLY 4–6 direct parent hops via `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` +
+/// `NtQueryInformationProcess` + `QueryFullProcessImageNameW` (~0.1ms total, NO 9ms full process snapshot!).
+/// Runs synchronously while `cmd.exe` / `bash.exe` wrapper is still 100% alive, eliminating BUG-2 race.
 #[cfg(windows)]
-fn fast_parent_pid() -> Option<u32> {
+fn resolve_ancestors_fast() -> AncestorInfo {
     use std::mem;
 
     type Handle = *mut core::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
     #[repr(C)]
     struct ProcessBasicInformation {
@@ -43,6 +85,14 @@ fn fast_parent_pid() -> Option<u32> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: Handle,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -56,12 +106,12 @@ fn fast_parent_pid() -> Option<u32> {
         ) -> i32;
     }
 
-    unsafe {
+    unsafe fn query_ppid(h: Handle) -> Option<u32> {
         let mut pbi: ProcessBasicInformation = mem::zeroed();
         let mut ret_len: u32 = 0;
         let status = NtQueryInformationProcess(
-            GetCurrentProcess(),
-            0, // ProcessBasicInformation
+            h,
+            0,
             &mut pbi as *mut _ as *mut core::ffi::c_void,
             mem::size_of::<ProcessBasicInformation>() as u32,
             &mut ret_len,
@@ -72,15 +122,184 @@ fn fast_parent_pid() -> Option<u32> {
             None
         }
     }
+
+    unsafe fn query_exe_basename(h: Handle) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        Some(base.to_string())
+    }
+
+    let mut info = AncestorInfo::default();
+    unsafe {
+        let Some(first_ppid) = query_ppid(GetCurrentProcess()) else {
+            return info;
+        };
+        info.parent_pid = Some(first_ppid);
+
+        let mut cur_pid = first_ppid;
+        for _ in 0..8 {
+            if cur_pid == 0 {
+                break;
+            }
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, cur_pid);
+            if h.is_null() {
+                break;
+            }
+            let exe_opt = query_exe_basename(h);
+            let next_ppid = query_ppid(h);
+            let _ = CloseHandle(h);
+
+            if let Some(exe_name) = exe_opt {
+                let lower = exe_name.to_ascii_lowercase();
+                if info.agent_pid.is_none() && !is_transient_wrapper(&lower) {
+                    info.agent_pid = Some(cur_pid);
+                }
+                if is_known_gui_host(&lower)
+                    && (info.host_app.is_none()
+                        || (!lower.starts_with("powershell") && !lower.starts_with("pwsh")))
+                {
+                    info.host_app = Some(exe_name);
+                }
+            }
+
+            match next_ppid {
+                Some(np) if np != 0 && np != cur_pid => cur_pid = np,
+                _ => break,
+            }
+        }
+    }
+    info
 }
 
 #[cfg(not(windows))]
-fn fast_parent_pid() -> Option<u32> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rparen = stat.rfind(')')?;
-    let mut fields = stat[rparen + 1..].split_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse::<u32>().ok()
+fn resolve_ancestors_fast() -> AncestorInfo {
+    let mut info = AncestorInfo::default();
+    let mut cur = std::process::id();
+    for depth in 0..8 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", cur)) else {
+            break;
+        };
+        let (Some(lp), Some(rp)) = (stat.find('('), stat.rfind(')')) else {
+            break;
+        };
+        let comm = stat[lp + 1..rp].to_ascii_lowercase();
+        let mut fields = stat[rp + 1..].split_whitespace();
+        let _state = fields.next();
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            break;
+        };
+        if depth == 0 {
+            info.parent_pid = Some(ppid);
+        } else if info.agent_pid.is_none() && !is_transient_wrapper(&comm) {
+            info.agent_pid = Some(cur);
+        }
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    info
+}
+
+/// Checks whether a Windows pipe has readable bytes or EOF immediately, or waits at most `STDIN_READ_TIMEOUT_MS`
+/// so an unclosed inherited stdin pipe can NEVER hang the hook process!
+#[cfg(windows)]
+fn stdin_has_unclosed_empty_pipe() -> bool {
+    type Handle = *mut core::ffi::c_void;
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const FILE_TYPE_PIPE: u32 = 0x0003;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetFileType(h_file: Handle) -> u32;
+        fn PeekNamedPipe(
+            h_named_pipe: Handle,
+            lp_buffer: *mut core::ffi::c_void,
+            n_buffer_size: u32,
+            lp_bytes_read: *mut u32,
+            lp_total_bytes_avail: *mut u32,
+            lp_bytes_left_this_message: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        if h.is_null() || GetFileType(h) != FILE_TYPE_PIPE {
+            return false;
+        }
+        let mut avail: u32 = 0;
+        let ok = PeekNamedPipe(
+            h,
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            &mut avail,
+            core::ptr::null_mut(),
+        );
+        // ok != 0 && avail == 0 means pipe is open with 0 bytes currently buffered (might arrive shortly or stay open).
+        ok != 0 && avail == 0
+    }
+}
+
+#[cfg(not(windows))]
+fn stdin_has_unclosed_empty_pipe() -> bool {
+    false
+}
+
+fn read_stdin_payload() -> (serde_json::Value, bool) {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return (serde_json::Value::Null, false);
+    }
+
+    let read_blocking = || -> Option<Vec<u8>> {
+        let mut buf = Vec::with_capacity(4096);
+        let limit = (MAX_STDIN_BYTES + 1) as u64;
+        if io::stdin().lock().take(limit).read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return None;
+        }
+        Some(buf)
+    };
+
+    let raw_opt = if stdin_has_unclosed_empty_pipe() {
+        // Bounded read guard: wait up to 15ms for agent to write & close pipe; never hang forever.
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::spawn(move || {
+            let _ = tx.send(read_blocking());
+        });
+        rx.recv_timeout(Duration::from_millis(STDIN_READ_TIMEOUT_MS))
+            .ok()
+            .flatten()
+    } else {
+        read_blocking()
+    };
+
+    let Some(mut buf) = raw_opt else {
+        return (serde_json::Value::Null, false);
+    };
+
+    let truncated = buf.len() > MAX_STDIN_BYTES;
+    if truncated {
+        buf.truncate(MAX_STDIN_BYTES);
+    }
+
+    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+        return (serde_json::Value::Null, false);
+    }
+
+    match serde_json::from_slice::<serde_json::Value>(&buf) {
+        Ok(val) => (val, truncated),
+        Err(_) => {
+            let fallback = String::from_utf8_lossy(&buf).into_owned();
+            (serde_json::Value::String(fallback), truncated)
+        }
+    }
 }
 
 fn parse_args() -> Option<CliArgs> {
@@ -125,36 +344,6 @@ fn parse_args() -> Option<CliArgs> {
         env_ctx: EnvContext::from_cli_opt(env_raw.as_deref()),
         parent_pid,
     })
-}
-
-fn read_stdin_payload() -> (serde_json::Value, bool) {
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
-        return (serde_json::Value::Null, false);
-    }
-
-    let mut buf = Vec::with_capacity(4096);
-    let limit = (MAX_STDIN_BYTES + 1) as u64;
-    if stdin.lock().take(limit).read_to_end(&mut buf).is_err() || buf.is_empty() {
-        return (serde_json::Value::Null, false);
-    }
-
-    let truncated = buf.len() > MAX_STDIN_BYTES;
-    if truncated {
-        buf.truncate(MAX_STDIN_BYTES);
-    }
-
-    if buf.iter().all(|b| b.is_ascii_whitespace()) {
-        return (serde_json::Value::Null, false);
-    }
-
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
-        Ok(val) => (val, truncated),
-        Err(_) => {
-            let fallback = String::from_utf8_lossy(&buf).into_owned();
-            (serde_json::Value::String(fallback), truncated)
-        }
-    }
 }
 
 fn best_effort_send(envelope: &RawHookEnvelope) {
@@ -213,7 +402,7 @@ fn main() -> ExitCode {
         };
 
         let self_pid = std::process::id();
-        let ppid = cli.parent_pid.or_else(fast_parent_pid);
+        let ancestors = resolve_ancestors_fast();
         let contract = hook_stdout_contract(&cli.agent, &cli.event);
         let (stdin_json, stdin_truncated) = read_stdin_payload();
         let cwd = env::current_dir()
@@ -226,9 +415,9 @@ fn main() -> ExitCode {
             environment: cli.env_ctx,
             cwd,
             client_pid: self_pid,
-            parent_pid: ppid,
-            agent_pid: None,
-            host_app: None,
+            parent_pid: cli.parent_pid.or(ancestors.parent_pid),
+            agent_pid: ancestors.agent_pid,
+            host_app: ancestors.host_app,
             captured_at_ms: now_epoch_ms(),
             stdin_truncated,
             stdin_json,
