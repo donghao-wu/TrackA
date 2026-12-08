@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, normalize_workspace_path, scrub_secrets, truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
+    truncate_chars,
 };
 use crate::installer::{
     codex_config_path, install_codex_hooks_for_env, is_codex_hooks_installed, uninstall_codex_hooks,
@@ -8,7 +9,7 @@ use crate::wsl::resolve_home_for_env;
 use crate::{AdapterError, AgentAdapter, DetectReport, NormalizedEvent, TranscriptDelta};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus,
@@ -66,14 +67,18 @@ impl CodexAdapter {
 /// Best-effort lookup of `<home>/.codex/sessions/**/rollout-*-<thread_id>.jsonl` when a Codex
 /// `notify` payload omits `transcript_path`. Walks at most recent date folders (`YYYY/MM/DD`).
 fn find_codex_rollout_file(home_dir: &Path, thread_id: &str) -> Option<PathBuf> {
-    if thread_id.len() < 8 {
+    if thread_id.len() < 8
+        || thread_id.contains('/')
+        || thread_id.contains('\\')
+        || thread_id.contains("..")
+    {
         return None;
     }
     let sessions_root = home_dir.join(".codex").join("sessions");
     if !sessions_root.is_dir() {
         return None;
     }
-    let suffix = format!("{}.jsonl", thread_id);
+    let suffix = format!("-{}.jsonl", thread_id);
     let mut stack = vec![sessions_root];
     let mut visited_dirs = 0usize;
     while let Some(dir) = stack.pop() {
@@ -354,7 +359,7 @@ impl AgentAdapter for CodexAdapter {
         path: &Path,
         from_offset: u64,
     ) -> Result<TranscriptDelta, AdapterError> {
-        if !path.exists() {
+        if !is_safe_transcript_path(path) || !path.exists() {
             return Ok(TranscriptDelta {
                 new_offset: from_offset,
                 ..Default::default()
@@ -362,11 +367,18 @@ impl AgentAdapter for CodexAdapter {
         }
 
         let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(TranscriptDelta {
+                new_offset: from_offset,
+                ..Default::default()
+            });
+        }
+        let len = meta.len();
         let start = if from_offset <= len { from_offset } else { 0 };
         file.seek(SeekFrom::Start(start))?;
 
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK));
         let mut cur_offset = start;
         let mut line = String::new();
         let mut delta = TranscriptDelta::default();
@@ -375,6 +387,13 @@ impl AgentAdapter for CodexAdapter {
             line.clear();
             let n = reader.read_line(&mut line)?;
             if n == 0 {
+                break;
+            }
+            let at_eof = cur_offset + (n as u64) >= len;
+            if !line.ends_with('\n') && !at_eof {
+                if (n as u64) >= crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK {
+                    cur_offset += n as u64;
+                }
                 break;
             }
             cur_offset += n as u64;

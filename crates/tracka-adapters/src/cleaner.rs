@@ -1,13 +1,17 @@
 use regex::Regex;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use tracka_protocol::{is_valid_identifier, EnvContext};
 
 struct ScrubberRegexes {
     sk_token: Regex,
     gh_token: Regex,
     google_key: Regex,
     aws_key: Regex,
+    vendor_tokens: Regex,
+    jwt_token: Regex,
     bearer_or_kv: Regex,
     url_creds: Regex,
 }
@@ -20,15 +24,25 @@ fn regexes() -> &'static ScrubberRegexes {
             .unwrap(),
         google_key: Regex::new(r"\bAIza[0-9A-Za-z_-]{30,}\b").unwrap(),
         aws_key: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-        bearer_or_kv: Regex::new(
-            r"(?i)\b(Bearer\s+|(?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)[A-Za-z0-9._\-]{14,}",
+        vendor_tokens: Regex::new(
+            r"\b(xox[baprs]-[A-Za-z0-9-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|[srp]k_(?:live|test)_[A-Za-z0-9]{16,})\b",
         )
         .unwrap(),
-        url_creds: Regex::new(r"https?://[^/\s:@]+:[^/\s@]+@").unwrap(),
+        jwt_token: Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+            .unwrap(),
+        bearer_or_kv: Regex::new(
+            r#"(?i)\b(Bearer\s+|(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|secret|password|passwd|pwd|token)\s*[:=]\s*["']?)[A-Za-z0-9._\-/+]{12,}"#,
+        )
+        .unwrap(),
+        url_creds: Regex::new(
+            r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^/\s:@]*):([^/\s@]+)@",
+        )
+        .unwrap(),
     })
 }
 
-/// Scrubs common API keys, PATs, Bearer tokens, and URL credentials before storage or UI display.
+/// Scrubs common API keys, PATs, vendor tokens, JWTs, Bearer/quoted key-value secrets,
+/// and embedded URL/database credentials before storage, UI display, or Markdown export.
 pub fn scrub_secrets(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -38,9 +52,126 @@ pub fn scrub_secrets(input: &str) -> String {
     let out = rx.gh_token.replace_all(&out, "gh_***REDACTED***");
     let out = rx.google_key.replace_all(&out, "AIza***REDACTED***");
     let out = rx.aws_key.replace_all(&out, "AKIA***REDACTED***");
+    let out = rx.vendor_tokens.replace_all(&out, "***REDACTED***");
+    let out = rx.jwt_token.replace_all(&out, "eyJ***REDACTED***");
     let out = rx.bearer_or_kv.replace_all(&out, "${1}***REDACTED***");
-    let out = rx.url_creds.replace_all(&out, "https://***:***@");
+    let out = rx.url_creds.replace_all(&out, "${1}***:***@");
     out.into_owned()
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Returns `true` if `raw` looks like a remote UNC share (`\\attacker\share`, `//attacker/share`,
+/// `\\?\UNC\...`) or Windows device namespace (`\\.\CON`) that must NEVER be opened implicitly.
+/// Legitimate WSL2 paths (`\\wsl.localhost\<valid_distro>\...`) are allowed ONLY when `allowed_wsl_distro` permits them.
+pub fn is_unsafe_unc_or_device_path(raw: &str, allowed_wsl_distro: Option<&str>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return true;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+
+    // Reject Windows device paths (`\\.\...`, `//./...`) and extended UNC (`\\?\UNC\...`)
+    if lower.starts_with("//./") || lower.starts_with("//?/unc/") {
+        return true;
+    }
+
+    // Check reserved Windows device filenames anywhere in components (e.g. `CON`, `NUL`)
+    for seg in norm.split('/') {
+        if !seg.is_empty() && is_windows_reserved_device_name(seg) {
+            return true;
+        }
+    }
+
+    // Check UNC paths (`//host/share` or `\\host\share`), excluding extended local drive `//?/C:/...`
+    if norm.starts_with("//") && !lower.starts_with("//?/") {
+        if let Some(expected_distro) = allowed_wsl_distro {
+            if is_valid_identifier(expected_distro) {
+                let prefix = format!("//wsl.localhost/{}/", expected_distro.to_ascii_lowercase());
+                if lower.starts_with(&prefix) && !norm.split('/').any(|seg| seg == "..") {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // For `\\?\` extended local paths, only allow local drive paths like `//?/C:/...`
+    if lower.starts_with("//?/") {
+        let rest = &norm[4..];
+        let b = rest.as_bytes();
+        if !(b.len() >= 3 && (b[0] as char).is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/') {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Validates that a host filesystem path is safe to read (blocks remote SMB/UNC NTLM leaks,
+/// Windows device paths, and `..` traversal in WSL UNC paths).
+pub fn is_safe_local_file_path(path: &Path, env: &EnvContext) -> bool {
+    let raw = path.to_string_lossy();
+    let allowed_distro = match env {
+        EnvContext::Wsl { distro } if is_valid_identifier(distro) => Some(distro.as_str()),
+        _ => None,
+    };
+    !is_unsafe_unc_or_device_path(&raw, allowed_distro)
+}
+
+/// Validates a transcript path inside an adapter (where `EnvContext` is not passed directly):
+/// permits local paths and well-formed `\\wsl.localhost\<valid_distro>\...` paths, blocking all other UNC/device paths.
+pub fn is_safe_transcript_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = raw.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("//wsl.localhost/") {
+        if let Some(slash) = rest.find('/') {
+            let distro = &norm["//wsl.localhost/".len().."//wsl.localhost/".len() + slash];
+            return !is_unsafe_unc_or_device_path(&raw, Some(distro));
+        }
+        return false;
+    }
+    !is_unsafe_unc_or_device_path(&raw, None)
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let f = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(max_bytes).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }
 
 fn extract_tag_inner<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
@@ -300,9 +431,24 @@ pub fn project_name_from_workspace(workspace_path: Option<&str>) -> String {
 }
 
 /// Fast zero-subprocess `.git/HEAD` branch reader (walks ancestor directories for monorepos and supports git worktrees).
+/// Hardened against remote SMB/UNC `gitdir:` NTLM leaks, oversized files, and non-ASCII UTF-8 byte-slicing panics.
 pub fn read_git_branch(workspace_path: &str) -> Option<String> {
-    let norm = normalize_workspace_path(workspace_path);
-    let start_path = Path::new(&norm);
+    // Block remote UNC / device workspace paths immediately (allow valid `\\wsl.localhost\<distro>\...`)
+    if !is_safe_transcript_path(Path::new(workspace_path)) {
+        return None;
+    }
+
+    // Preserve `\\wsl.localhost\<distro>\...` when reading on Windows host; normalize only regular local paths
+    let start_buf: PathBuf = {
+        let trimmed = workspace_path.trim();
+        let lower = trimmed.replace('\\', "/").to_ascii_lowercase();
+        if lower.starts_with("//wsl.localhost/") {
+            PathBuf::from(trimmed)
+        } else {
+            PathBuf::from(normalize_workspace_path(trimmed))
+        }
+    };
+    let start_path = start_buf.as_path();
 
     let (repo_root, dot_git) = start_path.ancestors().find_map(|ancestor| {
         let candidate = ancestor.join(".git");
@@ -316,24 +462,47 @@ pub fn read_git_branch(workspace_path: &str) -> Option<String> {
     let head_path: PathBuf = if dot_git.is_dir() {
         dot_git.join("HEAD")
     } else if dot_git.is_file() {
-        let pointer = fs::read_to_string(&dot_git).ok()?;
+        let pointer = read_bounded_utf8(&dot_git, 4096)?;
         let gitdir_raw = pointer.trim().strip_prefix("gitdir:")?.trim();
+        // NEVER allow a `.git` file to redirect to a remote UNC share or Windows device path!
+        if is_unsafe_unc_or_device_path(gitdir_raw, None) {
+            return None;
+        }
         let gitdir = Path::new(gitdir_raw);
-        if gitdir.is_absolute() {
+        let resolved = if gitdir.is_absolute() {
             gitdir.join("HEAD")
         } else {
+            // Keep relative `gitdir:` sane (limit excessive upward traversal)
+            let parent_hops = gitdir
+                .components()
+                .filter(|c| matches!(c, Component::ParentDir))
+                .count();
+            if parent_hops > 8 {
+                return None;
+            }
             repo_root.join(gitdir).join("HEAD")
+        };
+        if !is_safe_transcript_path(&resolved) {
+            return None;
         }
+        resolved
     } else {
         return None;
     };
 
-    let head = fs::read_to_string(head_path).ok()?;
+    let head = read_bounded_utf8(&head_path, 1024)?;
     let trimmed = head.trim();
     if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        Some(branch.to_string())
-    } else if trimmed.len() >= 7 {
-        Some(format!("detached@{}", &trimmed[..7]))
+        let clean = branch.trim();
+        if !clean.is_empty() && clean.chars().count() <= 128 {
+            Some(clean.to_string())
+        } else {
+            None
+        }
+    } else if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Strictly ASCII hex commit hash -> guaranteed valid char boundary & no garbage branch names
+        let short_sha: String = trimmed.chars().take(7).collect();
+        Some(format!("detached@{}", short_sha))
     } else {
         None
     }

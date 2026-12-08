@@ -3,12 +3,13 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracka_protocol::{
     now_epoch_ms, read_runtime_from, runtime_file_path_in, tracka_data_dir,
     write_runtime_atomic_in, RawHookEnvelope, RuntimeDiscovery, DEFAULT_PORT_END,
@@ -17,6 +18,8 @@ use tracka_protocol::{
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 512 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_CONN_DURATION_MS: u64 = 250;
 
 pub type EventSubscriber = Arc<dyn Fn(&RawHookEnvelope) + Send + Sync + 'static>;
 
@@ -59,6 +62,7 @@ struct SharedState {
     events_accepted: AtomicU64,
     auth_failures: AtomicU64,
     malformed_requests: AtomicU64,
+    active_conns: AtomicUsize,
     shutdown: AtomicBool,
 }
 
@@ -93,6 +97,7 @@ impl IngestServer {
             events_accepted: AtomicU64::new(0),
             auth_failures: AtomicU64::new(0),
             malformed_requests: AtomicU64::new(0),
+            active_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
 
@@ -115,7 +120,7 @@ impl IngestServer {
                         .map(|subs| subs.clone())
                         .unwrap_or_default();
                     for cb in callbacks {
-                        cb(&envelope);
+                        let _ = catch_unwind(AssertUnwindSafe(|| cb(&envelope)));
                     }
                 }
             })?;
@@ -239,6 +244,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_allowed_loopback_host(host_val: &str) -> bool {
+    let trimmed = host_val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or(trimmed)
+    };
+    host_only.eq_ignore_ascii_case("127.0.0.1")
+        || host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "::1"
+}
+
 fn run_accept_loop(
     listener: TcpListener,
     state: Arc<SharedState>,
@@ -248,8 +268,27 @@ fn run_accept_loop(
         if state.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        if let Ok(stream) = incoming {
-            handle_connection(stream, &state, &tx);
+        if let Ok(mut stream) = incoming {
+            let prev = state.active_conns.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNS {
+                state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                let _ = write_http_response(&mut stream, "503 Service Unavailable", b"{\"ok\":false}");
+                continue;
+            }
+            let st = Arc::clone(&state);
+            let tx_c = tx.clone();
+            let spawned = thread::Builder::new()
+                .name("tracka-ingest-conn".to_string())
+                .spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        handle_connection(stream, &st, &tx_c);
+                    }));
+                    st.active_conns.fetch_sub(1, Ordering::AcqRel);
+                });
+            if spawned.is_err() {
+                state.active_conns.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -259,13 +298,19 @@ fn handle_connection(
     state: &Arc<SharedState>,
     tx: &Sender<RawHookEnvelope>,
 ) {
+    let deadline = Instant::now() + Duration::from_millis(MAX_CONN_DURATION_MS);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
 
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            state.malformed_requests.fetch_add(1, Ordering::Relaxed);
+            let _ = write_http_response(&mut stream, "408 Request Timeout", b"{\"ok\":false}");
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(120))));
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(n) => {
@@ -298,6 +343,40 @@ fn handle_connection(
     let method = req_parts.next().unwrap_or("");
     let path = req_parts.next().unwrap_or("");
 
+    let mut content_len: usize = 0;
+    let mut bearer_token: Option<&str> = None;
+    let mut host_header: Option<&str> = None;
+    let mut has_origin_header = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let val = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse::<usize>().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+                bearer_token = val
+                    .strip_prefix("Bearer ")
+                    .or_else(|| val.strip_prefix("bearer "))
+                    .map(str::trim);
+            } else if name.eq_ignore_ascii_case("host") {
+                host_header = Some(val);
+            } else if name.eq_ignore_ascii_case("origin") {
+                has_origin_header = true;
+            }
+        }
+    }
+
+    // Anti-DNS-Rebinding & Anti-Browser-Probing gate (BH-04):
+    // Reject cross-origin browser requests (`Origin:` present) and non-loopback `Host:` headers.
+    if has_origin_header
+        || host_header
+            .map(|h| !is_allowed_loopback_host(h))
+            .unwrap_or(false)
+    {
+        state.auth_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = write_http_response(&mut stream, "403 Forbidden", b"{\"ok\":false}");
+        return;
+    }
+
     if method == "GET" && path == HEALTH_PATH {
         let body = format!(
             "{{\"ok\":true,\"port\":{},\"events\":{}}}",
@@ -311,22 +390,6 @@ fn handle_connection(
     if method != "POST" || path != INGEST_EVENTS_PATH {
         let _ = write_http_response(&mut stream, "404 Not Found", b"{\"ok\":false}");
         return;
-    }
-
-    let mut content_len: usize = 0;
-    let mut bearer_token: Option<&str> = None;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let val = val.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                content_len = val.parse::<usize>().unwrap_or(0);
-            } else if name.eq_ignore_ascii_case("authorization") {
-                bearer_token = val
-                    .strip_prefix("Bearer ")
-                    .or_else(|| val.strip_prefix("bearer "))
-                    .map(str::trim);
-            }
-        }
     }
 
     let expected_token = state.discovery.token.as_bytes();
@@ -347,6 +410,12 @@ fn handle_connection(
 
     let body_start = header_end + 4;
     while buf.len() < body_start + content_len {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            state.malformed_requests.fetch_add(1, Ordering::Relaxed);
+            let _ = write_http_response(&mut stream, "408 Request Timeout", b"{\"ok\":false}");
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(120))));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),

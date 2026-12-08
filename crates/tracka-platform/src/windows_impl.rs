@@ -411,6 +411,9 @@ fn activate_hwnd(hwnd: HWND) -> bool {
 }
 
 fn open_uri_via_shell(uri: &str) -> bool {
+    if !crate::is_allowed_deep_link_uri(uri) {
+        return false;
+    }
     let op_wide: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
     let uri_wide: Vec<u16> = OsStr::new(uri).encode_wide().chain(Some(0)).collect();
     unsafe {

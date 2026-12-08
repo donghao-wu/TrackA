@@ -35,6 +35,7 @@ export default function App() {
 
   const [stats, setStats] = useState<IngestStatsSnapshot | null>(null);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
+  const [sessionsRev, setSessionsRev] = useState<number>(0);
   const [counts, setCounts] = useState<SessionSummaryCounts>(EMPTY_COUNTS);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
 
@@ -48,7 +49,10 @@ export default function App() {
       includeArchived: false,
     })
       .then((list) => {
-        if (list) setSessions(list);
+        if (list) {
+          setSessions(list);
+          setSessionsRev((r) => r + 1);
+        }
       })
       .catch(() => {});
     void invoke<SessionSummaryCounts>("cmd_get_summary_counts")
@@ -67,6 +71,7 @@ export default function App() {
       (event) => {
         setSessions(event.payload.sessions);
         setCounts(event.payload.counts);
+        setSessionsRev((r) => r + 1);
       },
     );
     const unlistenSettings = listen<AppSettings>(
@@ -87,6 +92,7 @@ export default function App() {
       <DrawerView
         stats={stats}
         sessions={sessions}
+        sessionsRev={sessionsRev}
         counts={counts}
         settings={settings}
         onSettingsChange={setSettings}

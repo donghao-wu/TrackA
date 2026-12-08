@@ -2,10 +2,10 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
@@ -15,8 +15,8 @@ use tauri::{
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{
-    AppSettings, DetectReport, EngineConfig, HookBackupRecord, IngestStatsSnapshot,
-    StatusTransitionEvent, TrackaEngine,
+    AppSettings, CommunityPresetStatus, DetectReport, EngineConfig, HookBackupRecord,
+    IngestStatsSnapshot, StatusTransitionEvent, TrackaEngine,
 };
 use tracka_platform::{
     create_platform_bridge, foreground_matches_session, FocusOutcome, ForegroundInfo,
@@ -105,6 +105,33 @@ fn cmd_archive_session(state: State<'_, AppState>, session_id: String) -> Result
 }
 
 #[tauri::command]
+fn cmd_delete_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+    state.engine.delete_session(&session_id)
+}
+
+#[tauri::command]
+fn cmd_search_history(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+    query: Option<String>,
+    project: Option<String>,
+) -> Vec<SessionRecord> {
+    state.engine.search_history(
+        days.unwrap_or(30),
+        query.as_deref(),
+        project.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn cmd_export_handoff_markdown(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    state.engine.export_handoff_markdown(&session_id)
+}
+
+#[tauri::command]
 fn cmd_jump_to_session(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -165,11 +192,12 @@ fn cmd_list_hook_backups(state: State<'_, AppState>) -> Vec<HookBackupRecord> {
 
 #[tauri::command]
 fn cmd_install_agent_hooks(
+    app: AppHandle,
     state: State<'_, AppState>,
     agent: String,
     env: Option<String>,
 ) -> Result<DetectReport, String> {
-    let hook_bin = stage_stable_hook_binary()?;
+    let hook_bin = stage_stable_hook_binary(&app)?;
     let kind = AgentKind::from_cli_str(&agent);
     let env_ctx = EnvContext::from_cli_opt(env.as_deref());
     state
@@ -186,6 +214,41 @@ fn cmd_uninstall_agent_hooks(
     let kind = AgentKind::from_cli_str(&agent);
     let env_ctx = EnvContext::from_cli_opt(env.as_deref());
     state.engine.uninstall_agent_hooks_in_env(&kind, &env_ctx)
+}
+
+#[tauri::command]
+fn cmd_list_community_presets(state: State<'_, AppState>) -> Vec<CommunityPresetStatus> {
+    state.engine.list_community_presets()
+}
+
+#[tauri::command]
+fn cmd_enable_community_preset(
+    state: State<'_, AppState>,
+    preset_id: String,
+) -> Result<DetectReport, String> {
+    state.engine.enable_community_preset(&preset_id)
+}
+
+#[tauri::command]
+fn cmd_remove_custom_adapter(
+    state: State<'_, AppState>,
+    adapter_id: String,
+) -> Result<(), String> {
+    state.engine.remove_custom_adapter(&adapter_id)
+}
+
+#[tauri::command]
+fn cmd_reload_custom_adapters(state: State<'_, AppState>) -> usize {
+    state.engine.reload_custom_adapters()
+}
+
+#[tauri::command]
+fn cmd_get_custom_adapters_dir(state: State<'_, AppState>) -> String {
+    state
+        .engine
+        .adapters_dir()
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 #[tauri::command]
@@ -211,16 +274,19 @@ fn cmd_snap_pill_position(app: AppHandle, state: State<'_, AppState>) {
     snap_and_save_pill(&app, &state.engine, state.platform.as_ref());
 }
 
-fn stage_stable_hook_binary() -> Result<PathBuf, String> {
+fn stage_stable_hook_binary(app: &AppHandle) -> Result<PathBuf, String> {
     let bin_name = if cfg!(windows) {
         "tracka-hook.exe"
     } else {
         "tracka-hook"
     };
 
-    // Collect `(is_release_preferred, path)` candidates so `release` beats `debug` when available
-    // (unless `debug` is strictly newer and `release` hasn't been rebuilt).
+    // Collect `(is_release_preferred, path)` candidates from packaged resource_dir AND workspace target dirs
     let mut raw_candidates: Vec<(bool, PathBuf)> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        raw_candidates.push((true, res_dir.join(bin_name)));
+        raw_candidates.push((true, res_dir.join("bin").join(bin_name)));
+    }
     if let Ok(cur_exe) = env::current_exe() {
         if let Some(dir) = cur_exe.parent() {
             let cur_is_release = dir
@@ -268,6 +334,11 @@ fn stage_stable_hook_binary() -> Result<PathBuf, String> {
     }
 
     if dest.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        }
         Ok(dest)
     } else {
         Ok(source)
@@ -755,30 +826,55 @@ pub fn run() {
                     show_pill_silently(&handle, &engine, platform.as_ref());
                 }
 
-                // Native Win32 drag completion listener (`WindowEvent::Moved` with 400ms debounce)
-                // reliably saves & clamps pill position even when WebView2 DOM `mouseup` is swallowed by HTCAPTION!
-                let move_gen = Arc::new(AtomicU64::new(0));
+                // Single-thread Condvar debouncer for native Win32 drag completion (`WindowEvent::Moved`, 400ms debounce):
+                // saves & clamps pill position with ZERO OS thread storm during high-polling-rate mouse drags (BH-10)!
+                let move_signal = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+                let worker_signal = Arc::clone(&move_signal);
                 let move_handle = handle.clone();
                 let move_engine = Arc::downgrade(&engine);
                 let move_platform = Arc::clone(&platform);
+                let _ = thread::Builder::new()
+                    .name("tracka-pill-move-debouncer".to_string())
+                    .spawn(move || {
+                        let (lock, cvar) = &*worker_signal;
+                        loop {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            while guard.is_none() {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            let Some(deadline) = *guard else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            if deadline > now {
+                                let wait_dur = deadline - now;
+                                let _ = cvar.wait_timeout(guard, wait_dur);
+                                continue;
+                            }
+                            *guard = None;
+                            drop(guard);
+
+                            if let Some(eng) = move_engine.upgrade() {
+                                snap_and_save_pill(&move_handle, &eng, move_platform.as_ref());
+                            } else {
+                                break;
+                            }
+                        }
+                    });
+
                 pill.on_window_event(move |event| {
                     if let WindowEvent::Moved(_) = event {
-                        let my_gen = move_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                        let gen_ref = Arc::clone(&move_gen);
-                        let h_ref = move_handle.clone();
-                        let e_ref = move_engine.clone();
-                        let p_ref = Arc::clone(&move_platform);
-                        let _ = thread::Builder::new()
-                            .name("tracka-pill-move-save".to_string())
-                            .spawn(move || {
-                                thread::sleep(Duration::from_millis(400));
-                                if gen_ref.load(Ordering::SeqCst) != my_gen {
-                                    return;
-                                }
-                                if let Some(eng) = e_ref.upgrade() {
-                                    snap_and_save_pill(&h_ref, &eng, p_ref.as_ref());
-                                }
-                            });
+                        let (lock, cvar) = &*move_signal;
+                        if let Ok(mut guard) = lock.lock() {
+                            *guard = Some(Instant::now() + Duration::from_millis(400));
+                            cvar.notify_one();
+                        }
                     }
                 });
             }
@@ -857,10 +953,61 @@ pub fn run() {
                 }
             }));
 
-            // Win32 EVENT_SYSTEM_FOREGROUND Hook:
-            // (1) Fullscreen auto-hide/restore for pill
-            // (2) 3-second dwell Auto-Acknowledge (automatically marks unread sessions read!)
-            let dwell_gen = Arc::new(AtomicU64::new(0));
+            // Win32/macOS Foreground Hook:
+            // (1) Optional fullscreen auto-hide/restore for pill
+            // (2) Single-thread Condvar 3-second dwell Auto-Acknowledge (0 thread churn on rapid Alt+Tab!)
+            let dwell_signal = Arc::new((
+                Mutex::new(None::<(Instant, ForegroundInfo)>),
+                Condvar::new(),
+            ));
+            let dwell_worker_sig = Arc::clone(&dwell_signal);
+            let dwell_engine = Arc::downgrade(&engine);
+            let _ = thread::Builder::new()
+                .name("tracka-dwell-ack-worker".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*dwell_worker_sig;
+                    loop {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        let Some((deadline, _)) = guard.as_ref() else {
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if *deadline > now {
+                            let wait_dur = *deadline - now;
+                            let _ = cvar.wait_timeout(guard, wait_dur);
+                            continue;
+                        }
+                        let Some((_, fg_owned)) = guard.take() else {
+                            continue;
+                        };
+                        drop(guard);
+
+                        let Some(eng) = dwell_engine.upgrade() else {
+                            break;
+                        };
+                        for s in eng.list_sessions(false) {
+                            if s.flags.unread
+                                && foreground_matches_session(
+                                    &fg_owned,
+                                    s.host_window.host_app.as_deref(),
+                                    &s.project_name,
+                                )
+                            {
+                                let _ = eng.mark_read(&s.session_id);
+                            }
+                        }
+                    }
+                });
+
             let fg_handle = handle.clone();
             let fg_engine = Arc::downgrade(&engine);
             let fg_user_hid = Arc::clone(&user_hid_pill);
@@ -885,33 +1032,12 @@ pub fn run() {
                     }
                 }
 
-                // (2) 3-second dwell Auto-Acknowledge
-                let my_gen = dwell_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let gen_ref = Arc::clone(&dwell_gen);
-                let eng_ref = fg_engine.clone();
-                let fg_owned = fg.clone();
-                let _ = thread::Builder::new()
-                    .name("tracka-dwell-ack".to_string())
-                    .spawn(move || {
-                        thread::sleep(Duration::from_secs(DWELL_AUTO_ACK_SECS));
-                        if gen_ref.load(Ordering::SeqCst) != my_gen {
-                            return;
-                        }
-                        let Some(eng) = eng_ref.upgrade() else {
-                            return;
-                        };
-                        for s in eng.list_sessions(false) {
-                            if s.flags.unread
-                                && foreground_matches_session(
-                                    &fg_owned,
-                                    s.host_window.host_app.as_deref(),
-                                    &s.project_name,
-                                )
-                            {
-                                let _ = eng.mark_read(&s.session_id);
-                            }
-                        }
-                    });
+                // (2) Schedule 3-second dwell Auto-Acknowledge on single reusable worker thread
+                let (lock, cvar) = &*dwell_signal;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some((Instant::now() + Duration::from_secs(DWELL_AUTO_ACK_SECS), fg));
+                    cvar.notify_one();
+                }
             }));
 
             app.manage(AppState {
@@ -932,6 +1058,9 @@ pub fn run() {
             cmd_set_muted,
             cmd_mark_read,
             cmd_archive_session,
+            cmd_delete_session,
+            cmd_search_history,
+            cmd_export_handoff_markdown,
             cmd_jump_to_session,
             cmd_get_settings,
             cmd_update_settings,
@@ -940,6 +1069,11 @@ pub fn run() {
             cmd_list_hook_backups,
             cmd_install_agent_hooks,
             cmd_uninstall_agent_hooks,
+            cmd_list_community_presets,
+            cmd_enable_community_preset,
+            cmd_remove_custom_adapter,
+            cmd_reload_custom_adapters,
+            cmd_get_custom_adapters_dir,
             cmd_toggle_drawer,
             cmd_hide_drawer,
             cmd_hide_pill,

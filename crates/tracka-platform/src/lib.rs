@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod windows_impl;
+#[cfg(target_os = "macos")]
+mod macos_impl;
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -159,6 +161,38 @@ pub fn compute_drawer_anchor_in_monitors(
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
+/// Strict IDE deep-link scheme allowlist (BH-07) preventing arbitrary executable/file launch
+/// through `ShellExecuteW` (Windows) or `/usr/bin/open` (macOS).
+pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b < 0x20 || b == b'"' || b == 0x7f)
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "cursor://",
+        "vscode://",
+        "vscode-insiders://",
+        "windsurf://",
+        "antigravity://",
+    ];
+    ALLOWED_PREFIXES
+        .iter()
+        .any(|p| lower.starts_with(p) && trimmed.len() > p.len())
+}
+
+fn normalize_app_identity(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".app"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
 /// Fine-grained session match predicate used for both Focus-Aware Notification Suppression
 /// and 3-Second Dwell Auto-Acknowledge:
 /// requires BOTH app match (when known) AND workspace/project title match so background tabs
@@ -177,10 +211,10 @@ pub fn foreground_matches_session(
         return false;
     }
     if let Some(expected_app) = host_app {
-        let exp = expected_app.trim().to_ascii_lowercase();
-        let actual = fg.app_name.trim().to_ascii_lowercase();
+        let exp = normalize_app_identity(expected_app);
+        let actual = normalize_app_identity(&fg.app_name);
         if !exp.is_empty() && !actual.is_empty() && exp != actual {
-            // Allow WindowsTerminal / pwsh / powershell / Code / Cursor terminal hosts to cross-match when title matches
+            // Allow WindowsTerminal / pwsh / powershell / iTerm / Terminal hosts to cross-match when title matches
             let both_terminals = is_terminal_exe(&exp) && is_terminal_exe(&actual);
             if !both_terminals {
                 return false;
@@ -191,16 +225,27 @@ pub fn foreground_matches_session(
 }
 
 pub fn is_terminal_exe(exe_lower: &str) -> bool {
+    let norm = exe_lower
+        .trim()
+        .to_ascii_lowercase();
+    let stem = norm.strip_suffix(".exe").or_else(|| norm.strip_suffix(".app")).unwrap_or(&norm);
     matches!(
-        exe_lower,
-        "windowsterminal.exe"
-            | "powershell.exe"
-            | "pwsh.exe"
-            | "cmd.exe"
-            | "wezterm-gui.exe"
-            | "alacritty.exe"
-            | "mintty.exe"
-            | "warp.exe"
+        stem,
+        "windowsterminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "wezterm-gui"
+            | "wezterm"
+            | "alacritty"
+            | "mintty"
+            | "warp"
+            | "terminal"
+            | "iterm"
+            | "iterm2"
+            | "ghostty"
+            | "kitty"
+            | "hyper"
     )
 }
 
@@ -300,7 +345,11 @@ pub fn create_platform_bridge() -> Arc<dyn PlatformBridge> {
     {
         Arc::new(windows_impl::Win32PlatformBridge::default())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos_impl::MacosPlatformBridge::default())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Arc::new(NoopPlatformBridge)
     }

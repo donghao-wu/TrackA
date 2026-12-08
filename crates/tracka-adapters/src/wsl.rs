@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracka_protocol::EnvContext;
+use tracka_protocol::{is_valid_identifier, EnvContext};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WslDistroInfo {
@@ -35,7 +35,7 @@ pub fn parse_wsl_list_utf16le(raw_bytes: &[u8]) -> Vec<String> {
                 .to_string()
         })
         .filter(|name| {
-            !name.is_empty()
+            is_valid_identifier(name)
                 && !name.eq_ignore_ascii_case("docker-desktop")
                 && !name.eq_ignore_ascii_case("docker-desktop-data")
         })
@@ -75,6 +75,9 @@ pub fn wsl_to_windows_host_path(distro: &str, linux_path: &str) -> PathBuf {
         }
     }
     if trimmed.starts_with('/') {
+        if !is_valid_identifier(distro) {
+            return PathBuf::new();
+        }
         let rel = trimmed.trim_start_matches('/').replace('/', "\\");
         return PathBuf::from(format!(r"\\wsl.localhost\{}\{}", distro, rel));
     }
@@ -91,6 +94,9 @@ pub fn resolve_host_readable_path(raw_path: &str, env: &EnvContext) -> PathBuf {
 
 /// Resolves the home directory for a given WSL distro (e.g., `\\wsl.localhost\Ubuntu\home\wudon`).
 pub fn resolve_wsl_home_unc(distro: &str) -> Option<WslDistroInfo> {
+    if !is_valid_identifier(distro) {
+        return None;
+    }
     let home_root = PathBuf::from(format!(r"\\wsl.localhost\{}\home", distro));
     let entries = fs::read_dir(&home_root).ok()?;
     let mut users: Vec<(String, PathBuf)> = Vec::new();

@@ -9,8 +9,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use tracka_protocol::{
-    hook_stdout_contract, now_epoch_ms, read_runtime, AgentKind, EnvContext, RawHookEnvelope,
-    INGEST_EVENTS_PATH,
+    hook_stdout_contract, is_valid_identifier, now_epoch_ms, read_runtime, AgentKind, EnvContext,
+    RawHookEnvelope, INGEST_EVENTS_PATH,
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
@@ -26,6 +26,7 @@ struct CliArgs {
     parent_pid: Option<u32>,
     payload_arg: Option<String>,
     chain_file: Option<PathBuf>,
+    stdout_empty_json: bool,
 }
 
 #[derive(Default)]
@@ -66,6 +67,18 @@ fn is_known_gui_host(exe_lower: &str) -> bool {
             | "warp.exe"
             | "powershell.exe"
             | "pwsh.exe"
+            | "cursor"
+            | "antigravity"
+            | "code"
+            | "iterm2"
+            | "iterm"
+            | "terminal"
+            | "wezterm-gui"
+            | "wezterm"
+            | "alacritty"
+            | "warp"
+            | "ghostty"
+            | "kitty"
     )
 }
 
@@ -183,7 +196,72 @@ fn resolve_ancestors_fast() -> AncestorInfo {
     info
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn resolve_ancestors_fast() -> AncestorInfo {
+    use std::collections::HashMap;
+    let mut info = AncestorInfo::default();
+    let ppid = std::os::unix::process::parent_id();
+    if ppid > 0 {
+        info.parent_pid = Some(ppid);
+    }
+
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return info;
+    };
+    if !out.status.success() {
+        return info;
+    }
+
+    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(p) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(pp) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        let base = comm.rsplit('/').next().unwrap_or(&comm).to_string();
+        if !base.is_empty() {
+            table.insert(p, (pp, base));
+        }
+    }
+
+    let mut cur = ppid;
+    for _ in 0..8 {
+        if cur <= 1 {
+            break;
+        }
+        let Some((next_ppid, exe_name)) = table.get(&cur) else {
+            break;
+        };
+        let lower = exe_name.to_ascii_lowercase();
+        if info.agent_pid.is_none() && !is_transient_wrapper(&lower) && lower != "zsh" {
+            info.agent_pid = Some(cur);
+        }
+        if is_known_gui_host(&lower) && info.host_app.is_none() {
+            info.host_app = Some(exe_name.clone());
+        }
+        if *next_ppid <= 1 || *next_ppid == cur {
+            break;
+        }
+        cur = *next_ppid;
+    }
+    info
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn resolve_ancestors_fast() -> AncestorInfo {
     let mut info = AncestorInfo::default();
     let mut cur = std::process::id();
@@ -211,6 +289,11 @@ fn resolve_ancestors_fast() -> AncestorInfo {
         cur = ppid;
     }
     info
+}
+
+#[cfg(not(any(windows, unix)))]
+fn resolve_ancestors_fast() -> AncestorInfo {
+    AncestorInfo::default()
 }
 
 /// Checks whether a Windows pipe has readable bytes or EOF immediately, or waits at most `STDIN_READ_TIMEOUT_MS`
@@ -322,6 +405,7 @@ fn parse_args() -> Option<CliArgs> {
     let mut parent_pid: Option<u32> = None;
     let mut payload_arg: Option<String> = None;
     let mut chain_file: Option<PathBuf> = None;
+    let mut stdout_empty_json = false;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -353,6 +437,9 @@ fn parse_args() -> Option<CliArgs> {
             "--payload" => {
                 payload_arg = args.next();
             }
+            "--stdout-empty-json" => {
+                stdout_empty_json = true;
+            }
             other => {
                 // Codex CLI `notify` passes a single JSON string as the trailing positional argument.
                 if other.trim_start().starts_with('{') {
@@ -377,6 +464,7 @@ fn parse_args() -> Option<CliArgs> {
         parent_pid,
         payload_arg,
         chain_file,
+        stdout_empty_json,
     })
 }
 
@@ -402,6 +490,9 @@ fn spawn_chained_command(
 
     let mut cmd = match env_ctx {
         EnvContext::Wsl { distro } if !exe.to_ascii_lowercase().ends_with(".exe") => {
+            if !is_valid_identifier(distro) {
+                return;
+            }
             let mut wsl_cmd = Command::new("wsl.exe");
             wsl_cmd.args(["-d", distro, "--", exe]);
             wsl_cmd.args(rest);
@@ -487,7 +578,11 @@ fn main() -> ExitCode {
 
         let self_pid = std::process::id();
         let ancestors = resolve_ancestors_fast();
-        let contract = hook_stdout_contract(&cli.agent, &cli.event);
+        let contract: &[u8] = if cli.stdout_empty_json {
+            b"{}"
+        } else {
+            hook_stdout_contract(&cli.agent, &cli.event)
+        };
         let (stdin_json, stdin_truncated) = if let Some(ref raw_arg) = cli.payload_arg {
             let truncated = raw_arg.len() > MAX_STDIN_BYTES;
             let slice = if truncated {
@@ -537,6 +632,7 @@ fn main() -> ExitCode {
         let raw_args: Vec<String> = env::args().collect();
         let mut agent = AgentKind::Custom("unknown".to_string());
         let mut event = String::new();
+        let stdout_empty_json = raw_args.iter().any(|a| a == "--stdout-empty-json");
         for pair in raw_args.windows(2) {
             if pair[0] == "--agent" || pair[0] == "-a" {
                 agent = AgentKind::from_cli_str(&pair[1]);
@@ -544,7 +640,11 @@ fn main() -> ExitCode {
                 event = pair[1].clone();
             }
         }
-        emit_contract_stdout(hook_stdout_contract(&agent, &event));
+        if stdout_empty_json {
+            emit_contract_stdout(b"{}");
+        } else {
+            emit_contract_stdout(hook_stdout_contract(&agent, &event));
+        }
     }
 
     ExitCode::SUCCESS

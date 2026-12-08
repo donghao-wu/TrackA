@@ -1,24 +1,29 @@
 use crate::fsm::{apply_normalized_event, FsmApplyOutcome};
+use crate::handoff::export_session_handoff_markdown;
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
 use crate::watchdog::{
     reconcile_active_sessions, OsProcessInspector, ProcessInspector, ReconcileOutcome,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracka_adapters::{
-    discover_wsl_distros, AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter,
-    CursorAdapter, DetectReport, GeminiCliAdapter,
+    builtin_community_presets, discover_wsl_distros, load_custom_adapters_from_dir,
+    validate_custom_adapter_spec, AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter,
+    CodexAdapter, CursorAdapter, CustomAdapterSpec, DeclarativeCustomAdapter, DetectReport,
+    GeminiCliAdapter,
 };
-use serde::{Deserialize, Serialize};
 use tracka_protocol::{
-    now_epoch_ms, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionRecord,
-    SessionStatus, SessionSummaryCounts, StaleNagEvent,
+    is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope,
+    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +59,14 @@ impl Default for AppSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityPresetStatus {
+    pub id: String,
+    pub display_name: String,
+    pub config_path: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusTransitionEvent {
     pub session: SessionRecord,
     pub previous_status: Option<SessionStatus>,
@@ -82,8 +95,10 @@ impl Default for EngineConfig {
 }
 
 struct CoreShared {
+    data_dir: PathBuf,
+    custom_home_override: RwLock<Option<PathBuf>>,
     store: SessionStore,
-    adapters: HashMap<AgentKind, Box<dyn AgentAdapter>>,
+    adapters: RwLock<HashMap<AgentKind, Box<dyn AgentAdapter>>>,
     inspector: Box<dyn ProcessInspector>,
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
@@ -91,6 +106,37 @@ struct CoreShared {
 }
 
 impl CoreShared {
+    fn custom_adapters_dir(&self) -> PathBuf {
+        self.data_dir.join("adapters")
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    fn build_custom_adapter(&self, spec: CustomAdapterSpec) -> DeclarativeCustomAdapter {
+        let backup_dir = self.backups_dir();
+        if let Ok(guard) = self.custom_home_override.read() {
+            if let Some(ref home_dir) = *guard {
+                return DeclarativeCustomAdapter::with_paths(spec, home_dir.clone(), backup_dir);
+            }
+        }
+        DeclarativeCustomAdapter::with_backup_dir(spec, backup_dir)
+    }
+
+    fn reload_custom_adapters_into_map(&self) -> usize {
+        let specs = load_custom_adapters_from_dir(&self.custom_adapters_dir());
+        let count = specs.len();
+        if let Ok(mut map) = self.adapters.write() {
+            map.retain(|k, _| !matches!(k, AgentKind::Custom(_)));
+            for spec in specs {
+                let kind = AgentKind::Custom(spec.id.clone());
+                map.insert(kind, Box::new(self.build_custom_adapter(spec)));
+            }
+        }
+        count
+    }
+
     fn notify_listeners(&self) {
         let cbs: Vec<SessionsChangedCallback> = self
             .change_listeners
@@ -103,7 +149,10 @@ impl CoreShared {
     }
 
     fn handle_raw_envelope(&self, envelope: &RawHookEnvelope) {
-        let Some(adapter) = self.adapters.get(&envelope.agent) else {
+        let Ok(adapters_guard) = self.adapters.read() else {
+            return;
+        };
+        let Some(adapter) = adapters_guard.get(&envelope.agent) else {
             return;
         };
         let Ok(mut events) = adapter.normalize_hook(envelope) else {
@@ -172,6 +221,7 @@ impl CoreShared {
             }
         }
 
+        drop(adapters_guard);
         if any_changed {
             self.notify_listeners();
         }
@@ -190,8 +240,17 @@ impl CoreShared {
     }
 
     fn run_watchdog_tick(&self, now_ms: i64) -> Result<ReconcileOutcome, StorageError> {
-        let outcome =
-            reconcile_active_sessions(&self.store, &self.adapters, self.inspector.as_ref(), now_ms)?;
+        let outcome = {
+            let Ok(adapters_guard) = self.adapters.read() else {
+                return Ok(ReconcileOutcome::default());
+            };
+            reconcile_active_sessions(
+                &self.store,
+                &adapters_guard,
+                self.inspector.as_ref(),
+                now_ms,
+            )?
+        };
         if outcome.changed_count > 0 {
             self.notify_listeners();
         }
@@ -258,15 +317,29 @@ impl TrackaEngine {
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
         };
 
+        let _ = store.prune_expired_history(30, now_epoch_ms());
+        let data_dir = config.ingest.data_dir.clone();
         let ingest = IngestServer::start(config.ingest)?;
         let core = Arc::new(CoreShared {
+            data_dir,
+            custom_home_override: RwLock::new(None),
             store,
-            adapters,
+            adapters: RwLock::new(adapters),
             inspector,
             change_listeners: Mutex::new(Vec::new()),
             nag_listeners: Mutex::new(Vec::new()),
             transition_listeners: Mutex::new(Vec::new()),
         });
+        // Load any declarative community adapters already present in `<data_dir>/adapters/*.json`
+        let existing_custom_dir = core.custom_adapters_dir();
+        if existing_custom_dir.is_dir() {
+            for spec in load_custom_adapters_from_dir(&existing_custom_dir) {
+                if let Ok(mut map) = core.adapters.write() {
+                    map.entry(AgentKind::Custom(spec.id.clone()))
+                        .or_insert_with(|| Box::new(core.build_custom_adapter(spec)));
+                }
+            }
+        }
 
         let sub_core = Arc::clone(&core);
         ingest.subscribe(Arc::new(move |envelope: &RawHookEnvelope| {
@@ -287,7 +360,9 @@ impl TrackaEngine {
                             if wd_flag.load(Ordering::Relaxed) {
                                 break;
                             }
-                            let _ = wd_core.run_watchdog_tick(now_epoch_ms());
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                let _ = wd_core.run_watchdog_tick(now_epoch_ms());
+                            }));
                         }
                     })?,
             )
@@ -416,6 +491,117 @@ impl TrackaEngine {
         Ok(())
     }
 
+    pub fn delete_session(&self, session_id: &str) -> Result<(), String> {
+        self.core
+            .store
+            .delete_session(session_id)
+            .map_err(|e| e.to_string())?;
+        self.core.notify_listeners();
+        Ok(())
+    }
+
+    pub fn search_history(
+        &self,
+        days: u32,
+        query: Option<&str>,
+        project_filter: Option<&str>,
+    ) -> Vec<SessionRecord> {
+        self.core
+            .store
+            .search_history_sessions(days, query, project_filter, now_epoch_ms())
+            .unwrap_or_default()
+    }
+
+    pub fn export_handoff_markdown(&self, session_id: &str) -> Result<String, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        Ok(export_session_handoff_markdown(&session))
+    }
+
+    pub fn adapters_dir(&self) -> PathBuf {
+        self.core.custom_adapters_dir()
+    }
+
+    /// Overrides the base HOME directory used by declarative custom adapters (intended for isolated integration tests).
+    pub fn set_custom_home_override(&self, home_dir: PathBuf) {
+        if let Ok(mut guard) = self.core.custom_home_override.write() {
+            *guard = Some(home_dir);
+        }
+        self.reload_custom_adapters();
+    }
+
+    pub fn reload_custom_adapters(&self) -> usize {
+        self.core.reload_custom_adapters_into_map()
+    }
+
+    pub fn list_community_presets(&self) -> Vec<CommunityPresetStatus> {
+        let adapters_guard = self.core.adapters.read().ok();
+        builtin_community_presets()
+            .into_iter()
+            .map(|p| {
+                let enabled = adapters_guard
+                    .as_ref()
+                    .map(|m| m.contains_key(&AgentKind::Custom(p.id.clone())))
+                    .unwrap_or(false);
+                CommunityPresetStatus {
+                    id: p.id,
+                    display_name: p.display_name,
+                    config_path: p.config_path,
+                    enabled,
+                }
+            })
+            .collect()
+    }
+
+    pub fn save_custom_adapter_spec(&self, spec: &CustomAdapterSpec) -> Result<DetectReport, String> {
+        validate_custom_adapter_spec(spec).map_err(|e| e.to_string())?;
+        let dir = self.core.custom_adapters_dir();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file_path = dir.join(format!("{}.json", spec.id));
+        let mut raw = serde_json::to_string_pretty(spec).map_err(|e| e.to_string())?;
+        raw.push('\n');
+        fs::write(&file_path, raw.as_bytes()).map_err(|e| e.to_string())?;
+
+        let adapter = self.core.build_custom_adapter(spec.clone());
+        let report = adapter
+            .detect(&EnvContext::current_native())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut map) = self.core.adapters.write() {
+            map.insert(AgentKind::Custom(spec.id.clone()), Box::new(adapter));
+        }
+        Ok(report)
+    }
+
+    pub fn enable_community_preset(&self, preset_id: &str) -> Result<DetectReport, String> {
+        let spec = builtin_community_presets()
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(preset_id))
+            .ok_or_else(|| format!("Unknown community preset: {}", preset_id))?;
+        self.save_custom_adapter_spec(&spec)
+    }
+
+    pub fn remove_custom_adapter(&self, adapter_id: &str) -> Result<(), String> {
+        if !is_valid_identifier(adapter_id) {
+            return Err(format!("Invalid adapter id rejected: {}", adapter_id));
+        }
+        let kind = AgentKind::Custom(adapter_id.to_string());
+        if let Ok(map) = self.core.adapters.read() {
+            if let Some(adapter) = map.get(&kind) {
+                let _ = adapter.uninstall_hooks(&EnvContext::current_native());
+            }
+        }
+        let file_path = self
+            .core
+            .custom_adapters_dir()
+            .join(format!("{}.json", adapter_id));
+        let _ = fs::remove_file(file_path);
+        if let Ok(mut map) = self.core.adapters.write() {
+            map.remove(&kind);
+        }
+        Ok(())
+    }
+
     pub fn detect_agents(&self) -> Vec<DetectReport> {
         let native_env = EnvContext::current_native();
         let native_order = [
@@ -425,9 +611,27 @@ impl TrackaEngine {
             AgentKind::CodexCli,
             AgentKind::GeminiCli,
         ];
-        let mut reports = Vec::with_capacity(native_order.len() + 3);
+        let Ok(adapters_guard) = self.core.adapters.read() else {
+            return Vec::new();
+        };
+        let mut reports = Vec::with_capacity(adapters_guard.len() + 3);
         for kind in &native_order {
-            if let Some(adapter) = self.core.adapters.get(kind) {
+            if let Some(adapter) = adapters_guard.get(kind) {
+                if let Ok(rep) = adapter.detect(&native_env) {
+                    reports.push(rep);
+                }
+            }
+        }
+
+        // Also include all loaded declarative Custom adapters (sorted alphabetically)
+        let mut custom_kinds: Vec<AgentKind> = adapters_guard
+            .keys()
+            .filter(|k| matches!(k, AgentKind::Custom(_)))
+            .cloned()
+            .collect();
+        custom_kinds.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for kind in &custom_kinds {
+            if let Some(adapter) = adapters_guard.get(kind) {
                 if let Ok(rep) = adapter.detect(&native_env) {
                     reports.push(rep);
                 }
@@ -445,7 +649,7 @@ impl TrackaEngine {
                 distro: wsl_info.distro,
             };
             for kind in &wsl_cli_agents {
-                if let Some(adapter) = self.core.adapters.get(kind) {
+                if let Some(adapter) = adapters_guard.get(kind) {
                     if let Ok(rep) = adapter.detect(&wsl_env) {
                         reports.push(rep);
                     }
@@ -470,15 +674,21 @@ impl TrackaEngine {
         env: &EnvContext,
         hook_binary: &Path,
     ) -> Result<DetectReport, String> {
-        let adapter = self
-            .core
-            .adapters
-            .get(agent)
-            .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
-        let backup_opt = adapter
-            .install_hooks(env, hook_binary)
-            .map_err(|e| e.to_string())?;
-        let report = adapter.detect(env).map_err(|e| e.to_string())?;
+        let (backup_opt, report) = {
+            let adapters_guard = self
+                .core
+                .adapters
+                .read()
+                .map_err(|_| "Adapters lock poisoned".to_string())?;
+            let adapter = adapters_guard
+                .get(agent)
+                .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
+            let bak = adapter
+                .install_hooks(env, hook_binary)
+                .map_err(|e| e.to_string())?;
+            let rep = adapter.detect(env).map_err(|e| e.to_string())?;
+            (bak, rep)
+        };
         if let (Some(backup_path), Some(target_path)) = (backup_opt, report.config_path.as_ref()) {
             let _ = self
                 .core
@@ -501,9 +711,12 @@ impl TrackaEngine {
         agent: &AgentKind,
         env: &EnvContext,
     ) -> Result<DetectReport, String> {
-        let adapter = self
+        let adapters_guard = self
             .core
             .adapters
+            .read()
+            .map_err(|_| "Adapters lock poisoned".to_string())?;
+        let adapter = adapters_guard
             .get(agent)
             .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
         adapter.uninstall_hooks(env).map_err(|e| e.to_string())?;

@@ -4,6 +4,7 @@ import {
   agentKey,
   formatAgentLabel,
   type AppSettings,
+  type CommunityPresetStatus,
   type DetectReport,
   type HookBackupRecord,
   type IngestStatsSnapshot,
@@ -31,16 +32,26 @@ export function AgentsSettingsPanel({
 }) {
   const [agents, setAgents] = useState<DetectReport[]>([]);
   const [backups, setBackups] = useState<HookBackupRecord[]>([]);
+  const [presets, setPresets] = useState<CommunityPresetStatus[]>([]);
+  const [adaptersDir, setAdaptersDir] = useState<string>("");
   const [busyRow, setBusyRow] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = async () => {
-    const [detected, bks] = await Promise.all([
-      invoke<DetectReport[]>("cmd_detect_agents"),
-      invoke<HookBackupRecord[]>("cmd_list_hook_backups"),
-    ]);
-    setAgents(detected);
-    setBackups(bks);
+    try {
+      const [detected, bks, prs, dirPath] = await Promise.all([
+        invoke<DetectReport[]>("cmd_detect_agents"),
+        invoke<HookBackupRecord[]>("cmd_list_hook_backups"),
+        invoke<CommunityPresetStatus[]>("cmd_list_community_presets"),
+        invoke<string>("cmd_get_custom_adapters_dir"),
+      ]);
+      setAgents(detected);
+      setBackups(bks);
+      setPresets(prs);
+      setAdaptersDir(dirPath);
+    } catch (err) {
+      setNotice(`扫描 Agent 状态失败: ${String(err)}`);
+    }
   };
 
   useEffect(() => {
@@ -84,6 +95,43 @@ export function AgentsSettingsPanel({
       settings: next,
     });
     onSettingsChange(saved);
+  };
+
+  const handleToggleCommunityPreset = async (preset: CommunityPresetStatus) => {
+    const rowId = `preset:${preset.id}`;
+    setBusyRow(rowId);
+    setNotice(null);
+    try {
+      if (preset.enabled) {
+        await invoke("cmd_remove_custom_adapter", { adapterId: preset.id });
+        setNotice(`已移除扩展 ${preset.display_name}（并已清理其 Hooks）`);
+      } else {
+        await invoke<DetectReport>("cmd_enable_community_preset", {
+          presetId: preset.id,
+        });
+        setNotice(
+          `已启用 ${preset.display_name} 扩展，可在上方「本机 Agent」中一键接入`,
+        );
+      }
+      await refresh();
+    } catch (err) {
+      setNotice(`扩展操作失败: ${String(err)}`);
+    } finally {
+      setBusyRow(null);
+    }
+  };
+
+  const handleReloadCustomAdapters = async () => {
+    setBusyRow("reload_custom");
+    try {
+      const count = await invoke<number>("cmd_reload_custom_adapters");
+      await refresh();
+      setNotice(`已热重载自定义 Adapter 目录（共加载 ${count} 个 JSON 规范）`);
+    } catch (err) {
+      setNotice(`重载失败: ${String(err)}`);
+    } finally {
+      setBusyRow(null);
+    }
   };
 
   const nativeAgents = agents.filter((a) => a.environment.type !== "wsl");
@@ -188,6 +236,73 @@ export function AgentsSettingsPanel({
           </div>
         </section>
       )}
+
+      {/* Open Community Declarative Adapter Extensions */}
+      <section className="space-y-2 rounded-xl border border-slate-800 bg-slate-800/40 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-semibold text-slate-200">
+              开放社区 Adapter 扩展 (Declarative JSON)
+            </h2>
+            <p className="text-[10px] text-slate-500">
+              无需重新编译客户端，启用预设或将自定义 JSON 放入扩展目录即可接入新工具
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busyRow === "reload_custom"}
+            onClick={() => void handleReloadCustomAdapters()}
+            className="shrink-0 cursor-pointer rounded bg-slate-900/90 px-2 py-1 text-[10px] text-slate-300 transition hover:bg-slate-700/70 disabled:opacity-50"
+          >
+            {busyRow === "reload_custom" ? "重载中..." : "热重载 JSON"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5 pt-1">
+          {presets.map((p) => {
+            const busy = busyRow === `preset:${p.id}`;
+            return (
+              <div
+                key={p.id}
+                className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5"
+              >
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] font-medium text-slate-200">
+                    {p.display_name}
+                  </div>
+                  <div
+                    className="truncate font-mono text-[9px] text-slate-500"
+                    title={p.config_path}
+                  >
+                    ~/{p.config_path}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleToggleCommunityPreset(p)}
+                  className={`shrink-0 cursor-pointer rounded px-2 py-0.5 text-[10px] font-semibold transition disabled:opacity-50 ${
+                    p.enabled
+                      ? "bg-slate-700/80 text-slate-300 hover:bg-rose-500/20 hover:text-rose-300"
+                      : "bg-sky-500/20 text-sky-300 hover:bg-sky-500/30"
+                  }`}
+                >
+                  {busy ? "..." : p.enabled ? "移除" : "启用"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        {adaptersDir && (
+          <p
+            className="truncate font-mono text-[9px] text-slate-500"
+            title={adaptersDir}
+          >
+            自定义目录: {adaptersDir}/*.json
+          </p>
+        )}
+      </section>
 
       {/* Notification & Focus Settings */}
       <section className="space-y-2 rounded-xl border border-slate-800 bg-slate-800/40 p-3">

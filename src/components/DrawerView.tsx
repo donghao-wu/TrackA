@@ -8,29 +8,52 @@ import type {
   SessionSummaryCounts,
 } from "../types";
 import { AgentsSettingsPanel } from "./AgentsSettingsPanel";
+import { HistoryTimelineView } from "./HistoryTimelineView";
 import { SessionCard } from "./SessionCard";
+import { WorkspaceGroupList } from "./WorkspaceGroupList";
 
 type FilterMode = "all" | "action" | "running" | "unread" | "archived";
+type ViewMode = "flat" | "grouped";
 
 export function DrawerView({
   stats,
   sessions,
+  sessionsRev,
   counts,
   settings,
   onSettingsChange,
 }: {
   stats: IngestStatsSnapshot | null;
   sessions: SessionRecord[];
+  sessionsRev: number;
   counts: SessionSummaryCounts;
   settings: AppSettings;
   onSettingsChange: (next: AppSettings) => void;
 }) {
-  const [tab, setTab] = useState<"sessions" | "settings">("sessions");
+  const [tab, setTab] = useState<"sessions" | "history" | "settings">("sessions");
   const [filter, setFilter] = useState<FilterMode>("all");
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    try {
+      return localStorage.getItem("tracka.drawer.viewMode") === "grouped"
+        ? "grouped"
+        : "flat";
+    } catch {
+      return "flat";
+    }
+  });
   const [query, setQuery] = useState("");
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [archivedSessions, setArchivedSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const changeViewMode = (next: ViewMode) => {
+    setViewMode(next);
+    try {
+      localStorage.setItem("tracka.drawer.viewMode", next);
+    } catch {
+      // Ignore localStorage quota/privacy error
+    }
+  };
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
@@ -39,7 +62,11 @@ export function DrawerView({
 
   useEffect(() => {
     const unlistenTab = listen<string>("drawer:switch_tab", (event) => {
-      if (event.payload === "settings" || event.payload === "sessions") {
+      if (
+        event.payload === "settings" ||
+        event.payload === "sessions" ||
+        event.payload === "history"
+      ) {
         setTab(event.payload);
       }
     });
@@ -192,6 +219,17 @@ export function DrawerView({
           </button>
           <button
             type="button"
+            onClick={() => setTab("history")}
+            className={`cursor-pointer rounded-t-lg px-3 py-1.5 text-xs font-medium transition ${
+              tab === "history"
+                ? "border-b-2 border-emerald-400 text-slate-100"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            30天历史
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("settings")}
             className={`cursor-pointer rounded-t-lg px-3 py-1.5 text-xs font-medium transition ${
               tab === "settings"
@@ -205,15 +243,43 @@ export function DrawerView({
 
         {tab === "sessions" ? (
           <>
-            {/* Search & Filter Chips */}
+            {/* Search, Filter Chips & Flat/Grouped Toggle */}
             <div className="space-y-2 border-b border-slate-800/60 px-3 py-2">
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索项目名、分支、目标或备忘..."
-                className="w-full rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-slate-600"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索项目名、分支、目标或备忘..."
+                  className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-slate-600"
+                />
+                <div className="flex shrink-0 rounded-lg border border-slate-800 bg-slate-950/80 p-0.5 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => changeViewMode("flat")}
+                    className={`cursor-pointer rounded-md px-2 py-1 transition ${
+                      viewMode === "flat"
+                        ? "bg-slate-800 font-semibold text-slate-100"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    title="按紧急优先级平铺列表"
+                  >
+                    列表
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => changeViewMode("grouped")}
+                    className={`cursor-pointer rounded-md px-2 py-1 transition ${
+                      viewMode === "grouped"
+                        ? "bg-slate-800 font-semibold text-emerald-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                    title="按项目仓库聚合同目录下的多 Agent 会话"
+                  >
+                    按仓库
+                  </button>
+                </div>
+              </div>
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 {(
                   [
@@ -243,7 +309,7 @@ export function DrawerView({
               </div>
             </div>
 
-            {/* Session List */}
+            {/* Session List or Workspace Grouped View */}
             <main className="flex-1 space-y-2.5 overflow-y-auto p-3">
               {filteredSessions.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center px-4 text-center text-xs text-slate-400">
@@ -262,6 +328,8 @@ export function DrawerView({
                     </button>
                   )}
                 </div>
+              ) : viewMode === "grouped" ? (
+                <WorkspaceGroupList sessions={filteredSessions} nowMs={nowMs} />
               ) : (
                 filteredSessions.map((s) => (
                   <SessionCard key={s.session_id} session={s} nowMs={nowMs} />
@@ -269,6 +337,10 @@ export function DrawerView({
               )}
             </main>
           </>
+        ) : tab === "history" ? (
+          <main className="min-h-0 flex-1 overflow-hidden">
+            <HistoryTimelineView liveSignal={sessionsRev} />
+          </main>
         ) : (
           <main className="flex-1 overflow-y-auto p-3">
             <AgentsSettingsPanel

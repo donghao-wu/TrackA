@@ -1,5 +1,6 @@
 use crate::storage::{SessionStore, StorageError};
 use std::collections::{HashMap, HashSet};
+use tracka_adapters::cleaner::is_safe_local_file_path;
 use tracka_adapters::{resolve_host_readable_path, AgentAdapter};
 use tracka_protocol::{
     AgentKind, ApprovalConfidence, EnvContext, GoalSource, SessionRecord, SessionStatus,
@@ -192,7 +193,46 @@ fn capture_os_processes() -> ProcessSnapshot {
     snap_out
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn capture_os_processes() -> ProcessSnapshot {
+    let mut snap_out = ProcessSnapshot::default();
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,comm="])
+        .output()
+    else {
+        return snap_out;
+    };
+    if !out.status.success() {
+        return snap_out;
+    }
+    snap_out.snapshot_valid = true;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let comm_raw = parts.collect::<Vec<_>>().join(" ");
+        let base = comm_raw
+            .rsplit('/')
+            .next()
+            .unwrap_or(&comm_raw)
+            .to_ascii_lowercase();
+        if !base.is_empty() {
+            snap_out.processes.insert(pid, (ppid, base));
+        }
+    }
+    snap_out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
 fn capture_os_processes() -> ProcessSnapshot {
     let mut snap_out = ProcessSnapshot::default();
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -215,6 +255,11 @@ fn capture_os_processes() -> ProcessSnapshot {
         }
     }
     snap_out
+}
+
+#[cfg(not(any(windows, unix)))]
+fn capture_os_processes() -> ProcessSnapshot {
+    ProcessSnapshot::default()
 }
 
 /// Runs one reconciliation pass over all active sessions:
@@ -244,56 +289,58 @@ pub fn reconcile_active_sessions(
         let mut transcript_grew = false;
         if let (Some(ref tp), Some(adapter)) = (&rec.transcript_path, adapters.get(&rec.agent)) {
             let host_tp = resolve_host_readable_path(tp, &rec.environment);
-            if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
-                if delta.new_offset > rec.transcript_offset {
-                    rec.transcript_offset = delta.new_offset;
-                    rec.last_heartbeat_at_ms = now_ms;
-                    transcript_grew = true;
-                    dirty = true;
-                }
-                if let Some(sum) = delta.summary_title {
-                    if rec.context.goal_source != GoalSource::UserNote
-                        && rec.context.goal.as_deref() != Some(sum.as_str())
-                    {
-                        rec.context.goal = Some(sum);
-                        rec.context.goal_source = GoalSource::AgentSummary;
+            if is_safe_local_file_path(&host_tp, &rec.environment) {
+                if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
+                    if delta.new_offset > rec.transcript_offset {
+                        rec.transcript_offset = delta.new_offset;
+                        rec.last_heartbeat_at_ms = now_ms;
+                        transcript_grew = true;
                         dirty = true;
                     }
-                }
-                if let Some(steps) = delta.latest_steps {
-                    if rec.context.steps != steps {
-                        rec.context.steps = steps;
-                        dirty = true;
+                    if let Some(sum) = delta.summary_title {
+                        if rec.context.goal_source != GoalSource::UserNote
+                            && rec.context.goal.as_deref() != Some(sum.as_str())
+                        {
+                            rec.context.goal = Some(sum);
+                            rec.context.goal_source = GoalSource::AgentSummary;
+                            dirty = true;
+                        }
                     }
-                }
-                if let Some(focus) = delta.current_focus {
-                    if rec.context.current_focus.as_deref() != Some(focus.as_str()) {
-                        rec.context.current_focus = Some(focus);
-                        dirty = true;
+                    if let Some(steps) = delta.latest_steps {
+                        if rec.context.steps != steps {
+                            rec.context.steps = steps;
+                            dirty = true;
+                        }
                     }
-                }
-                if let Some(gb) = delta.git_branch {
-                    if rec.git_branch.is_none() {
-                        rec.git_branch = Some(gb);
-                        dirty = true;
+                    if let Some(focus) = delta.current_focus {
+                        if rec.context.current_focus.as_deref() != Some(focus.as_str()) {
+                            rec.context.current_focus = Some(focus);
+                            dirty = true;
+                        }
                     }
-                }
-                if let Some(conc) = delta.last_agent_conclusion {
-                    if rec.context.last_agent_conclusion.as_deref() != Some(conc.as_str()) {
-                        rec.context.last_agent_conclusion = Some(conc);
-                        dirty = true;
+                    if let Some(gb) = delta.git_branch {
+                        if rec.git_branch.is_none() {
+                            rec.git_branch = Some(gb);
+                            dirty = true;
+                        }
                     }
-                }
-                // Detect pending `ask_question` from Antigravity transcript.jsonl while user hasn't answered yet
-                if let Some(q) = delta.pending_question {
-                    if rec.status == SessionStatus::Running {
-                        rec.status = SessionStatus::WaitingInput;
-                        rec.approval_confidence = Some(ApprovalConfidence::Confirmed);
-                        rec.status_reason = Some(q);
-                        rec.status_changed_at_ms = now_ms;
-                        rec.flags.unread = true;
-                        rec.nag_sent = false;
-                        dirty = true;
+                    if let Some(conc) = delta.last_agent_conclusion {
+                        if rec.context.last_agent_conclusion.as_deref() != Some(conc.as_str()) {
+                            rec.context.last_agent_conclusion = Some(conc);
+                            dirty = true;
+                        }
+                    }
+                    // Detect pending `ask_question` from Antigravity transcript.jsonl while user hasn't answered yet
+                    if let Some(q) = delta.pending_question {
+                        if rec.status == SessionStatus::Running {
+                            rec.status = SessionStatus::WaitingInput;
+                            rec.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                            rec.status_reason = Some(q);
+                            rec.status_changed_at_ms = now_ms;
+                            rec.flags.unread = true;
+                            rec.nag_sent = false;
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -351,6 +398,24 @@ pub fn reconcile_active_sessions(
                             rec.status_changed_at_ms = now_ms;
                             dirty = true;
                         }
+                    }
+                } else if rec.status == SessionStatus::Running && !transcript_grew {
+                    // BH-05: Even when `agent_pid` could not be resolved (e.g. wrapper exited early),
+                    // still enforce 5-minute STALLED detection and Cursor suspected wait!
+                    let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
+                    if idle_ms >= STALL_THRESHOLD_MS {
+                        rec.status = SessionStatus::Stalled;
+                        rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
+                        rec.status_changed_at_ms = now_ms;
+                        dirty = true;
+                    } else if rec.agent == AgentKind::Cursor
+                        && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
+                    {
+                        rec.status = SessionStatus::WaitingApproval;
+                        rec.approval_confidence = Some(ApprovalConfidence::Suspected);
+                        rec.status_reason = Some("疑似等待确认".to_string());
+                        rec.status_changed_at_ms = now_ms;
+                        dirty = true;
                     }
                 }
             } else if rec.status == SessionStatus::Running && !transcript_grew {

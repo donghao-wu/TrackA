@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, normalize_workspace_path, scrub_secrets, truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
+    truncate_chars,
 };
 use crate::installer::{
     gemini_settings_path, install_gemini_hooks_for_env, is_gemini_hooks_installed,
@@ -9,10 +10,11 @@ use crate::wsl::resolve_home_for_env;
 use crate::{AdapterError, AgentAdapter, DetectReport, NormalizedEvent, TranscriptDelta};
 use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus,
+    is_valid_identifier, tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext,
+    RawHookEnvelope, SessionStatus,
 };
 
 pub struct GeminiCliAdapter {
@@ -140,12 +142,14 @@ fn wsl_or_home_gemini_binary_exists(home: &Path, env: &EnvContext) -> bool {
         }
     }
     if let EnvContext::Wsl { distro } = env {
-        let sys_bins = [
-            PathBuf::from(format!(r"\\wsl.localhost\{}\usr\local\bin\gemini", distro)),
-            PathBuf::from(format!(r"\\wsl.localhost\{}\usr\bin\gemini", distro)),
-        ];
-        if sys_bins.iter().any(|p| p.is_file()) {
-            return true;
+        if is_valid_identifier(distro) {
+            let sys_bins = [
+                PathBuf::from(format!(r"\\wsl.localhost\{}\usr\local\bin\gemini", distro)),
+                PathBuf::from(format!(r"\\wsl.localhost\{}\usr\bin\gemini", distro)),
+            ];
+            if sys_bins.iter().any(|p| p.is_file()) {
+                return true;
+            }
         }
     }
     false
@@ -345,14 +349,21 @@ impl AgentAdapter for GeminiCliAdapter {
         path: &Path,
         from_offset: u64,
     ) -> Result<TranscriptDelta, AdapterError> {
-        if !path.exists() {
+        if !is_safe_transcript_path(path) || !path.exists() {
             return Ok(TranscriptDelta {
                 new_offset: from_offset,
                 ..Default::default()
             });
         }
 
-        let len = fs::metadata(path)?.len();
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Ok(TranscriptDelta {
+                new_offset: from_offset,
+                ..Default::default()
+            });
+        }
+        let len = meta.len();
         let is_legacy_json = path
             .extension()
             .and_then(|e| e.to_str())
@@ -361,9 +372,9 @@ impl AgentAdapter for GeminiCliAdapter {
 
         if is_legacy_json {
             // Legacy Gemini CLI monolithic `.json` chat file (`{"sessionId": "...", "messages": [...]}`)
-            if len == from_offset {
+            if len == from_offset || len > crate::MAX_MONOLITHIC_JSON_BYTES {
                 return Ok(TranscriptDelta {
-                    new_offset: from_offset,
+                    new_offset: len,
                     ..Default::default()
                 });
             }
@@ -401,7 +412,7 @@ impl AgentAdapter for GeminiCliAdapter {
         let start = if from_offset <= len { from_offset } else { 0 };
         file.seek(SeekFrom::Start(start))?;
 
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK));
         let mut cur_offset = start;
         let mut line = String::new();
         let mut delta = TranscriptDelta::default();
@@ -410,6 +421,13 @@ impl AgentAdapter for GeminiCliAdapter {
             line.clear();
             let n = reader.read_line(&mut line)?;
             if n == 0 {
+                break;
+            }
+            let at_eof = cur_offset + (n as u64) >= len;
+            if !line.ends_with('\n') && !at_eof {
+                if (n as u64) >= crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK {
+                    cur_offset += n as u64;
+                }
                 break;
             }
             cur_offset += n as u64;

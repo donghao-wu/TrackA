@@ -24,6 +24,28 @@ TrackA acts as your **passive external working memory and attention router**—w
 - **Frontend UI**: React 19 + TypeScript + Tailwind CSS
 - **Storage**: Local SQLite (WAL mode)
 
+## Quick Start & Packaging
+
+```powershell
+# 1. Install frontend dependencies
+npm install
+
+# 2. Build zero-tokio hook binary & run full test suite (Gates 0–4)
+cargo build --release -p tracka-hook
+cargo test --workspace
+
+# 3. Launch TrackA HUD in development mode (run in normal desktop terminal)
+npm run tauri dev
+
+# 4. Package Windows release installers (NSIS / MSI) & portable ZIP
+powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1
+```
+
+## Supported Agents & Declarative Custom Adapters
+
+- **Built-in First-Class Adapters**: Claude Code, Antigravity, Cursor, Codex CLI (lossless `toml_edit` + `notify` chaining), and Gemini CLI across **Windows Native**, **WSL2 Linux**, and **macOS**.
+- **Community Presets & Declarative JSON Specs**: Enable **OpenCode**, **Windsurf Cascade**, **Cline / Roo Code**, or **Aider CLI** in one click from **「接入与设置」**, or drop any custom `*.json` adapter spec into `~/.tracka/adapters/` and hot-reload without recompiling TrackA.
+
 ## Documentation
 
 - [Feasibility & Technical Architecture](./docs/feasibility_and_architecture.md)

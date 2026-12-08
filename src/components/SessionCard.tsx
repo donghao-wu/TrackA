@@ -6,6 +6,7 @@ import {
   type FocusOutcome,
   type SessionRecord,
 } from "../types";
+import { copyTextToClipboard } from "../utils/clipboard";
 
 interface StatusMeta {
   label: string;
@@ -85,6 +86,7 @@ export function SessionCard({
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
+  const [copiedHandoff, setCopiedHandoff] = useState(false);
 
   const meta = getStatusMeta(session);
   const elapsed = formatElapsed(session.status_changed_at_ms, nowMs);
@@ -115,6 +117,25 @@ export function SessionCard({
       }
     } catch {
       setJumpFeedback("切窗失败");
+      setTimeout(() => setJumpFeedback(null), 2500);
+    }
+  };
+
+  const handleCopyHandoff = async () => {
+    try {
+      const md = await invoke<string>("cmd_export_handoff_markdown", {
+        sessionId: session.session_id,
+      });
+      const ok = await copyTextToClipboard(md);
+      if (ok) {
+        setCopiedHandoff(true);
+        setTimeout(() => setCopiedHandoff(false), 2000);
+      } else {
+        setJumpFeedback("复制剪贴板失败");
+        setTimeout(() => setJumpFeedback(null), 2500);
+      }
+    } catch (err) {
+      setJumpFeedback(`导出失败: ${String(err)}`);
       setTimeout(() => setJumpFeedback(null), 2500);
     }
   };
@@ -387,6 +408,18 @@ export function SessionCard({
               已读
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => void handleCopyHandoff()}
+            title="一键复制脱敏 Markdown 会话接力卡片，粘贴给另一个 Agent 继续推进"
+            className={`cursor-pointer rounded px-1.5 py-0.5 text-[10px] transition ${
+              copiedHandoff
+                ? "bg-emerald-500/20 font-semibold text-emerald-300"
+                : "text-slate-400 hover:bg-slate-700/60 hover:text-slate-200"
+            }`}
+          >
+            {copiedHandoff ? "已复制 ✓" : "接力 MD"}
+          </button>
           {session.flags.archived ? (
             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-500">
               已归档

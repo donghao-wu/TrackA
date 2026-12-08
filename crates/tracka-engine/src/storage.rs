@@ -1,7 +1,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+static BACKUP_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 use thiserror::Error;
 use tracka_adapters::cleaner::scrub_secrets;
 use tracka_protocol::{
@@ -307,7 +310,8 @@ impl SessionStore {
         backup_path: &Path,
     ) -> Result<HookBackupRecord, StorageError> {
         let now = now_epoch_ms();
-        let backup_id = format!("{}_{}", agent.as_str(), now);
+        let seq = BACKUP_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup_id = format!("{}_{}_{}", agent.as_str(), now, seq);
         let rec = HookBackupRecord {
             backup_id: backup_id.clone(),
             agent: agent.clone(),
@@ -429,6 +433,107 @@ impl SessionStore {
         };
         let _ = wp;
         Ok(())
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let wp: Option<String> = conn
+            .query_row(
+                "SELECT workspace_path FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        if let Some(ref w) = wp {
+            Self::recompute_disambiguation_locked(&conn, w)?;
+        }
+        Ok(())
+    }
+
+    /// Queries the 30-day (or custom `days`) session timeline (including archived history),
+    /// supporting full-text search across project, branch, goal, modified files, conclusion, and personal note.
+    pub fn search_history_sessions(
+        &self,
+        days: u32,
+        query: Option<&str>,
+        project_filter: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        let window_ms = (days.max(1) as i64) * 86_400_000;
+        let cutoff = now_ms.saturating_sub(window_ms);
+
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT * FROM sessions
+             WHERE status_changed_at_ms >= ?1
+             ORDER BY status_changed_at_ms DESC",
+        )?;
+        let rows: Vec<SessionRecord> = stmt
+            .query_map(params![cutoff], Self::map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let q_lower = query
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
+        let proj_lower = project_filter
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty());
+
+        let filtered = rows
+            .into_iter()
+            .filter(|s| {
+                if let Some(ref pf) = proj_lower {
+                    if s.project_name.to_lowercase() != *pf {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = q_lower {
+                    let hay = [
+                        s.project_name.as_str(),
+                        s.workspace_path.as_deref().unwrap_or(""),
+                        s.git_branch.as_deref().unwrap_or(""),
+                        s.agent.display_name(),
+                        s.context.goal.as_deref().unwrap_or(""),
+                        s.context.last_agent_conclusion.as_deref().unwrap_or(""),
+                        s.context.user_note.as_deref().unwrap_or(""),
+                        s.status_reason.as_deref().unwrap_or(""),
+                    ]
+                    .join(" ")
+                    .to_lowercase();
+                    let files_match = s
+                        .context
+                        .modified_files
+                        .iter()
+                        .any(|f| f.to_lowercase().contains(q));
+                    if !hay.contains(q) && !files_match {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        Ok(filtered)
+    }
+
+    /// Prunes archived sessions older than `retention_days` (default 30 days) so SQLite stays tiny forever.
+    pub fn prune_expired_history(
+        &self,
+        retention_days: u32,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let cutoff = now_ms.saturating_sub((retention_days.max(1) as i64) * 86_400_000);
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let deleted = conn.execute(
+            "DELETE FROM sessions WHERE archived = 1 AND status_changed_at_ms < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
     }
 
     pub fn summary_counts(&self) -> Result<SessionSummaryCounts, StorageError> {

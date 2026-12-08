@@ -1,12 +1,30 @@
 use crate::storage::{SessionStore, StorageError};
 use tracka_adapters::cleaner::{
-    project_name_from_workspace, read_git_branch, sanitize_prompt_for_goal, scrub_secrets,
+    is_safe_local_file_path, project_name_from_workspace, read_git_branch,
+    sanitize_prompt_for_goal, scrub_secrets,
 };
 use tracka_adapters::{resolve_host_readable_path, AgentAdapter, NormalizedEvent};
 use tracka_protocol::{
     AgentKind, ContextSnapshot, GoalSource, HostWindowRef, SessionFlags, SessionRecord,
-    SessionStatus,
+    SessionStatus, StepItem,
 };
+
+fn build_cursor_deep_link(workspace_path: &str) -> String {
+    let mut encoded = String::with_capacity(workspace_path.len() + 24);
+    encoded.push_str("cursor://file/");
+    for b in workspace_path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut encoded, "%{:02X}", b);
+            }
+        }
+    }
+    encoded
+}
 
 const MAX_MODIFIED_FILES: usize = 25;
 const TRANSIENT_HEADLESS_THRESHOLD_MS: i64 = 5_000;
@@ -69,7 +87,7 @@ pub fn apply_normalized_event(
                 read_git_branch(&host_wp.to_string_lossy())
             });
             let deep_link_uri = match (&ev.agent, ev.workspace_path.as_deref()) {
-                (AgentKind::Cursor, Some(wp)) => Some(format!("cursor://file/{}", wp)),
+                (AgentKind::Cursor, Some(wp)) => Some(build_cursor_deep_link(wp)),
                 _ => None,
             };
 
@@ -128,7 +146,7 @@ pub fn apply_normalized_event(
             rec.project_name = project_name_from_workspace(Some(&wp));
             rec.host_window.workspace_matcher = Some(rec.project_name.clone());
             if rec.agent == AgentKind::Cursor {
-                rec.host_window.deep_link_uri = Some(format!("cursor://file/{}", wp));
+                rec.host_window.deep_link_uri = Some(build_cursor_deep_link(&wp));
             }
             let host_wp = resolve_host_readable_path(&wp, &rec.environment);
             rec.git_branch = read_git_branch(&host_wp.to_string_lossy());
@@ -172,7 +190,13 @@ pub fn apply_normalized_event(
         rec.context.current_focus = Some(scrub_secrets(&focus));
     }
     if let Some(steps) = ev.steps_update {
-        rec.context.steps = steps;
+        rec.context.steps = steps
+            .into_iter()
+            .map(|s| StepItem {
+                title: scrub_secrets(&s.title),
+                status: s.status,
+            })
+            .collect();
     }
     if ev.increment_tool_count {
         rec.context.tool_call_count = rec.context.tool_call_count.saturating_add(1);
@@ -189,6 +213,7 @@ pub fn apply_normalized_event(
             rec.context.modified_files.push(rel);
         }
     }
+    let had_hook_conclusion = ev.agent_conclusion.is_some();
     if let Some(conclusion) = ev.agent_conclusion {
         rec.context.last_agent_conclusion = Some(scrub_secrets(&conclusion));
     }
@@ -216,27 +241,31 @@ pub fn apply_normalized_event(
     ) {
         if let Some(ref tp) = rec.transcript_path {
             let host_tp = resolve_host_readable_path(tp, &rec.environment);
-            if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
-                rec.transcript_offset = delta.new_offset;
-                if let Some(sum) = delta.summary_title {
-                    if rec.context.goal_source != GoalSource::UserNote {
-                        rec.context.goal = Some(sum);
-                        rec.context.goal_source = GoalSource::AgentSummary;
+            if is_safe_local_file_path(&host_tp, &rec.environment) {
+                if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
+                    rec.transcript_offset = delta.new_offset;
+                    if let Some(sum) = delta.summary_title {
+                        if rec.context.goal_source != GoalSource::UserNote {
+                            rec.context.goal = Some(sum);
+                            rec.context.goal_source = GoalSource::AgentSummary;
+                        }
                     }
-                }
-                if let Some(steps) = delta.latest_steps {
-                    rec.context.steps = steps;
-                }
-                if let Some(focus) = delta.current_focus {
-                    rec.context.current_focus = Some(focus);
-                }
-                if let Some(gb) = delta.git_branch {
-                    if rec.git_branch.is_none() {
-                        rec.git_branch = Some(gb);
+                    if let Some(steps) = delta.latest_steps {
+                        rec.context.steps = steps;
                     }
-                }
-                if let Some(conc) = delta.last_agent_conclusion {
-                    rec.context.last_agent_conclusion = Some(conc);
+                    if let Some(focus) = delta.current_focus {
+                        rec.context.current_focus = Some(focus);
+                    }
+                    if let Some(gb) = delta.git_branch {
+                        if rec.git_branch.is_none() {
+                            rec.git_branch = Some(gb);
+                        }
+                    }
+                    if !had_hook_conclusion {
+                        if let Some(conc) = delta.last_agent_conclusion {
+                            rec.context.last_agent_conclusion = Some(conc);
+                        }
+                    }
                 }
             }
         }

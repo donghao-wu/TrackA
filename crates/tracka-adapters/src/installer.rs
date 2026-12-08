@@ -4,7 +4,10 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, Value as TomlValue};
-use tracka_protocol::{is_event_safe_to_mount, now_epoch_ms, AgentKind, EnvContext};
+use tracka_protocol::{
+    atomic_replace_file, is_event_safe_to_mount, is_valid_identifier, now_epoch_ms, AgentKind,
+    EnvContext,
+};
 
 pub const TRACKA_MARKER: &str = "tracka-hook";
 pub const ANTIGRAVITY_HOOK_KEY: &str = "tracka-observer";
@@ -63,6 +66,11 @@ pub fn format_hook_command_for_env(
 ) -> String {
     match env {
         EnvContext::Wsl { distro } => {
+            let safe_distro = if is_valid_identifier(distro) {
+                distro.as_str()
+            } else {
+                "Ubuntu"
+            };
             let bin_str = windows_to_wsl_path(hook_binary)
                 .unwrap_or_else(|| hook_binary.to_string_lossy().replace('\\', "/"));
             format!(
@@ -70,7 +78,7 @@ pub fn format_hook_command_for_env(
                 bin_str,
                 agent.as_str(),
                 event,
-                distro
+                safe_distro
             )
         }
         _ => {
@@ -136,10 +144,7 @@ fn write_json_pretty_atomic(path: &Path, root: &Map<String, Value>) -> Result<()
 
     let tmp_path = path.with_extension("tracka.tmp");
     fs::write(&tmp_path, payload.as_bytes())?;
-    if path.exists() && cfg!(windows) {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)?;
+    atomic_replace_file(&tmp_path, path)?;
     Ok(())
 }
 
@@ -187,6 +192,11 @@ pub fn install_claude_hooks_for_env(
     hook_binary: &Path,
     env: &EnvContext,
 ) -> Result<Option<PathBuf>, AdapterError> {
+    if let EnvContext::Wsl { distro } = env {
+        if !is_valid_identifier(distro) {
+            return Err(AdapterError::UnsafeHookEvent(format!("invalid_wsl_distro:{}", distro)));
+        }
+    }
     let path = claude_settings_path(home_dir);
     let backup = backup_existing_file(backup_dir, &AgentKind::ClaudeCode, &path)?;
     let mut root = read_json_object_or_empty(&path)?;
@@ -439,10 +449,7 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), AdapterError> {
     }
     let tmp_path = path.with_extension("tracka.tmp");
     fs::write(&tmp_path, content.as_bytes())?;
-    if path.exists() && cfg!(windows) {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp_path, path)?;
+    atomic_replace_file(&tmp_path, path)?;
     Ok(())
 }
 
@@ -479,6 +486,11 @@ pub fn install_codex_hooks_for_env(
     hook_binary: &Path,
     env: &EnvContext,
 ) -> Result<Option<PathBuf>, AdapterError> {
+    if let EnvContext::Wsl { distro } = env {
+        if !is_valid_identifier(distro) {
+            return Err(AdapterError::UnsafeHookEvent(format!("invalid_wsl_distro:{}", distro)));
+        }
+    }
     let path = codex_config_path(home_dir);
     let backup = backup_existing_file(backup_dir, &AgentKind::CodexCli, &path)?;
 
@@ -605,6 +617,11 @@ pub fn install_gemini_hooks_for_env(
     hook_binary: &Path,
     env: &EnvContext,
 ) -> Result<Option<PathBuf>, AdapterError> {
+    if let EnvContext::Wsl { distro } = env {
+        if !is_valid_identifier(distro) {
+            return Err(AdapterError::UnsafeHookEvent(format!("invalid_wsl_distro:{}", distro)));
+        }
+    }
     let path = gemini_settings_path(home_dir);
     let backup = backup_existing_file(backup_dir, &AgentKind::GeminiCli, &path)?;
     let mut root = read_json_object_or_empty(&path)?;

@@ -1,5 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, normalize_workspace_path, scrub_secrets, truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
+    truncate_chars,
 };
 use crate::installer::{
     antigravity_hooks_path, install_antigravity_hooks, is_antigravity_hooks_installed,
@@ -8,7 +9,7 @@ use crate::installer::{
 use crate::{AdapterError, AgentAdapter, DetectReport, NormalizedEvent, TranscriptDelta};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
@@ -178,10 +179,13 @@ impl AgentAdapter for AntigravityAdapter {
             agent: AgentKind::Antigravity,
             environment: envelope.environment.clone(),
             agent_pid: envelope.agent_pid,
-            host_app: envelope
-                .host_app
-                .clone()
-                .or_else(|| Some("Antigravity.exe".to_string())),
+            host_app: envelope.host_app.clone().or_else(|| {
+                Some(if cfg!(windows) {
+                    "Antigravity.exe".to_string()
+                } else {
+                    "Antigravity".to_string()
+                })
+            }),
             workspace_path,
             transcript_path,
             model_name,
@@ -315,7 +319,7 @@ impl AgentAdapter for AntigravityAdapter {
         path: &Path,
         from_offset: u64,
     ) -> Result<TranscriptDelta, AdapterError> {
-        if !path.exists() {
+        if !is_safe_transcript_path(path) || !path.exists() {
             return Ok(TranscriptDelta {
                 new_offset: from_offset,
                 ..Default::default()
@@ -323,11 +327,18 @@ impl AgentAdapter for AntigravityAdapter {
         }
 
         let mut file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(TranscriptDelta {
+                new_offset: from_offset,
+                ..Default::default()
+            });
+        }
+        let len = meta.len();
         let start = if from_offset <= len { from_offset } else { 0 };
         file.seek(SeekFrom::Start(start))?;
 
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::new(file.take(crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK));
         let mut cur_offset = start;
         let mut line = String::new();
         let mut delta = TranscriptDelta::default();
@@ -336,6 +347,13 @@ impl AgentAdapter for AntigravityAdapter {
             line.clear();
             let n = reader.read_line(&mut line)?;
             if n == 0 {
+                break;
+            }
+            let at_eof = cur_offset + (n as u64) >= len;
+            if !line.ends_with('\n') && !at_eof {
+                if (n as u64) >= crate::MAX_TRANSCRIPT_READ_BYTES_PER_TICK {
+                    cur_offset += n as u64;
+                }
                 break;
             }
             cur_offset += n as u64;

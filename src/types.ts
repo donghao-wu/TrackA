@@ -104,6 +104,13 @@ export interface HookBackupRecord {
   installed_at_ms: number;
 }
 
+export interface CommunityPresetStatus {
+  id: string;
+  display_name: string;
+  config_path: string;
+  enabled: boolean;
+}
+
 export type FocusOutcome =
   | "focused_exact_window"
   | "opened_via_deep_link"
@@ -127,6 +134,14 @@ export function formatAgentLabel(agent: string | { custom: string }): string {
       return "Codex";
     case "gemini_cli":
       return "Gemini";
+    case "opencode":
+      return "OpenCode";
+    case "windsurf":
+      return "Windsurf";
+    case "cline":
+      return "Cline";
+    case "aider":
+      return "Aider";
     default:
       return key;
   }

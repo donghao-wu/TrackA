@@ -3,6 +3,7 @@ pub mod claude;
 pub mod cleaner;
 pub mod codex;
 pub mod cursor;
+pub mod custom;
 pub mod gemini;
 pub mod installer;
 pub mod wsl;
@@ -11,11 +12,20 @@ pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;
+pub use custom::{
+    builtin_community_presets, load_custom_adapters_from_dir, validate_custom_adapter_spec,
+    CustomAdapterSpec, CustomFieldMappings, DeclarativeCustomAdapter,
+};
 pub use gemini::GeminiCliAdapter;
 pub use wsl::{
     discover_wsl_distros, parse_wsl_list_utf16le, resolve_host_readable_path, windows_to_wsl_path,
     wsl_to_windows_host_path, WslDistroInfo,
 };
+
+/// Upper bound of transcript bytes read per incremental tick to prevent OOM or Watchdog stalls.
+pub const MAX_TRANSCRIPT_READ_BYTES_PER_TICK: u64 = 2 * 1024 * 1024;
+/// Upper bound for monolithic legacy JSON chat transcripts (Gemini CLI `.json`).
+pub const MAX_MONOLITHIC_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

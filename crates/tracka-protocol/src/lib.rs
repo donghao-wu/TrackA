@@ -11,6 +11,24 @@ pub const INGEST_EVENTS_PATH: &str = "/v1/events";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const DATA_DIR_ENV: &str = "TRACKA_DATA_DIR";
 
+/// Strict safe-identifier check (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, no `..`)
+/// used to prevent shell command injection and path traversal in adapter IDs, event names, and WSL distros.
+pub fn is_valid_identifier(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    if raw.contains("..") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 /// Supported AI coding agent types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +71,13 @@ impl AgentKind {
             Self::Cursor => "Cursor",
             Self::CodexCli => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",
-            Self::Custom(name) => name.as_str(),
+            Self::Custom(name) => match name.as_str() {
+                "opencode" => "OpenCode",
+                "windsurf" => "Windsurf Cascade",
+                "cline" => "Cline / Roo Code",
+                "aider" => "Aider CLI",
+                _ => name.as_str(),
+            },
         }
     }
 }
@@ -86,9 +110,10 @@ impl EnvContext {
                 .strip_prefix("wsl:")
                 .or_else(|| trimmed.strip_prefix("WSL:"))
             {
-                if !distro.trim().is_empty() {
+                let d = distro.trim();
+                if is_valid_identifier(d) {
                     return Self::Wsl {
-                        distro: distro.trim().to_string(),
+                        distro: d.to_string(),
                     };
                 }
             }
@@ -400,21 +425,95 @@ pub fn runtime_file_path() -> Option<PathBuf> {
     tracka_data_dir().map(|d| runtime_file_path_in(&d))
 }
 
-/// Atomically writes `runtime.json` via temporary sibling file + rename.
+/// Atomically replaces `final_path` with `tmp_path` without ever deleting `final_path` first.
+/// Uses Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows.
+pub fn atomic_replace_file(tmp_path: &Path, final_path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+
+        let src: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = final_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let ok = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        // Fallback for virtual filesystems (e.g. WSL2 9P `\\wsl.localhost\...`) that may reject WRITE_THROUGH:
+        let ok_basic = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok_basic != 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, final_path)
+    }
+}
+
+/// Atomically writes `runtime.json` via temporary sibling file + atomic replace.
+/// Enforces owner-only permissions (`0o700` dir / `0o600` file) on Unix/macOS.
 pub fn write_runtime_atomic_in(
     base_dir: &Path,
     discovery: &RuntimeDiscovery,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(base_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+    }
+
     let final_path = runtime_file_path_in(base_dir);
     let tmp_path = base_dir.join(format!("runtime.{}.tmp", discovery.daemon_pid));
     let payload = serde_json::to_vec_pretty(discovery)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp_path, payload)?;
-    if final_path.exists() && cfg!(target_os = "windows") {
-        let _ = fs::remove_file(&final_path);
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
     }
-    fs::rename(&tmp_path, &final_path)?;
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, payload)?;
+    }
+
+    atomic_replace_file(&tmp_path, &final_path)?;
     Ok(final_path)
 }
 
