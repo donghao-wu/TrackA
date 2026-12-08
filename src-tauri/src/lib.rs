@@ -22,7 +22,7 @@ use tracka_platform::{
     PlatformBridge,
 };
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, RawHookEnvelope, SessionRecord, SessionStatus,
+    tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionRecord, SessionStatus,
     SessionSummaryCounts, StaleNagEvent,
 };
 
@@ -138,6 +138,10 @@ fn cmd_update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     state.engine.update_settings(&settings)?;
+    // If user turned off `hide_pill_in_fullscreen`, immediately restore pill non-actively if it was auto-hidden
+    if !settings.hide_pill_in_fullscreen && !state.user_hid_pill.load(Ordering::Relaxed) {
+        show_pill_silently(&app, &state.engine, state.platform.as_ref());
+    }
     let _ = app.emit("settings:updated", &settings);
     Ok(settings)
 }
@@ -161,19 +165,25 @@ fn cmd_list_hook_backups(state: State<'_, AppState>) -> Vec<HookBackupRecord> {
 fn cmd_install_agent_hooks(
     state: State<'_, AppState>,
     agent: String,
+    env: Option<String>,
 ) -> Result<DetectReport, String> {
     let hook_bin = stage_stable_hook_binary()?;
     let kind = AgentKind::from_cli_str(&agent);
-    state.engine.install_agent_hooks(&kind, &hook_bin)
+    let env_ctx = EnvContext::from_cli_opt(env.as_deref());
+    state
+        .engine
+        .install_agent_hooks_in_env(&kind, &env_ctx, &hook_bin)
 }
 
 #[tauri::command]
 fn cmd_uninstall_agent_hooks(
     state: State<'_, AppState>,
     agent: String,
+    env: Option<String>,
 ) -> Result<DetectReport, String> {
     let kind = AgentKind::from_cli_str(&agent);
-    state.engine.uninstall_agent_hooks(&kind)
+    let env_ctx = EnvContext::from_cli_opt(env.as_deref());
+    state.engine.uninstall_agent_hooks_in_env(&kind, &env_ctx)
 }
 
 #[tauri::command]
@@ -191,9 +201,7 @@ fn cmd_hide_drawer(app: AppHandle) {
 #[tauri::command]
 fn cmd_hide_pill(app: AppHandle, state: State<'_, AppState>) {
     state.user_hid_pill.store(true, Ordering::Relaxed);
-    if let Some(pill) = app.get_webview_window("pill") {
-        let _ = pill.hide();
-    }
+    hide_pill_silently(&app, state.platform.as_ref());
 }
 
 #[tauri::command]
@@ -254,23 +262,77 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     }
 }
 
-fn toggle_pill_window(app: &AppHandle, user_hid: &AtomicBool, platform: &dyn PlatformBridge) {
+fn pill_is_visible(pill: &tauri::WebviewWindow, platform: &dyn PlatformBridge) -> bool {
+    #[cfg(windows)]
+    if let Ok(hwnd) = pill.hwnd() {
+        return platform.is_window_visible(hwnd.0 as usize);
+    }
+    pill.is_visible().unwrap_or(false)
+}
+
+fn compute_pill_target_pos(
+    pill: &tauri::WebviewWindow,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) -> (i32, i32) {
+    let settings = engine.get_settings();
+    let size = pill
+        .outer_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((248, 42));
+    if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
+        platform.clamp_to_visible_monitors(sx, sy, size.0, size.1)
+    } else if let Some(primary) = platform.monitor_work_rects().first() {
+        let rx = (primary.right - (size.0 as i32) - 24).max(primary.left + 16);
+        let ry = primary.top + 64;
+        (rx, ry)
+    } else {
+        (48, 64)
+    }
+}
+
+/// Shows the floating pill WITHOUT stealing foreground focus (uses Win32 `SW_SHOWNOACTIVATE`
+/// instead of Tauri's `SW_SHOW`), preventing Windows Explorer from popping up the taskbar
+/// over fullscreen videos!
+fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    let (cx, cy) = compute_pill_target_pos(&pill, engine, platform);
+    #[cfg(windows)]
+    if let Ok(hwnd) = pill.hwnd() {
+        let _ = platform.show_non_activating_pill(hwnd.0 as usize, cx, cy);
+        return;
+    }
+    let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+    let _ = pill.show();
+}
+
+fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    #[cfg(windows)]
+    if let Ok(hwnd) = pill.hwnd() {
+        let _ = platform.hide_pill_window(hwnd.0 as usize);
+        return;
+    }
+    let _ = pill.hide();
+}
+
+fn toggle_pill_window(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    user_hid: &AtomicBool,
+    platform: &dyn PlatformBridge,
+) {
     if let Some(pill) = app.get_webview_window("pill") {
-        if pill.is_visible().unwrap_or(false) {
+        if pill_is_visible(&pill, platform) {
             user_hid.store(true, Ordering::Relaxed);
-            let _ = pill.hide();
+            hide_pill_silently(app, platform);
         } else {
             user_hid.store(false, Ordering::Relaxed);
-            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
-                let (cx, cy) =
-                    platform.clamp_to_visible_monitors(pos.x, pos.y, size.width, size.height);
-                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
-            }
-            let _ = pill.show();
-            #[cfg(windows)]
-            if let Ok(hwnd) = pill.hwnd() {
-                let _ = platform.configure_non_activating_pill(hwnd.0 as usize);
-            }
+            show_pill_silently(app, engine, platform);
         }
     }
 }
@@ -291,7 +353,7 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
         .unwrap_or((444, 584));
 
     if let Some(pill) = app.get_webview_window("pill") {
-        if pill.is_visible().unwrap_or(false) {
+        if pill_is_visible(&pill, platform) {
             if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
                 let (dx, dy) = platform.compute_drawer_anchor(
                     pos.x,
@@ -456,7 +518,9 @@ fn setup_system_tray(
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle_drawer" => toggle_drawer_window(app, menu_platform.as_ref()),
-            "toggle_pill" => toggle_pill_window(app, menu_hid.as_ref(), menu_platform.as_ref()),
+            "toggle_pill" => {
+                toggle_pill_window(app, &menu_engine, menu_hid.as_ref(), menu_platform.as_ref())
+            }
             "toggle_dnd" => {
                 let mut s = menu_engine.get_settings();
                 s.dnd = !s.dnd;
@@ -518,30 +582,21 @@ pub fn run() {
                 Arc::clone(&user_hid_pill),
             )?;
 
-            // Configure Win32 non-activating pill + restore clamped screen position
+            // Configure Win32 non-activating pill & clamped screen position WHILE HIDDEN,
+            // then reveal strictly via Win32 `SW_SHOWNOACTIVATE` (NEVER Tauri's `SW_SHOW`) so
+            // fullscreen videos never lose foreground focus and never pop up the Windows taskbar!
             if let Some(pill) = app.get_webview_window("pill") {
                 let _ = pill.set_focusable(false);
-                #[cfg(windows)]
-                if let Ok(hwnd) = pill.hwnd() {
-                    let _ = platform.configure_non_activating_pill(hwnd.0 as usize);
-                }
-
                 let settings = engine.get_settings();
-                let size = pill
-                    .outer_size()
-                    .map(|s| (s.width, s.height))
-                    .unwrap_or((248, 42));
-                if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
-                    let (cx, cy) = platform.clamp_to_visible_monitors(sx, sy, size.0, size.1);
-                    let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+                let hide_for_fs = settings.hide_pill_in_fullscreen
+                    && platform
+                        .get_foreground_window_info()
+                        .map(|fg| fg.is_fullscreen)
+                        .unwrap_or(false);
+                if hide_for_fs {
+                    auto_hidden_fullscreen.store(true, Ordering::Relaxed);
                 } else {
-                    // Default position: top-right of primary monitor below standard titlebar controls
-                    let monitors = platform.monitor_work_rects();
-                    if let Some(primary) = monitors.first() {
-                        let rx = (primary.right - (size.0 as i32) - 24).max(primary.left + 16);
-                        let ry = primary.top + 64;
-                        let _ = pill.set_position(PhysicalPosition::new(rx, ry));
-                    }
+                    show_pill_silently(&handle, &engine, platform.as_ref());
                 }
             }
 
@@ -627,20 +682,20 @@ pub fn run() {
             let fg_fs_hidden = Arc::clone(&auto_hidden_fullscreen);
             let fg_platform = Arc::clone(&platform);
             let _ = platform.start_foreground_watcher(Arc::new(move |fg: ForegroundInfo| {
-                // (1) Fullscreen auto-hide
-                if let Some(pill) = fg_handle.get_webview_window("pill") {
-                    if fg.is_fullscreen {
-                        if pill.is_visible().unwrap_or(false) {
-                            fg_fs_hidden.store(true, Ordering::Relaxed);
-                            let _ = pill.hide();
-                        }
-                    } else if fg_fs_hidden.swap(false, Ordering::Relaxed)
-                        && !fg_user_hid.load(Ordering::Relaxed)
-                    {
-                        let _ = pill.show();
-                        #[cfg(windows)]
-                        if let Ok(hwnd) = pill.hwnd() {
-                            let _ = fg_platform.configure_non_activating_pill(hwnd.0 as usize);
+                // (1) Optional fullscreen auto-hide (opt-in via `settings.hide_pill_in_fullscreen`,
+                // default false so pill floats non-actively over fullscreen videos without popping taskbar)
+                if let Some(eng) = fg_engine.upgrade() {
+                    let should_hide_fs = eng.get_settings().hide_pill_in_fullscreen;
+                    if let Some(pill) = fg_handle.get_webview_window("pill") {
+                        if should_hide_fs && fg.is_fullscreen {
+                            if pill_is_visible(&pill, fg_platform.as_ref()) {
+                                fg_fs_hidden.store(true, Ordering::Relaxed);
+                                hide_pill_silently(&fg_handle, fg_platform.as_ref());
+                            }
+                        } else if fg_fs_hidden.swap(false, Ordering::Relaxed)
+                            && !fg_user_hid.load(Ordering::Relaxed)
+                        {
+                            show_pill_silently(&fg_handle, &eng, fg_platform.as_ref());
                         }
                     }
                 }

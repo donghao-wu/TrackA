@@ -83,6 +83,7 @@ export interface SessionsPayload {
 export interface AppSettings {
   dnd: boolean;
   notify_on_completed: boolean;
+  hide_pill_in_fullscreen: boolean;
   pill_x: number | null;
   pill_y: number | null;
 }

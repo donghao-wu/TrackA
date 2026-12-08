@@ -1,8 +1,10 @@
 use std::env;
+use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::panic;
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -22,6 +24,8 @@ struct CliArgs {
     event: String,
     env_ctx: EnvContext,
     parent_pid: Option<u32>,
+    payload_arg: Option<String>,
+    chain_file: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -43,6 +47,9 @@ fn is_transient_wrapper(exe_lower: &str) -> bool {
             | "sh"
             | "bash"
             | "dash"
+            | "wslhost.exe"
+            | "wslrelay.exe"
+            | "wsl.exe"
     )
 }
 
@@ -313,6 +320,8 @@ fn parse_args() -> Option<CliArgs> {
     let mut event: Option<String> = None;
     let mut env_raw: Option<String> = None;
     let mut parent_pid: Option<u32> = None;
+    let mut payload_arg: Option<String> = None;
+    let mut chain_file: Option<PathBuf> = None;
 
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -334,7 +343,30 @@ fn parse_args() -> Option<CliArgs> {
                     parent_pid = val.parse::<u32>().ok();
                 }
             }
-            _ => {}
+            "--chain" => {
+                if let Some(val) = args.next() {
+                    if !val.trim().is_empty() {
+                        chain_file = Some(PathBuf::from(val));
+                    }
+                }
+            }
+            "--payload" => {
+                payload_arg = args.next();
+            }
+            other => {
+                // Codex CLI `notify` passes a single JSON string as the trailing positional argument.
+                if other.trim_start().starts_with('{') {
+                    payload_arg = Some(other.to_string());
+                }
+            }
+        }
+    }
+
+    if env_raw.is_none() {
+        if let Ok(distro) = env::var("WSL_DISTRO_NAME") {
+            if !distro.trim().is_empty() {
+                env_raw = Some(format!("wsl:{}", distro.trim()));
+            }
         }
     }
 
@@ -343,7 +375,42 @@ fn parse_args() -> Option<CliArgs> {
         event: event.unwrap_or_else(|| "unknown".to_string()),
         env_ctx: EnvContext::from_cli_opt(env_raw.as_deref()),
         parent_pid,
+        payload_arg,
+        chain_file,
     })
+}
+
+/// Fire-and-forget forwarder for pre-existing chained notify hooks (e.g. Codex Desktop `codex-computer-use.exe`).
+/// Never waits for child exit and never writes to stdout/stderr.
+fn spawn_chained_command(chain_file: &PathBuf, trailing_payload: Option<&str>) {
+    let Ok(raw) = fs::read_to_string(chain_file) else {
+        return;
+    };
+    let Ok(argv) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return;
+    };
+    let Some((exe, rest)) = argv.split_first() else {
+        return;
+    };
+    if exe.trim().is_empty() {
+        return;
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(rest);
+    if let Some(payload) = trailing_payload {
+        cmd.arg(payload);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _ = cmd.spawn();
 }
 
 fn best_effort_send(envelope: &RawHookEnvelope) {
@@ -404,11 +471,25 @@ fn main() -> ExitCode {
         let self_pid = std::process::id();
         let ancestors = resolve_ancestors_fast();
         let contract = hook_stdout_contract(&cli.agent, &cli.event);
-        let (stdin_json, stdin_truncated) = read_stdin_payload();
+        let (stdin_json, stdin_truncated) = if let Some(ref raw_arg) = cli.payload_arg {
+            let truncated = raw_arg.len() > MAX_STDIN_BYTES;
+            let slice = if truncated {
+                &raw_arg.as_bytes()[..MAX_STDIN_BYTES]
+            } else {
+                raw_arg.as_bytes()
+            };
+            match serde_json::from_slice::<serde_json::Value>(slice) {
+                Ok(val) => (val, truncated),
+                Err(_) => (serde_json::Value::String(raw_arg.clone()), truncated),
+            }
+        } else {
+            read_stdin_payload()
+        };
         let cwd = env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
 
+        let is_wsl = matches!(cli.env_ctx, EnvContext::Wsl { .. });
         let envelope = RawHookEnvelope {
             agent: cli.agent,
             raw_event_name: cli.event,
@@ -416,7 +497,8 @@ fn main() -> ExitCode {
             cwd,
             client_pid: self_pid,
             parent_pid: cli.parent_pid.or(ancestors.parent_pid),
-            agent_pid: ancestors.agent_pid,
+            // For WSL interop invocations, avoid attributing transient Windows interop host PIDs as agent_pid.
+            agent_pid: if is_wsl { None } else { ancestors.agent_pid },
             host_app: ancestors.host_app,
             captured_at_ms: now_epoch_ms(),
             stdin_truncated,
@@ -424,6 +506,9 @@ fn main() -> ExitCode {
         };
 
         best_effort_send(&envelope);
+        if let Some(ref chain) = cli.chain_file {
+            spawn_chained_command(chain, cli.payload_arg.as_deref());
+        }
         emit_contract_stdout(contract);
     });
 

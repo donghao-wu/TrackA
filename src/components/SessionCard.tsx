@@ -154,8 +154,8 @@ export function SessionCard({
 
         <div className="flex shrink-0 items-center gap-1">
           {session.environment.type === "wsl" && (
-            <span className="rounded bg-indigo-500/20 px-1 py-0.5 font-mono text-[9px] text-indigo-300">
-              WSL
+            <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9px] text-indigo-300">
+              WSL:{session.environment.distro || "Linux"}
             </span>
           )}
           <span className="rounded bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">

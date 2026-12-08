@@ -1,9 +1,8 @@
 use crate::storage::{SessionStore, StorageError};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use tracka_adapters::AgentAdapter;
+use tracka_adapters::{resolve_host_readable_path, AgentAdapter};
 use tracka_protocol::{
-    AgentKind, ApprovalConfidence, GoalSource, SessionStatus, StaleNagEvent,
+    AgentKind, ApprovalConfidence, EnvContext, GoalSource, SessionStatus, StaleNagEvent,
 };
 
 pub const STALL_THRESHOLD_MS: i64 = 5 * 60 * 1000; // 5 minutes
@@ -238,10 +237,11 @@ pub fn reconcile_active_sessions(
     for mut rec in sessions {
         let mut dirty = false;
 
-        // 1) Incremental JSONL transcript pull
+        // 1) Incremental JSONL transcript pull (resolving WSL Linux paths to \\wsl.localhost\...)
         let mut transcript_grew = false;
         if let (Some(ref tp), Some(adapter)) = (&rec.transcript_path, adapters.get(&rec.agent)) {
-            if let Ok(delta) = adapter.parse_transcript_delta(Path::new(tp), rec.transcript_offset) {
+            let host_tp = resolve_host_readable_path(tp, &rec.environment);
+            if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
                 if delta.new_offset > rec.transcript_offset {
                     rec.transcript_offset = delta.new_offset;
                     rec.last_heartbeat_at_ms = now_ms;
@@ -298,6 +298,7 @@ pub fn reconcile_active_sessions(
 
         // 2) Process liveness & child-process anti-false-positive check
         // Note: `Idle` sessions (newly opened empty CLI prompt) are NEVER marked Stalled!
+        // Note: WSL sessions do not share Windows host PIDs, so skip Windows PID liveness kill for WSL.
         if matches!(
             rec.status,
             SessionStatus::Running
@@ -305,46 +306,57 @@ pub fn reconcile_active_sessions(
                 | SessionStatus::WaitingInput
                 | SessionStatus::Stalled
         ) {
-            if let Some(agent_pid) = rec.host_window.agent_pid {
-                if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
-                    rec.status = SessionStatus::Completed;
-                    rec.approval_confidence = None;
-                    rec.active_subagent_count = 0;
-                    rec.status_reason = Some("宿主进程已退出".to_string());
+            let is_wsl = matches!(rec.environment, EnvContext::Wsl { .. });
+            if !is_wsl {
+                if let Some(agent_pid) = rec.host_window.agent_pid {
+                    if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
+                        rec.status = SessionStatus::Completed;
+                        rec.approval_confidence = None;
+                        rec.active_subagent_count = 0;
+                        rec.status_reason = Some("宿主进程已退出".to_string());
+                        rec.status_changed_at_ms = now_ms;
+                        dirty = true;
+                    } else if proc_snap.has_active_descendant(agent_pid) {
+                        rec.last_heartbeat_at_ms = now_ms;
+                        if rec.status == SessionStatus::WaitingApproval
+                            && rec.approval_confidence == Some(ApprovalConfidence::Suspected)
+                        {
+                            rec.status = SessionStatus::Running;
+                            rec.approval_confidence = None;
+                            rec.status_reason = None;
+                            rec.status_changed_at_ms = now_ms;
+                            dirty = true;
+                        } else if rec.status == SessionStatus::Stalled {
+                            rec.status = SessionStatus::Running;
+                            rec.status_reason = None;
+                            rec.status_changed_at_ms = now_ms;
+                            dirty = true;
+                        }
+                    } else if rec.status == SessionStatus::Running && !transcript_grew {
+                        let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
+                        if idle_ms >= STALL_THRESHOLD_MS {
+                            rec.status = SessionStatus::Stalled;
+                            rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
+                            rec.status_changed_at_ms = now_ms;
+                            dirty = true;
+                        } else if rec.agent == AgentKind::Cursor
+                            && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
+                        {
+                            rec.status = SessionStatus::WaitingApproval;
+                            rec.approval_confidence = Some(ApprovalConfidence::Suspected);
+                            rec.status_reason = Some("疑似等待确认（无活跃子进程）".to_string());
+                            rec.status_changed_at_ms = now_ms;
+                            dirty = true;
+                        }
+                    }
+                }
+            } else if rec.status == SessionStatus::Running && !transcript_grew {
+                let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
+                if idle_ms >= STALL_THRESHOLD_MS {
+                    rec.status = SessionStatus::Stalled;
+                    rec.status_reason = Some("WSL 会话超过 5 分钟无新事件或日志写入".to_string());
                     rec.status_changed_at_ms = now_ms;
                     dirty = true;
-                } else if proc_snap.has_active_descendant(agent_pid) {
-                    rec.last_heartbeat_at_ms = now_ms;
-                    if rec.status == SessionStatus::WaitingApproval
-                        && rec.approval_confidence == Some(ApprovalConfidence::Suspected)
-                    {
-                        rec.status = SessionStatus::Running;
-                        rec.approval_confidence = None;
-                        rec.status_reason = None;
-                        rec.status_changed_at_ms = now_ms;
-                        dirty = true;
-                    } else if rec.status == SessionStatus::Stalled {
-                        rec.status = SessionStatus::Running;
-                        rec.status_reason = None;
-                        rec.status_changed_at_ms = now_ms;
-                        dirty = true;
-                    }
-                } else if rec.status == SessionStatus::Running && !transcript_grew {
-                    let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
-                    if idle_ms >= STALL_THRESHOLD_MS {
-                        rec.status = SessionStatus::Stalled;
-                        rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
-                        rec.status_changed_at_ms = now_ms;
-                        dirty = true;
-                    } else if rec.agent == AgentKind::Cursor
-                        && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
-                    {
-                        rec.status = SessionStatus::WaitingApproval;
-                        rec.approval_confidence = Some(ApprovalConfidence::Suspected);
-                        rec.status_reason = Some("疑似等待确认（无活跃子进程）".to_string());
-                        rec.status_changed_at_ms = now_ms;
-                        dirty = true;
-                    }
                 }
             }
         }

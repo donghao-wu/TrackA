@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracka_adapters::{
-    AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter, CursorAdapter, DetectReport,
+    discover_wsl_distros, AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter,
+    CursorAdapter, DetectReport, GeminiCliAdapter,
 };
 use serde::{Deserialize, Serialize};
 use tracka_protocol::{
@@ -22,10 +23,22 @@ use tracka_protocol::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
     pub dnd: bool,
+    #[serde(default = "default_true")]
     pub notify_on_completed: bool,
+    /// Optional opt-in: hide floating pill during fullscreen apps/games (default false so
+    /// the non-activating pill stays visible over fullscreen videos without popping taskbar!).
+    #[serde(default)]
+    pub hide_pill_in_fullscreen: bool,
+    #[serde(default)]
     pub pill_x: Option<i32>,
+    #[serde(default)]
     pub pill_y: Option<i32>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -33,6 +46,7 @@ impl Default for AppSettings {
         Self {
             dnd: false,
             notify_on_completed: true,
+            hide_pill_in_fullscreen: false,
             pill_x: None,
             pill_y: None,
         }
@@ -99,6 +113,15 @@ impl CoreShared {
         // Resolve persistent ancestor `agent_pid` and GUI `host_app` asynchronously on daemon side
         // (zero latency impact on `tracka-hook` which already received 202 Accepted!)
         for ev in &mut events {
+            let is_wsl = matches!(ev.environment, EnvContext::Wsl { .. });
+            if is_wsl {
+                // WSL sessions run inside Linux; default host app to Windows Terminal when unknown
+                // so clicking Jump can cleanly bring up the WSL terminal window.
+                if ev.host_app.is_none() {
+                    ev.host_app = Some("WindowsTerminal.exe".to_string());
+                }
+                continue;
+            }
             if ev.agent_pid.is_none() {
                 let already_has_pid = self
                     .store
@@ -197,11 +220,7 @@ pub struct TrackaEngine {
 
 impl TrackaEngine {
     pub fn start(config: EngineConfig) -> io::Result<Self> {
-        Self::start_with_custom(
-            config,
-            default_phase1_adapters(),
-            Box::new(OsProcessInspector),
-        )
+        Self::start_with_custom(config, default_adapters(), Box::new(OsProcessInspector))
     }
 
     pub fn start_with_custom(
@@ -375,20 +394,42 @@ impl TrackaEngine {
     }
 
     pub fn detect_agents(&self) -> Vec<DetectReport> {
-        let env = EnvContext::current_native();
-        let order = [
+        let native_env = EnvContext::current_native();
+        let native_order = [
             AgentKind::ClaudeCode,
             AgentKind::Antigravity,
             AgentKind::Cursor,
+            AgentKind::CodexCli,
+            AgentKind::GeminiCli,
         ];
-        let mut reports = Vec::with_capacity(order.len());
-        for kind in &order {
+        let mut reports = Vec::with_capacity(native_order.len() + 3);
+        for kind in &native_order {
             if let Some(adapter) = self.core.adapters.get(kind) {
-                if let Ok(rep) = adapter.detect(&env) {
+                if let Ok(rep) = adapter.detect(&native_env) {
                     reports.push(rep);
                 }
             }
         }
+
+        // Cross-subsystem WSL2 scan (CLI agents inside each discovered Linux distro)
+        let wsl_cli_agents = [
+            AgentKind::ClaudeCode,
+            AgentKind::CodexCli,
+            AgentKind::GeminiCli,
+        ];
+        for wsl_info in discover_wsl_distros() {
+            let wsl_env = EnvContext::Wsl {
+                distro: wsl_info.distro,
+            };
+            for kind in &wsl_cli_agents {
+                if let Some(adapter) = self.core.adapters.get(kind) {
+                    if let Ok(rep) = adapter.detect(&wsl_env) {
+                        reports.push(rep);
+                    }
+                }
+            }
+        }
+
         reports
     }
 
@@ -397,21 +438,29 @@ impl TrackaEngine {
         agent: &AgentKind,
         hook_binary: &Path,
     ) -> Result<DetectReport, String> {
-        let env = EnvContext::current_native();
+        self.install_agent_hooks_in_env(agent, &EnvContext::current_native(), hook_binary)
+    }
+
+    pub fn install_agent_hooks_in_env(
+        &self,
+        agent: &AgentKind,
+        env: &EnvContext,
+        hook_binary: &Path,
+    ) -> Result<DetectReport, String> {
         let adapter = self
             .core
             .adapters
             .get(agent)
             .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
         let backup_opt = adapter
-            .install_hooks(&env, hook_binary)
+            .install_hooks(env, hook_binary)
             .map_err(|e| e.to_string())?;
-        let report = adapter.detect(&env).map_err(|e| e.to_string())?;
+        let report = adapter.detect(env).map_err(|e| e.to_string())?;
         if let (Some(backup_path), Some(target_path)) = (backup_opt, report.config_path.as_ref()) {
             let _ = self
                 .core
                 .store
-                .record_hook_backup(agent, &env, target_path, &backup_path);
+                .record_hook_backup(agent, env, target_path, &backup_path);
         }
         Ok(report)
     }
@@ -421,14 +470,21 @@ impl TrackaEngine {
     }
 
     pub fn uninstall_agent_hooks(&self, agent: &AgentKind) -> Result<DetectReport, String> {
-        let env = EnvContext::current_native();
+        self.uninstall_agent_hooks_in_env(agent, &EnvContext::current_native())
+    }
+
+    pub fn uninstall_agent_hooks_in_env(
+        &self,
+        agent: &AgentKind,
+        env: &EnvContext,
+    ) -> Result<DetectReport, String> {
         let adapter = self
             .core
             .adapters
             .get(agent)
             .ok_or_else(|| format!("Adapter not registered for {}", agent.as_str()))?;
-        adapter.uninstall_hooks(&env).map_err(|e| e.to_string())?;
-        adapter.detect(&env).map_err(|e| e.to_string())
+        adapter.uninstall_hooks(env).map_err(|e| e.to_string())?;
+        adapter.detect(env).map_err(|e| e.to_string())
     }
 
     pub fn shutdown(&mut self) {
@@ -460,10 +516,16 @@ fn is_notifiable_session(s: &SessionRecord) -> bool {
     }
 }
 
-pub fn default_phase1_adapters() -> HashMap<AgentKind, Box<dyn AgentAdapter>> {
+pub fn default_adapters() -> HashMap<AgentKind, Box<dyn AgentAdapter>> {
     let mut map: HashMap<AgentKind, Box<dyn AgentAdapter>> = HashMap::new();
     map.insert(AgentKind::ClaudeCode, Box::new(ClaudeCodeAdapter::new()));
     map.insert(AgentKind::Antigravity, Box::new(AntigravityAdapter::new()));
     map.insert(AgentKind::Cursor, Box::new(CursorAdapter::new()));
+    map.insert(AgentKind::CodexCli, Box::new(CodexAdapter::new()));
+    map.insert(AgentKind::GeminiCli, Box::new(GeminiCliAdapter::new()));
     map
+}
+
+pub fn default_phase1_adapters() -> HashMap<AgentKind, Box<dyn AgentAdapter>> {
+    default_adapters()
 }

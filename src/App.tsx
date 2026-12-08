@@ -22,6 +22,7 @@ const EMPTY_COUNTS: SessionSummaryCounts = {
 const DEFAULT_SETTINGS: AppSettings = {
   dnd: false,
   notify_on_completed: true,
+  hide_pill_in_fullscreen: false,
   pill_x: null,
   pill_y: null,
 };

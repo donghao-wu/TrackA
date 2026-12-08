@@ -251,11 +251,24 @@ pub fn extract_agent_conclusion(raw_response: &str) -> Option<String> {
     Some(scrub_secrets(&truncate_chars(&collected.join(" "), 110)))
 }
 
-/// Normalizes workspace paths across Windows backslashes, trailing slashes, and WSL `/mnt/<drive>/...` mounts.
+/// Normalizes workspace paths across Windows backslashes, trailing slashes, UNC `\\wsl.localhost\<distro>\...`, and WSL `/mnt/<drive>/...` mounts.
 pub fn normalize_workspace_path(raw: &str) -> String {
     let mut s = raw.trim().replace('\\', "/");
     while s.len() > 3 && s.ends_with('/') {
         s.pop();
+    }
+    // Strip Windows extended path prefix `//?/`
+    if let Some(rest) = s.strip_prefix("//?/") {
+        s = rest.to_string();
+    }
+    // Normalize `//wsl.localhost/<distro>/home/user/proj` or `//wsl$/<distro>/home/user/proj` -> `/home/user/proj`
+    if let Some(rest) = s
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| s.strip_prefix("//wsl$/"))
+    {
+        if let Some(slash) = rest.find('/') {
+            s = rest[slash..].to_string();
+        }
     }
     // Convert WSL `/mnt/d/Coding/proj` -> `D:/Coding/proj`
     if s.starts_with("/mnt/") && s.len() >= 7 {

@@ -206,6 +206,21 @@ pub fn is_terminal_exe(exe_lower: &str) -> bool {
 /// OS native windowing, foreground hook, and multi-monitor safety abstraction.
 pub trait PlatformBridge: Send + Sync {
     fn configure_non_activating_pill(&self, raw_window_handle: usize) -> Result<(), PlatformError>;
+    fn show_non_activating_pill(
+        &self,
+        raw_window_handle: usize,
+        x: i32,
+        y: i32,
+    ) -> Result<(), PlatformError> {
+        let _ = (x, y);
+        self.configure_non_activating_pill(raw_window_handle)
+    }
+    fn hide_pill_window(&self, _raw_window_handle: usize) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    fn is_window_visible(&self, _raw_window_handle: usize) -> bool {
+        true
+    }
     fn get_foreground_window_info(&self) -> Option<ForegroundInfo>;
     fn start_foreground_watcher(&self, callback: ForegroundCallback) -> Result<(), PlatformError>;
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError>;

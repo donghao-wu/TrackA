@@ -2,8 +2,10 @@ use crate::cleaner::{
     extract_agent_conclusion, normalize_workspace_path, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
-    claude_settings_path, install_claude_hooks, is_claude_hooks_installed, uninstall_claude_hooks,
+    claude_settings_path, install_claude_hooks_for_env, is_claude_hooks_installed,
+    uninstall_claude_hooks,
 };
+use crate::wsl::resolve_home_for_env;
 use crate::{AdapterError, AgentAdapter, DetectReport, NormalizedEvent, TranscriptDelta};
 use serde_json::Value;
 use std::fs::File;
@@ -40,19 +42,16 @@ impl ClaudeCodeAdapter {
         }
     }
 
-    fn resolve_home(&self) -> Result<PathBuf, AdapterError> {
+    fn resolve_home(&self, env: &EnvContext) -> Result<PathBuf, AdapterError> {
         if let Some(ref h) = self.home_override {
             return Ok(h.clone());
         }
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                AdapterError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "HOME directory not resolved",
-                ))
-            })
+        resolve_home_for_env(env).ok_or_else(|| {
+            AdapterError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "HOME directory not resolved",
+            ))
+        })
     }
 
     fn resolve_backup_dir(&self) -> PathBuf {
@@ -127,7 +126,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 
     fn detect(&self, env: &EnvContext) -> Result<DetectReport, AdapterError> {
-        let home = self.resolve_home()?;
+        let home = self.resolve_home(env)?;
         let claude_dir = home.join(".claude");
         let cfg = claude_settings_path(&home);
         Ok(DetectReport {
@@ -141,15 +140,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
     fn install_hooks(
         &self,
-        _env: &EnvContext,
+        env: &EnvContext,
         hook_binary: &Path,
     ) -> Result<Option<PathBuf>, AdapterError> {
-        let home = self.resolve_home()?;
-        install_claude_hooks(&home, &self.resolve_backup_dir(), hook_binary)
+        let home = self.resolve_home(env)?;
+        install_claude_hooks_for_env(&home, &self.resolve_backup_dir(), hook_binary, env)
     }
 
-    fn uninstall_hooks(&self, _env: &EnvContext) -> Result<(), AdapterError> {
-        let home = self.resolve_home()?;
+    fn uninstall_hooks(&self, env: &EnvContext) -> Result<(), AdapterError> {
+        let home = self.resolve_home(env)?;
         uninstall_claude_hooks(&home)
     }
 

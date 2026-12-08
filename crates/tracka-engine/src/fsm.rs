@@ -1,9 +1,8 @@
 use crate::storage::{SessionStore, StorageError};
-use std::path::Path;
 use tracka_adapters::cleaner::{
     project_name_from_workspace, read_git_branch, sanitize_prompt_for_goal, scrub_secrets,
 };
-use tracka_adapters::{AgentAdapter, NormalizedEvent};
+use tracka_adapters::{resolve_host_readable_path, AgentAdapter, NormalizedEvent};
 use tracka_protocol::{
     AgentKind, ContextSnapshot, GoalSource, HostWindowRef, SessionFlags, SessionRecord,
     SessionStatus,
@@ -65,7 +64,10 @@ pub fn apply_normalized_event(
         }
         None => {
             let project_name = project_name_from_workspace(ev.workspace_path.as_deref());
-            let git_branch = ev.workspace_path.as_deref().and_then(read_git_branch);
+            let git_branch = ev.workspace_path.as_deref().and_then(|wp| {
+                let host_wp = resolve_host_readable_path(wp, &ev.environment);
+                read_git_branch(&host_wp.to_string_lossy())
+            });
             let deep_link_uri = match (&ev.agent, ev.workspace_path.as_deref()) {
                 (AgentKind::Cursor, Some(wp)) => Some(format!("cursor://file/{}", wp)),
                 _ => None,
@@ -128,10 +130,14 @@ pub fn apply_normalized_event(
             if rec.agent == AgentKind::Cursor {
                 rec.host_window.deep_link_uri = Some(format!("cursor://file/{}", wp));
             }
-            rec.git_branch = read_git_branch(&wp);
+            let host_wp = resolve_host_readable_path(&wp, &rec.environment);
+            rec.git_branch = read_git_branch(&host_wp.to_string_lossy());
             rec.workspace_path = Some(wp);
         } else if rec.git_branch.is_none() {
-            rec.git_branch = rec.workspace_path.as_deref().and_then(read_git_branch);
+            rec.git_branch = rec.workspace_path.as_deref().and_then(|existing_wp| {
+                let host_wp = resolve_host_readable_path(existing_wp, &rec.environment);
+                read_git_branch(&host_wp.to_string_lossy())
+            });
         }
     }
     if let Some(tp) = ev.transcript_path {
@@ -209,7 +215,8 @@ pub fn apply_normalized_event(
         Some(SessionStatus::Completed) | Some(SessionStatus::Error)
     ) {
         if let Some(ref tp) = rec.transcript_path {
-            if let Ok(delta) = adapter.parse_transcript_delta(Path::new(tp), rec.transcript_offset) {
+            let host_tp = resolve_host_readable_path(tp, &rec.environment);
+            if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
                 rec.transcript_offset = delta.new_offset;
                 if let Some(sum) = delta.summary_title {
                     if rec.context.goal_source != GoalSource::UserNote {

@@ -1,8 +1,10 @@
+use crate::wsl::windows_to_wsl_path;
 use crate::AdapterError;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracka_protocol::{is_event_safe_to_mount, now_epoch_ms, AgentKind};
+use toml_edit::{Array, DocumentMut, Item, Value as TomlValue};
+use tracka_protocol::{is_event_safe_to_mount, now_epoch_ms, AgentKind, EnvContext};
 
 pub const TRACKA_MARKER: &str = "tracka-hook";
 pub const ANTIGRAVITY_HOOK_KEY: &str = "tracka-observer";
@@ -38,16 +40,53 @@ pub const CURSOR_SAFE_EVENTS: &[&str] = &[
     "sessionEnd",
 ];
 
+/// Officially verified Gemini CLI observational lifecycle hooks (`BeforeTool` strictly forbidden!).
+pub const GEMINI_SAFE_EVENTS: &[(&str, &str)] = &[
+    ("BeforeAgent", "*"),
+    ("AfterAgent", "*"),
+    ("AfterTool", ".*"),
+    ("Notification", "*"),
+];
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Formats the hook shell command using forward slashes inside double quotes.
-/// Empirically verified on Windows 11: `"C:/.../tracka-hook.exe"` runs with exit 0
-/// in BOTH `cmd /c` AND Git Bash `bash -c` (whereas backslashes fail in Git Bash with exit 127).
+/// Formats the hook shell command for native or WSL2 environments.
+/// - Native Windows: `"C:/.../tracka-hook.exe"` (works in both `cmd /c` and Git Bash).
+/// - WSL2: `"/mnt/c/.../tracka-hook.exe" emit --agent ... --event ... --env wsl:<distro>` (zero-firewall WSL Interop).
+pub fn format_hook_command_for_env(
+    hook_binary: &Path,
+    agent: &AgentKind,
+    event: &str,
+    env: &EnvContext,
+) -> String {
+    match env {
+        EnvContext::Wsl { distro } => {
+            let bin_str = windows_to_wsl_path(hook_binary)
+                .unwrap_or_else(|| hook_binary.to_string_lossy().replace('\\', "/"));
+            format!(
+                "\"{}\" emit --agent {} --event {} --env wsl:{}",
+                bin_str,
+                agent.as_str(),
+                event,
+                distro
+            )
+        }
+        _ => {
+            let bin_str = hook_binary.to_string_lossy().replace('\\', "/");
+            format!(
+                "\"{}\" emit --agent {} --event {}",
+                bin_str,
+                agent.as_str(),
+                event
+            )
+        }
+    }
+}
+
 pub fn format_hook_command(hook_binary: &Path, agent: &AgentKind, event: &str) -> String {
-    let bin_str = hook_binary.to_string_lossy().replace('\\', "/");
-    format!("\"{}\" emit --agent {} --event {}", bin_str, agent.as_str(), event)
+    format_hook_command_for_env(hook_binary, agent, event, &EnvContext::current_native())
 }
 
 pub fn backup_existing_file(
@@ -134,6 +173,20 @@ pub fn install_claude_hooks(
     backup_dir: &Path,
     hook_binary: &Path,
 ) -> Result<Option<PathBuf>, AdapterError> {
+    install_claude_hooks_for_env(
+        home_dir,
+        backup_dir,
+        hook_binary,
+        &EnvContext::current_native(),
+    )
+}
+
+pub fn install_claude_hooks_for_env(
+    home_dir: &Path,
+    backup_dir: &Path,
+    hook_binary: &Path,
+    env: &EnvContext,
+) -> Result<Option<PathBuf>, AdapterError> {
     let path = claude_settings_path(home_dir);
     let backup = backup_existing_file(backup_dir, &AgentKind::ClaudeCode, &path)?;
     let mut root = read_json_object_or_empty(&path)?;
@@ -163,7 +216,7 @@ pub fn install_claude_hooks(
             "hooks": [
                 {
                     "type": "command",
-                    "command": format_hook_command(hook_binary, &AgentKind::ClaudeCode, event)
+                    "command": format_hook_command_for_env(hook_binary, &AgentKind::ClaudeCode, event, env)
                 }
             ]
         }));
@@ -356,6 +409,267 @@ pub fn uninstall_cursor_hooks(home_dir: &Path) -> Result<(), AdapterError> {
     Ok(())
 }
 
+// ---------------- Codex CLI (`~/.codex/config.toml`) ----------------
+
+pub fn codex_config_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(".codex").join("config.toml")
+}
+
+fn read_toml_array_strings(item: &Item) -> Option<Vec<String>> {
+    let arr = item.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr.iter() {
+        out.push(v.as_str()?.to_string());
+    }
+    Some(out)
+}
+
+fn extract_chain_path_from_notify(argv: &[String]) -> Option<PathBuf> {
+    for pair in argv.windows(2) {
+        if pair[0] == "--chain" && !pair[1].trim().is_empty() {
+            return Some(PathBuf::from(&pair[1]));
+        }
+    }
+    None
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), AdapterError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension("tracka.tmp");
+    fs::write(&tmp_path, content.as_bytes())?;
+    if path.exists() && cfg!(windows) {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn stable_path_tag(path: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+pub fn is_codex_hooks_installed(home_dir: &Path) -> bool {
+    let path = codex_config_path(home_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(doc) = raw.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("notify")
+        .and_then(read_toml_array_strings)
+        .map(|argv| argv.iter().any(|s| s.contains(TRACKA_MARKER)))
+        .unwrap_or(false)
+}
+
+/// Losslessly injects TrackA into top-level `notify = [...]` inside `~/.codex/config.toml`
+/// using `toml_edit`, preserving 100% of user comments, formatting, and `[table]` sections.
+/// If a non-TrackA `notify` command already exists (e.g., Codex Desktop `codex-computer-use.exe`),
+/// saves it into a chain JSON file and forwards through `--chain` so zero existing functionality breaks!
+pub fn install_codex_hooks_for_env(
+    home_dir: &Path,
+    backup_dir: &Path,
+    hook_binary: &Path,
+    env: &EnvContext,
+) -> Result<Option<PathBuf>, AdapterError> {
+    let path = codex_config_path(home_dir);
+    let backup = backup_existing_file(backup_dir, &AgentKind::CodexCli, &path)?;
+
+    let existing_raw = if path.exists() {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let mut doc = existing_raw
+        .parse::<DocumentMut>()
+        .map_err(|e| AdapterError::Parse(format!("Invalid Codex config.toml: {}", e)))?;
+
+    let mut existing_chain_file: Option<PathBuf> = None;
+    if let Some(existing_argv) = doc.get("notify").and_then(read_toml_array_strings) {
+        let already_tracka = existing_argv.iter().any(|s| s.contains(TRACKA_MARKER));
+        if already_tracka {
+            existing_chain_file = extract_chain_path_from_notify(&existing_argv);
+        } else if !existing_argv.is_empty() {
+            fs::create_dir_all(backup_dir)?;
+            let chain_path = backup_dir.join(format!(
+                "codex_notify_chain_{:016x}.json",
+                stable_path_tag(&path)
+            ));
+            let serialized = serde_json::to_string_pretty(&existing_argv)
+                .map_err(|e| AdapterError::Parse(e.to_string()))?;
+            fs::write(&chain_path, serialized)?;
+            existing_chain_file = Some(chain_path);
+        }
+    }
+
+    let bin_arg = match env {
+        EnvContext::Wsl { .. } => windows_to_wsl_path(hook_binary)
+            .unwrap_or_else(|| hook_binary.to_string_lossy().replace('\\', "/")),
+        _ => hook_binary.to_string_lossy().replace('\\', "/"),
+    };
+
+    let mut notify_arr = Array::new();
+    notify_arr.push(bin_arg);
+    notify_arr.push("emit");
+    notify_arr.push("--agent");
+    notify_arr.push(AgentKind::CodexCli.as_str());
+    notify_arr.push("--event");
+    notify_arr.push("notify");
+    if let EnvContext::Wsl { distro } = env {
+        notify_arr.push("--env");
+        notify_arr.push(format!("wsl:{}", distro));
+    }
+    if let Some(ref chain_path) = existing_chain_file {
+        notify_arr.push("--chain");
+        notify_arr.push(chain_path.to_string_lossy().replace('\\', "/"));
+    }
+
+    // Mutate `doc` in-place so `toml_edit` preserves 100% of Key prefix/suffix comments!
+    // In `toml_edit`, root scalar/array items are always serialized BEFORE `[table]` headers.
+    if let Some(existing_item) = doc.get_mut("notify") {
+        let mut new_val = TomlValue::Array(notify_arr);
+        if let Some(old_val) = existing_item.as_value() {
+            *new_val.decor_mut() = old_val.decor().clone();
+        }
+        *existing_item = Item::Value(new_val);
+    } else {
+        doc.insert("notify", Item::Value(TomlValue::Array(notify_arr)));
+    }
+    write_text_atomic(&path, &doc.to_string())?;
+    Ok(backup)
+}
+
+pub fn uninstall_codex_hooks(home_dir: &Path) -> Result<(), AdapterError> {
+    let path = codex_config_path(home_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&path)?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| AdapterError::Parse(format!("Invalid Codex config.toml: {}", e)))?;
+
+    let Some(argv) = doc.get("notify").and_then(read_toml_array_strings) else {
+        return Ok(());
+    };
+    if !argv.iter().any(|s| s.contains(TRACKA_MARKER)) {
+        return Ok(());
+    }
+
+    if let Some(chain_path) = extract_chain_path_from_notify(&argv) {
+        if let Ok(chain_raw) = fs::read_to_string(&chain_path) {
+            if let Ok(orig_argv) = serde_json::from_str::<Vec<String>>(&chain_raw) {
+                let mut restored = Array::new();
+                for s in orig_argv {
+                    restored.push(s);
+                }
+                doc["notify"] = Item::Value(TomlValue::Array(restored));
+                let _ = fs::remove_file(&chain_path);
+                write_text_atomic(&path, &doc.to_string())?;
+                return Ok(());
+            }
+        }
+    }
+
+    doc.remove("notify");
+    write_text_atomic(&path, &doc.to_string())?;
+    Ok(())
+}
+
+// ---------------- Gemini CLI (`~/.gemini/settings.json`) ----------------
+
+pub fn gemini_settings_path(home_dir: &Path) -> PathBuf {
+    home_dir.join(".gemini").join("settings.json")
+}
+
+pub fn is_gemini_hooks_installed(home_dir: &Path) -> bool {
+    let path = gemini_settings_path(home_dir);
+    let Ok(root) = read_json_object_or_empty(&path) else {
+        return false;
+    };
+    root.get("hooks")
+        .map(value_contains_tracka_marker)
+        .unwrap_or(false)
+}
+
+pub fn install_gemini_hooks_for_env(
+    home_dir: &Path,
+    backup_dir: &Path,
+    hook_binary: &Path,
+    env: &EnvContext,
+) -> Result<Option<PathBuf>, AdapterError> {
+    let path = gemini_settings_path(home_dir);
+    let backup = backup_existing_file(backup_dir, &AgentKind::GeminiCli, &path)?;
+    let mut root = read_json_object_or_empty(&path)?;
+
+    let hooks_entry = root
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_entry
+        .as_object_mut()
+        .ok_or_else(|| AdapterError::Parse("`hooks` in Gemini settings.json is not an object".into()))?;
+
+    for &(event, matcher) in GEMINI_SAFE_EVENTS {
+        if !is_event_safe_to_mount(&AgentKind::GeminiCli, event) {
+            return Err(AdapterError::UnsafeHookEvent(format!("gemini_cli:{}", event)));
+        }
+        let arr_val = hooks_obj
+            .entry(event.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let arr = arr_val
+            .as_array_mut()
+            .ok_or_else(|| AdapterError::Parse(format!("Gemini event {} is not an array", event)))?;
+
+        arr.retain(|item| !value_contains_tracka_marker(item));
+        arr.push(json!({
+            "matcher": matcher,
+            "hooks": [
+                {
+                    "name": format!("tracka-{}", event.to_ascii_lowercase()),
+                    "type": "command",
+                    "command": format_hook_command_for_env(hook_binary, &AgentKind::GeminiCli, event, env),
+                    "timeout": 5000
+                }
+            ]
+        }));
+    }
+
+    debug_assert!(!hooks_obj.contains_key("BeforeTool"));
+    write_json_pretty_atomic(&path, &root)?;
+    Ok(backup)
+}
+
+pub fn uninstall_gemini_hooks(home_dir: &Path) -> Result<(), AdapterError> {
+    let path = gemini_settings_path(home_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut root = read_json_object_or_empty(&path)?;
+    if let Some(Value::Object(hooks_obj)) = root.get_mut("hooks") {
+        let keys: Vec<String> = hooks_obj.keys().cloned().collect();
+        for key in keys {
+            if let Some(Value::Array(arr)) = hooks_obj.get_mut(&key) {
+                arr.retain(|item| !value_contains_tracka_marker(item));
+                if arr.is_empty() {
+                    hooks_obj.remove(&key);
+                }
+            }
+        }
+        if hooks_obj.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    write_json_pretty_atomic(&path, &root)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,6 +789,136 @@ mod tests {
         uninstall_cursor_hooks(&home).unwrap();
         let restored: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(restored, original);
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_toml_preserves_comments_places_notify_before_tables_and_chains_existing_notify() {
+        let home = temp_home("codex");
+        let backup_dir = home.join("backups");
+        let cfg_path = codex_config_path(&home);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+
+        let original_toml = r#"# User top comment must survive!
+model = "gpt-5.3-codex"
+# Existing Codex Desktop notify hook must be chained and restored on uninstall
+notify = [ "C:\\Program Files\\Codex\\codex-computer-use.exe", "turn-ended" ]
+
+[plugins."github@openai-curated"]
+# Plugin comment must survive!
+enabled = true
+
+[windows]
+sandbox = "unelevated"
+"#;
+        fs::write(&cfg_path, original_toml).unwrap();
+
+        let hook_exe = PathBuf::from(r"C:\Users\wudon\.tracka\bin\tracka-hook.exe");
+        let bak = install_codex_hooks_for_env(
+            &home,
+            &backup_dir,
+            &hook_exe,
+            &EnvContext::WindowsNative,
+        )
+        .unwrap();
+        assert!(bak.is_some());
+        assert!(is_codex_hooks_installed(&home));
+
+        let after_install = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_install.contains("# User top comment must survive!"));
+        assert!(after_install.contains("# Plugin comment must survive!"));
+        assert!(after_install.contains("tracka-hook.exe"));
+        assert!(after_install.contains("--chain"));
+        let notify_pos = after_install.find("notify =").unwrap();
+        let table_pos = after_install.find("[plugins.").unwrap();
+        assert!(notify_pos < table_pos, "notify MUST appear before first [table]!");
+
+        install_codex_hooks_for_env(&home, &backup_dir, &hook_exe, &EnvContext::WindowsNative)
+            .unwrap();
+        assert!(fs::read_to_string(&cfg_path).unwrap().contains("--chain"));
+
+        uninstall_codex_hooks(&home).unwrap();
+        assert!(!is_codex_hooks_installed(&home));
+        let restored = fs::read_to_string(&cfg_path).unwrap();
+        assert!(restored.contains("# User top comment must survive!"));
+        assert!(restored.contains("# Plugin comment must survive!"));
+        assert!(restored.contains("codex-computer-use.exe"));
+        assert!(restored.contains("turn-ended"));
+        assert!(!restored.contains("tracka-hook"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn codex_toml_fresh_notify_inserts_before_first_table_and_removes_cleanly() {
+        let home = temp_home("codex-fresh");
+        let backup_dir = home.join("backups");
+        let cfg_path = codex_config_path(&home);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+
+        let original_toml = "# Top comment\nmodel = \"o3\"\n\n[tui]\nnotifications = true\n";
+        fs::write(&cfg_path, original_toml).unwrap();
+
+        let hook_exe = PathBuf::from(r"C:\Users\wudon\.tracka\bin\tracka-hook.exe");
+        let wsl_env = EnvContext::Wsl {
+            distro: "Ubuntu".to_string(),
+        };
+        install_codex_hooks_for_env(&home, &backup_dir, &hook_exe, &wsl_env).unwrap();
+
+        let after_install = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_install.contains("/mnt/c/Users/wudon/.tracka/bin/tracka-hook.exe"));
+        assert!(after_install.contains("wsl:Ubuntu"));
+        let notify_pos = after_install.find("notify =").unwrap();
+        let tui_pos = after_install.find("[tui]").unwrap();
+        assert!(notify_pos < tui_pos, "fresh notify MUST appear before [tui]!");
+
+        uninstall_codex_hooks(&home).unwrap();
+        let restored = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!restored.contains("notify ="));
+        assert!(restored.contains("# Top comment"));
+        assert!(restored.contains("notifications = true"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn gemini_cli_install_never_mounts_before_tool_and_preserves_user_settings() {
+        let home = temp_home("gemini");
+        let backup_dir = home.join("backups");
+        let cfg_path = gemini_settings_path(&home);
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+
+        let original = json!({
+            "theme": "Default",
+            "hooks": {
+                "AfterAgent": [
+                    {
+                        "matcher": "*",
+                        "hooks": [{ "name": "user-custom", "type": "command", "command": "./my-notify.sh" }]
+                    }
+                ]
+            }
+        });
+        fs::write(&cfg_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+
+        let hook_exe = PathBuf::from(r"C:\Users\wudon\.tracka\bin\tracka-hook.exe");
+        install_gemini_hooks_for_env(&home, &backup_dir, &hook_exe, &EnvContext::WindowsNative)
+            .unwrap();
+        assert!(is_gemini_hooks_installed(&home));
+
+        let installed: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(installed["theme"], "Default");
+        assert!(installed["hooks"]["BeforeTool"].is_null());
+        assert_eq!(installed["hooks"]["AfterAgent"].as_array().unwrap().len(), 2);
+        assert!(installed["hooks"]["Notification"].is_array());
+
+        uninstall_gemini_hooks(&home).unwrap();
+        assert!(!is_gemini_hooks_installed(&home));
+        let restored: Value =
+            serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(restored, original);
 
         let _ = fs::remove_dir_all(&home);

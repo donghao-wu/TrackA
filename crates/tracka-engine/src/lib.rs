@@ -5,7 +5,8 @@ pub mod storage;
 pub mod watchdog;
 
 pub use engine::{
-    default_phase1_adapters, AppSettings, EngineConfig, StatusTransitionEvent, TrackaEngine,
+    default_adapters, default_phase1_adapters, AppSettings, EngineConfig, StatusTransitionEvent,
+    TrackaEngine,
 };
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 pub use storage::{HookBackupRecord, SessionStore, StorageError};

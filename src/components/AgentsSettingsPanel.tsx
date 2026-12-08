@@ -9,6 +9,17 @@ import {
   type IngestStatsSnapshot,
 } from "../types";
 
+function envParam(env: DetectReport["environment"]): string | null {
+  if (env.type === "wsl" && env.distro) {
+    return `wsl:${env.distro}`;
+  }
+  return null;
+}
+
+function reportRowKey(rep: DetectReport): string {
+  return `${agentKey(rep.agent)}@${envParam(rep.environment) ?? "native"}`;
+}
+
 export function AgentsSettingsPanel({
   stats,
   settings,
@@ -20,7 +31,7 @@ export function AgentsSettingsPanel({
 }) {
   const [agents, setAgents] = useState<DetectReport[]>([]);
   const [backups, setBackups] = useState<HookBackupRecord[]>([]);
-  const [busyAgent, setBusyAgent] = useState<string | null>(null);
+  const [busyRow, setBusyRow] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = async () => {
@@ -38,21 +49,32 @@ export function AgentsSettingsPanel({
 
   const handleToggleAgent = async (rep: DetectReport) => {
     const key = agentKey(rep.agent);
-    setBusyAgent(key);
+    const env = envParam(rep.environment);
+    const rowId = reportRowKey(rep);
+    const envTag = env ? ` [${env.toUpperCase()}]` : "";
+    setBusyRow(rowId);
     setNotice(null);
     try {
       if (rep.hooks_configured) {
-        await invoke<DetectReport>("cmd_uninstall_agent_hooks", { agent: key });
-        setNotice(`已无痕卸载 ${formatAgentLabel(rep.agent)} Hooks`);
+        await invoke<DetectReport>("cmd_uninstall_agent_hooks", {
+          agent: key,
+          env,
+        });
+        setNotice(`已无痕卸载 ${formatAgentLabel(rep.agent)}${envTag} Hooks`);
       } else {
-        await invoke<DetectReport>("cmd_install_agent_hooks", { agent: key });
-        setNotice(`已无损接入 ${formatAgentLabel(rep.agent)} Hooks（原配置已备份）`);
+        await invoke<DetectReport>("cmd_install_agent_hooks", {
+          agent: key,
+          env,
+        });
+        setNotice(
+          `已无损接入 ${formatAgentLabel(rep.agent)}${envTag} Hooks（原配置已备份）`,
+        );
       }
       await refresh();
     } catch (err) {
       setNotice(`操作失败: ${String(err)}`);
     } finally {
-      setBusyAgent(null);
+      setBusyRow(null);
     }
   };
 
@@ -64,9 +86,67 @@ export function AgentsSettingsPanel({
     onSettingsChange(saved);
   };
 
+  const nativeAgents = agents.filter((a) => a.environment.type !== "wsl");
+  const wslAgents = agents.filter((a) => a.environment.type === "wsl");
+
+  const renderAgentRow = (rep: DetectReport) => {
+    const rowId = reportRowKey(rep);
+    const busy = busyRow === rowId;
+    const isWsl = rep.environment.type === "wsl";
+    return (
+      <div
+        key={rowId}
+        className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-2"
+      >
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold text-slate-100">
+              {formatAgentLabel(rep.agent)}
+            </span>
+            {isWsl && (
+              <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9px] text-indigo-300">
+                WSL:{rep.environment.distro || "Linux"}
+              </span>
+            )}
+            <span
+              className={`rounded px-1.5 py-0.5 text-[9px] ${
+                rep.installed
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : "bg-slate-700/60 text-slate-400"
+              }`}
+            >
+              {rep.installed ? "已检测到" : "未检测到目录"}
+            </span>
+          </div>
+          {rep.config_path && (
+            <p
+              className="mt-0.5 truncate font-mono text-[10px] text-slate-500"
+              title={rep.config_path}
+            >
+              {rep.config_path}
+            </p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void handleToggleAgent(rep)}
+          className={`shrink-0 cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+            rep.hooks_configured
+              ? "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+              : "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+          }`}
+        >
+          {busy ? "处理中..." : rep.hooks_configured ? "无痕卸载" : "一键接入"}
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-3 text-xs">
-      {/* One-Click Agent Hooks */}
+      {/* One-Click Native Agent Hooks (All 5 Core Agents) */}
       <section className="rounded-xl border border-slate-800 bg-slate-800/40 p-3">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-slate-200">
@@ -88,65 +168,26 @@ export function AgentsSettingsPanel({
         )}
 
         <div className="mt-2.5 space-y-2">
-          {agents.map((rep) => {
-            const key = agentKey(rep.agent);
-            const busy = busyAgent === key;
-            return (
-              <div
-                key={key}
-                className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-2.5 py-2"
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-semibold text-slate-100">
-                      {formatAgentLabel(rep.agent)}
-                    </span>
-                    <span
-                      className={`rounded px-1.5 py-0.5 text-[9px] ${
-                        rep.installed
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-slate-700/60 text-slate-400"
-                      }`}
-                    >
-                      {rep.installed ? "已检测到" : "未检测到目录"}
-                    </span>
-                  </div>
-                  {rep.config_path && (
-                    <p
-                      className="mt-0.5 truncate font-mono text-[10px] text-slate-500"
-                      title={rep.config_path}
-                    >
-                      {rep.config_path}
-                    </p>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleToggleAgent(rep)}
-                  className={`shrink-0 cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
-                    rep.hooks_configured
-                      ? "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
-                      : "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
-                  }`}
-                >
-                  {busy
-                    ? "处理中..."
-                    : rep.hooks_configured
-                      ? "无痕卸载"
-                      : "一键接入"}
-                </button>
-              </div>
-            );
-          })}
-
-          <div className="rounded-lg border border-dashed border-slate-800 px-2.5 py-2 text-[10px] text-slate-500">
-            Phase 3 即将补齐：Codex CLI (`.codex/config.toml`) · Gemini CLI ·
-            WSL2 Ubuntu 跨子系统一键接入
-          </div>
+          {nativeAgents.map(renderAgentRow)}
         </div>
       </section>
+
+      {/* Cross-Subsystem WSL2 Agents */}
+      {wslAgents.length > 0 && (
+        <section className="rounded-xl border border-indigo-500/25 bg-indigo-950/15 p-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-indigo-200">
+              WSL2 跨子系统一键接入
+            </h2>
+            <span className="text-[10px] text-indigo-300/70">
+              WSL Interop 直连零防火墙
+            </span>
+          </div>
+          <div className="mt-2.5 space-y-2">
+            {wslAgents.map(renderAgentRow)}
+          </div>
+        </section>
+      )}
 
       {/* Notification & Focus Settings */}
       <section className="space-y-2 rounded-xl border border-slate-800 bg-slate-800/40 p-3">
@@ -181,6 +222,23 @@ export function AgentsSettingsPanel({
             checked={settings.notify_on_completed}
             onChange={(e) =>
               void updateSetting({ notify_on_completed: e.target.checked })
+            }
+            className="h-4 w-4 accent-emerald-400"
+          />
+        </label>
+
+        <label className="flex cursor-pointer items-center justify-between border-t border-slate-800/80 pt-2">
+          <div>
+            <div className="font-medium text-slate-200">全屏视频/游戏时自动隐藏胶囊</div>
+            <div className="text-[10px] text-slate-500">
+              默认关闭：胶囊以无焦点置顶方式浮于视频角落提醒且不弹出任务栏
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={settings.hide_pill_in_fullscreen}
+            onChange={(e) =>
+              void updateSetting({ hide_pill_in_fullscreen: e.target.checked })
             }
             className="h-4 w-4 accent-emerald-400"
           />

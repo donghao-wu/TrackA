@@ -9,6 +9,7 @@ use std::thread;
 use tracka_protocol::HostWindowRef;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
@@ -21,15 +22,18 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
@@ -40,9 +44,40 @@ pub struct Win32PlatformBridge;
 
 static FOREGROUND_LISTENERS: OnceLock<Mutex<Vec<ForegroundCallback>>> = OnceLock::new();
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool)>> = OnceLock::new();
 
 fn listeners_vec() -> &'static Mutex<Vec<ForegroundCallback>> {
     FOREGROUND_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn last_watched_state() -> &'static Mutex<(usize, bool)> {
+    LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false)))
+}
+
+fn dispatch_foreground_info(hwnd: HWND, force_if_same_hwnd: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Some(info) = query_window_info(hwnd) else {
+        return;
+    };
+    if info.process_id == std::process::id() {
+        return;
+    }
+    let state_pair = (info.hwnd, info.is_fullscreen);
+    if let Ok(mut last) = last_watched_state().lock() {
+        if !force_if_same_hwnd && *last == state_pair {
+            return;
+        }
+        *last = state_pair;
+    }
+    let cbs: Vec<ForegroundCallback> = listeners_vec()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    for cb in cbs {
+        cb(info.clone());
+    }
 }
 
 unsafe extern "system" fn foreground_event_proc(
@@ -54,18 +89,7 @@ unsafe extern "system" fn foreground_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    if let Some(info) = query_window_info(hwnd) {
-        let cbs: Vec<ForegroundCallback> = listeners_vec()
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        for cb in cbs {
-            cb(info.clone());
-        }
-    }
+    dispatch_foreground_info(hwnd, true);
 }
 
 fn query_exe_name_for_pid(pid: u32) -> String {
@@ -118,6 +142,13 @@ fn query_window_class(hwnd: HWND) -> String {
 
 fn is_window_fullscreen(hwnd: HWND) -> bool {
     unsafe {
+        // 1) Official Windows Shell state for exclusive D3D fullscreen games & presentations
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
+        }
+
         let class = query_window_class(hwnd);
         if matches!(
             class.as_str(),
@@ -129,14 +160,24 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
         ) {
             return false;
         }
-        // Maximized desktop apps (IDEs, browsers, terminals) on secondary monitors without
-        // a taskbar or with auto-hide taskbar cover rcMonitor — never treat them as fullscreen!
+        // Maximized desktop apps (IDEs, browsers, terminals) have `WS_CAPTION` + `IsZoomed == true`
+        // — never misclassify them as fullscreen even on secondary/auto-hide monitors!
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        if IsZoomed(hwnd).as_bool() && (style & (WS_CAPTION.0 as isize)) != 0 {
+        let has_caption = (style & (WS_CAPTION.0 as isize)) != 0;
+        if IsZoomed(hwnd).as_bool() && has_caption {
             return false;
         }
+
+        // Prefer DWM extended frame bounds (excludes invisible Windows 11 drop-shadow borders)
         let mut wrect = RECT::default();
-        if GetWindowRect(hwnd, &mut wrect).is_err() {
+        let got_dwm = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut wrect as *mut RECT as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_dwm && GetWindowRect(hwnd, &mut wrect).is_err() {
             return false;
         }
         if (wrect.right - wrect.left) < 640 || (wrect.bottom - wrect.top) < 480 {
@@ -151,12 +192,14 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
             return false;
         }
         let m = mi.rcMonitor;
-        // True borderless / exclusive fullscreen covers the monitor without maximized invisible borders
-        wrect.left <= m.left
+        let covers_monitor = wrect.left <= m.left
             && wrect.top <= m.top
             && wrect.right >= m.right
-            && wrect.bottom >= m.bottom
-            && (style & (WS_CAPTION.0 as isize)) == 0
+            && wrect.bottom >= m.bottom;
+
+        // Browser HTML5 video fullscreen / F11 / video players / borderless fullscreen games:
+        // cover the full `rcMonitor` (including taskbar area) AND strip `WS_CAPTION` (or are not zoomed).
+        covers_monitor && (!has_caption || !IsZoomed(hwnd).as_bool())
     }
 }
 
@@ -332,19 +375,74 @@ impl PlatformBridge for Win32PlatformBridge {
             let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let new_style = (cur_style & !(WS_EX_APPWINDOW.0 as isize))
                 | (WS_EX_NOACTIVATE.0 as isize)
-                | (WS_EX_TOOLWINDOW.0 as isize);
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_TOPMOST.0 as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                Some(HWND_TOPMOST),
                 0,
                 0,
                 0,
                 0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
         Ok(())
+    }
+
+    fn show_non_activating_pill(
+        &self,
+        raw_window_handle: usize,
+        x: i32,
+        y: i32,
+    ) -> Result<(), PlatformError> {
+        if raw_window_handle == 0 {
+            return Err(PlatformError::WindowOp("null HWND".to_string()));
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_style = (cur_style & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_NOACTIVATE.0 as isize)
+                | (WS_EX_TOOLWINDOW.0 as isize)
+                | (WS_EX_TOPMOST.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            // Strictly use SW_SHOWNOACTIVATE (never Tauri's SW_SHOW) so fullscreen videos
+            // never lose foreground focus and Windows Explorer never pops up the taskbar!
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Ok(())
+    }
+
+    fn hide_pill_window(&self, raw_window_handle: usize) -> Result<(), PlatformError> {
+        if raw_window_handle == 0 {
+            return Ok(());
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        Ok(())
+    }
+
+    fn is_window_visible(&self, raw_window_handle: usize) -> bool {
+        if raw_window_handle == 0 {
+            return false;
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            IsWindowVisible(hwnd).as_bool()
+        }
     }
 
     fn get_foreground_window_info(&self) -> Option<ForegroundInfo> {
@@ -374,8 +472,17 @@ impl PlatformBridge for Win32PlatformBridge {
                     if hook.is_invalid() {
                         return;
                     }
+                    // Also poll foreground fullscreen state every 600ms via Win32 WM_TIMER so
+                    // same-window HTML5 video / F11 fullscreen transitions (where HWND doesn't change
+                    // and EVENT_SYSTEM_FOREGROUND never fires) still auto-hide the pill immediately!
+                    let _ = SetTimer(None, 0, 600, None);
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        if msg.message == WM_TIMER {
+                            let fg = GetForegroundWindow();
+                            dispatch_foreground_info(fg, false);
+                        }
+                    }
                 });
         });
         Ok(())
@@ -439,6 +546,15 @@ impl PlatformBridge for Win32PlatformBridge {
             if let Some(win) = windows.iter().find(|w| w.exe_lower == *host) {
                 activate_hwnd(win.hwnd);
                 return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+            }
+            if crate::is_terminal_exe(host) {
+                if let Some(win) = windows
+                    .iter()
+                    .find(|w| crate::is_terminal_exe(&w.exe_lower))
+                {
+                    activate_hwnd(win.hwnd);
+                    return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+                }
             }
         }
 
