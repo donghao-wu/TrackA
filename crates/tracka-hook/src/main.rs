@@ -21,6 +21,68 @@ struct CliArgs {
     parent_pid: Option<u32>,
 }
 
+/// Ultra-fast (~2 microseconds) parent PID lookup without enumerating system processes.
+/// Full ancestor tree (`agent_pid`, `host_app`) is resolved asynchronously in `tracka-engine`
+/// AFTER `202 Accepted` so synchronous hook execution stays under ~10ms.
+#[cfg(windows)]
+fn fast_parent_pid() -> Option<u32> {
+    use std::mem;
+
+    type Handle = *mut core::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: isize,
+        peb_base_address: usize,
+        affinity_mask: usize,
+        base_priority: isize,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: Handle,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut pbi: ProcessBasicInformation = mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let status = NtQueryInformationProcess(
+            GetCurrentProcess(),
+            0, // ProcessBasicInformation
+            &mut pbi as *mut _ as *mut core::ffi::c_void,
+            mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        );
+        if status == 0 && pbi.inherited_from_unique_process_id > 0 {
+            Some(pbi.inherited_from_unique_process_id as u32)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn fast_parent_pid() -> Option<u32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat[rparen + 1..].split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
 fn parse_args() -> Option<CliArgs> {
     let mut args = env::args().skip(1);
     let subcmd = args.next()?;
@@ -82,7 +144,6 @@ fn read_stdin_payload() -> (serde_json::Value, bool) {
         buf.truncate(MAX_STDIN_BYTES);
     }
 
-    // Trim whitespace-only payloads safely.
     if buf.iter().all(|b| b.is_ascii_whitespace()) {
         return (serde_json::Value::Null, false);
     }
@@ -130,7 +191,6 @@ fn best_effort_send(envelope: &RawHookEnvelope) {
     if stream.write_all(&packet).is_ok() {
         let _ = stream.flush();
         let _ = stream.shutdown(Shutdown::Write);
-        // Drain first status bytes so Windows loopback never drops unread data with TCP RST.
         let mut ack = [0u8; 32];
         let _ = stream.read(&mut ack);
     }
@@ -145,7 +205,6 @@ fn emit_contract_stdout(contract: &[u8]) {
 }
 
 fn main() -> ExitCode {
-    // Hard panic barrier: suppress default panic hook stderr noise to guarantee zero stderr pollution.
     panic::set_hook(Box::new(|_| {}));
 
     let outcome = panic::catch_unwind(|| {
@@ -153,6 +212,8 @@ fn main() -> ExitCode {
             return;
         };
 
+        let self_pid = std::process::id();
+        let ppid = cli.parent_pid.or_else(fast_parent_pid);
         let contract = hook_stdout_contract(&cli.agent, &cli.event);
         let (stdin_json, stdin_truncated) = read_stdin_payload();
         let cwd = env::current_dir()
@@ -164,8 +225,10 @@ fn main() -> ExitCode {
             raw_event_name: cli.event,
             environment: cli.env_ctx,
             cwd,
-            client_pid: std::process::id(),
-            parent_pid: cli.parent_pid,
+            client_pid: self_pid,
+            parent_pid: ppid,
+            agent_pid: None,
+            host_app: None,
             captured_at_ms: now_epoch_ms(),
             stdin_truncated,
             stdin_json,
@@ -176,7 +239,6 @@ fn main() -> ExitCode {
     });
 
     if outcome.is_err() {
-        // Even on an impossible panic, attempt safe fallback stdout based on raw argv if present.
         let raw_args: Vec<String> = env::args().collect();
         let mut agent = AgentKind::Custom("unknown".to_string());
         let mut event = String::new();

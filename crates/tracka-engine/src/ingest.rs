@@ -400,6 +400,8 @@ mod tests {
             cwd: Some("D:/Coding/TrackA".to_string()),
             client_pid: 42,
             parent_pid: None,
+            agent_pid: Some(4200),
+            host_app: Some("WindowsTerminal.exe".to_string()),
             captured_at_ms: now_epoch_ms(),
             stdin_truncated: false,
             stdin_json: serde_json::json!({"tool_name": "Bash"}),

@@ -1,7 +1,19 @@
+pub mod antigravity;
+pub mod claude;
+pub mod cleaner;
+pub mod cursor;
+pub mod installer;
+
+pub use antigravity::AntigravityAdapter;
+pub use claude::ClaudeCodeAdapter;
+pub use cursor::CursorAdapter;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracka_protocol::{AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus};
+use tracka_protocol::{
+    AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
+};
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -23,17 +35,13 @@ pub struct DetectReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StepItem {
-    pub title: String,
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedEvent {
     pub session_key: String,
     pub parent_session_key: Option<String>,
     pub agent: AgentKind,
     pub environment: EnvContext,
+    pub agent_pid: Option<u32>,
+    pub host_app: Option<String>,
     pub workspace_path: Option<String>,
     pub transcript_path: Option<String>,
     pub model_name: Option<String>,
@@ -41,12 +49,17 @@ pub struct NormalizedEvent {
     pub approval_confidence: Option<ApprovalConfidence>,
     pub status_reason: Option<String>,
     pub prompt_text: Option<String>,
+    pub native_summary_title: Option<String>,
     pub current_focus: Option<String>,
     pub steps_update: Option<Vec<StepItem>>,
     pub modified_file: Option<String>,
     pub tool_summary: Option<String>,
+    pub increment_tool_count: bool,
     pub agent_conclusion: Option<String>,
-    pub is_subagent_event: bool,
+    pub subagent_delta: i32,
+    pub is_subagent_only: bool,
+    pub is_session_end: bool,
+    pub is_new_turn: bool,
     pub timestamp_ms: i64,
 }
 
@@ -58,7 +71,6 @@ pub struct TranscriptDelta {
     pub last_agent_conclusion: Option<String>,
 }
 
-/// Core adapter interface implemented by each supported AI coding agent in Phase 1 & Phase 3.
 pub trait AgentAdapter: Send + Sync {
     fn kind(&self) -> AgentKind;
     fn detect(&self, env: &EnvContext) -> Result<DetectReport, AdapterError>;

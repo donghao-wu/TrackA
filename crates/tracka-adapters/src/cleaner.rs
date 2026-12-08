@@ -1,0 +1,377 @@
+use regex::Regex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+struct ScrubberRegexes {
+    sk_token: Regex,
+    gh_token: Regex,
+    google_key: Regex,
+    aws_key: Regex,
+    bearer_or_kv: Regex,
+    url_creds: Regex,
+}
+
+fn regexes() -> &'static ScrubberRegexes {
+    static INSTANCE: OnceLock<ScrubberRegexes> = OnceLock::new();
+    INSTANCE.get_or_init(|| ScrubberRegexes {
+        sk_token: Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
+        gh_token: Regex::new(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")
+            .unwrap(),
+        google_key: Regex::new(r"\bAIza[0-9A-Za-z_-]{30,}\b").unwrap(),
+        aws_key: Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+        bearer_or_kv: Regex::new(
+            r"(?i)\b(Bearer\s+|(?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)[A-Za-z0-9._\-]{14,}",
+        )
+        .unwrap(),
+        url_creds: Regex::new(r"https?://[^/\s:@]+:[^/\s@]+@").unwrap(),
+    })
+}
+
+/// Scrubs common API keys, PATs, Bearer tokens, and URL credentials before storage or UI display.
+pub fn scrub_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let rx = regexes();
+    let out = rx.sk_token.replace_all(input, "sk-***REDACTED***");
+    let out = rx.gh_token.replace_all(&out, "gh_***REDACTED***");
+    let out = rx.google_key.replace_all(&out, "AIza***REDACTED***");
+    let out = rx.aws_key.replace_all(&out, "AKIA***REDACTED***");
+    let out = rx.bearer_or_kv.replace_all(&out, "${1}***REDACTED***");
+    let out = rx.url_creds.replace_all(&out, "https://***:***@");
+    out.into_owned()
+}
+
+fn extract_tag_inner<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
+    let start = text.find(open_tag)? + open_tag.len();
+    let rest = &text[start..];
+    let end = rest.find(close_tag)?;
+    Some(rest[..end].trim())
+}
+
+fn strip_tag_blocks(mut text: String, open_tag: &str, close_tag: &str) -> String {
+    while let Some(start) = text.find(open_tag) {
+        if let Some(rel_end) = text[start..].find(close_tag) {
+            let end = start + rel_end + close_tag.len();
+            text.replace_range(start..end, " ");
+        } else {
+            break;
+        }
+    }
+    text
+}
+
+fn strip_fenced_code_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn is_stack_or_noise_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("Traceback (most recent call last)")
+        || t.starts_with("at ")
+        || t.starts_with("File \"")
+        || t.starts_with("Caused by:")
+        || t.starts_with("--> ")
+        || t.starts_with("error[E")
+        || t.starts_with("panicked at ")
+        || t.starts_with("Exception in thread ")
+        || t.starts_with("std::")
+    {
+        return true;
+    }
+    // Pure file path lines (e.g., D:\foo\bar\baz.rs:12:4 or /usr/local/lib/node_modules/...)
+    if !t.contains(' ')
+        && (t.contains("\\") || t.starts_with('/') || t.contains("://"))
+        && t.chars().all(|c| c.is_ascii())
+    {
+        return true;
+    }
+    false
+}
+
+/// Detects short follow-up commands ("继续", "1", "ok", "retry") that must NOT overwrite a session's goal.
+pub fn is_trivial_continuation(cleaned: &str) -> bool {
+    let lower = cleaned
+        .trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || "。，！？、".contains(c))
+        .to_lowercase();
+
+    if lower.chars().count() < 3 {
+        return true;
+    }
+
+    const TRIVIAL_PHRASES: &[&str] = &[
+        "继续",
+        "继续吧",
+        "接着做",
+        "好的",
+        "好",
+        "可以",
+        "没问题",
+        "不对",
+        "还是不对",
+        "再试下",
+        "再试一次",
+        "重试",
+        "再来一次",
+        "图片",
+        "continue",
+        "go on",
+        "proceed",
+        "yes",
+        "yep",
+        "okay",
+        "ok",
+        "retry",
+        "try again",
+        "lgtm",
+        "fix it",
+        "image",
+    ];
+    TRIVIAL_PHRASES.contains(&lower.as_str())
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let prefix: String = collapsed.chars().take(max_chars).collect();
+        format!("{}…", prefix.trim_end())
+    }
+}
+
+/// Deterministically cleans a raw user prompt (which may contain XML tags, code blocks, or 200-line stack traces)
+/// into a crisp single-line task goal, or returns `None` if it is only noise / trivial continuation.
+pub fn sanitize_prompt_for_goal(raw_prompt: &str) -> Option<String> {
+    let base = if let Some(inner) = extract_tag_inner(raw_prompt, "<USER_REQUEST>", "</USER_REQUEST>") {
+        inner.to_string()
+    } else {
+        raw_prompt.to_string()
+    };
+
+    let stripped = strip_tag_blocks(base, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+    let stripped = strip_tag_blocks(stripped, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+    let stripped = strip_tag_blocks(stripped, "<system-reminder>", "</system-reminder>");
+    let stripped = strip_tag_blocks(stripped, "<ide_opened_file>", "</ide_opened_file>");
+    let stripped = strip_tag_blocks(stripped, "<ide_selection>", "</ide_selection>");
+    let stripped = strip_fenced_code_blocks(&stripped);
+
+    let mut meaningful_lines = Vec::new();
+    for line in stripped.lines() {
+        if !is_stack_or_noise_line(line) {
+            let trimmed = line
+                .trim()
+                .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*'))
+                .trim();
+            if !trimmed.is_empty() {
+                meaningful_lines.push(trimmed);
+                if meaningful_lines.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if meaningful_lines.is_empty() {
+        return None;
+    }
+
+    let candidate = meaningful_lines.join(" ");
+    if is_trivial_continuation(&candidate) {
+        return None;
+    }
+
+    let clean = scrub_secrets(&truncate_chars(&candidate, 72));
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Extracts the first meaningful natural-language conclusion sentence/paragraph from an assistant response.
+pub fn extract_agent_conclusion(raw_response: &str) -> Option<String> {
+    let no_code = strip_fenced_code_blocks(raw_response);
+    let mut collected = Vec::new();
+
+    for line in no_code.lines() {
+        let t = line.trim();
+        if t.is_empty() || t == "---" || t.starts_with("![") || t.starts_with("| ---") {
+            if !collected.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let cleaned_line = t
+            .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*'))
+            .replace("**", "")
+            .replace('`', "");
+        let cleaned_line = cleaned_line.trim();
+        if cleaned_line.chars().count() >= 4 {
+            collected.push(cleaned_line.to_string());
+            if collected.len() >= 2 {
+                break;
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return None;
+    }
+
+    Some(scrub_secrets(&truncate_chars(&collected.join(" "), 110)))
+}
+
+/// Normalizes workspace paths across Windows backslashes, trailing slashes, and WSL `/mnt/<drive>/...` mounts.
+pub fn normalize_workspace_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while s.len() > 3 && s.ends_with('/') {
+        s.pop();
+    }
+    // Convert WSL `/mnt/d/Coding/proj` -> `D:/Coding/proj`
+    if s.starts_with("/mnt/") && s.len() >= 7 {
+        let bytes = s.as_bytes();
+        let drive = bytes[5] as char;
+        if drive.is_ascii_alphabetic() && bytes[6] == b'/' {
+            return format!("{}:/{}", drive.to_ascii_uppercase(), &s[7..]);
+        }
+    }
+    // Normalize Windows drive letter casing `d:/...` -> `D:/...`
+    if s.len() >= 2 && s.as_bytes()[1] == b':' && (s.as_bytes()[0] as char).is_ascii_alphabetic() {
+        let mut chars = s.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
+        }
+    }
+    s
+}
+
+pub fn project_name_from_workspace(workspace_path: Option<&str>) -> String {
+    let Some(wp) = workspace_path else {
+        return "Untitled Session".to_string();
+    };
+    let norm = normalize_workspace_path(wp);
+    norm.rsplit('/')
+        .find(|seg| !seg.is_empty() && !seg.ends_with(':'))
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+/// Fast zero-subprocess `.git/HEAD` branch reader (walks ancestor directories for monorepos and supports git worktrees).
+pub fn read_git_branch(workspace_path: &str) -> Option<String> {
+    let norm = normalize_workspace_path(workspace_path);
+    let start_path = Path::new(&norm);
+
+    let (repo_root, dot_git) = start_path.ancestors().find_map(|ancestor| {
+        let candidate = ancestor.join(".git");
+        if candidate.exists() {
+            Some((ancestor, candidate))
+        } else {
+            None
+        }
+    })?;
+
+    let head_path: PathBuf = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let pointer = fs::read_to_string(&dot_git).ok()?;
+        let gitdir_raw = pointer.trim().strip_prefix("gitdir:")?.trim();
+        let gitdir = Path::new(gitdir_raw);
+        if gitdir.is_absolute() {
+            gitdir.join("HEAD")
+        } else {
+            repo_root.join(gitdir).join("HEAD")
+        }
+    } else {
+        return None;
+    };
+
+    let head = fs::read_to_string(head_path).ok()?;
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        Some(branch.to_string())
+    } else if trimmed.len() >= 7 {
+        Some(format!("detached@{}", &trimmed[..7]))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_dirty_prompt_with_xml_and_stack_trace() {
+        let dirty = r#"<USER_REQUEST>
+Traceback (most recent call last):
+  File "D:\app\auth.py", line 88, in refresh
+    at Object.openSync (node:fs:581:18)
+```python
+def broken():
+    pass
+```
+帮我定位为什么 OAuth refresh_token 并发请求会报 401，并加上分布式锁测试
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-08T21:00:00+08:00.
+</ADDITIONAL_METADATA>"#;
+
+        let goal = sanitize_prompt_for_goal(dirty).expect("extracts clean goal");
+        assert!(goal.contains("帮我定位为什么 OAuth refresh_token"));
+        assert!(!goal.contains("Traceback"));
+        assert!(!goal.contains("ADDITIONAL_METADATA"));
+        assert!(!goal.contains("def broken"));
+    }
+
+    #[test]
+    fn trivial_continuations_are_ignored() {
+        assert_eq!(sanitize_prompt_for_goal("继续"), None);
+        assert_eq!(sanitize_prompt_for_goal("1"), None);
+        assert_eq!(sanitize_prompt_for_goal("ok!"), None);
+        assert_eq!(sanitize_prompt_for_goal("再试一次。"), None);
+    }
+
+    #[test]
+    fn secrets_are_scrubbed() {
+        let raw = "Use key sk-proj-1234567890abcdefghijkl and Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        let clean = scrub_secrets(raw);
+        assert!(clean.contains("sk-***REDACTED***"));
+        assert!(clean.contains("Bearer ***REDACTED***"));
+        assert!(!clean.contains("1234567890abcdefghijkl"));
+    }
+
+    #[test]
+    fn wsl_and_windows_paths_normalize_consistently() {
+        assert_eq!(
+            normalize_workspace_path(r"d:\Coding\my_project\TrackA\"),
+            "D:/Coding/my_project/TrackA"
+        );
+        assert_eq!(
+            normalize_workspace_path("/mnt/d/Coding/my_project/TrackA"),
+            "D:/Coding/my_project/TrackA"
+        );
+        assert_eq!(
+            project_name_from_workspace(Some(r"d:\Coding\my_project\TrackA")),
+            "TrackA"
+        );
+    }
+}

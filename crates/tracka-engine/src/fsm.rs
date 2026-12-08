@@ -1,0 +1,295 @@
+use crate::storage::{SessionStore, StorageError};
+use std::path::Path;
+use tracka_adapters::cleaner::{
+    project_name_from_workspace, read_git_branch, sanitize_prompt_for_goal, scrub_secrets,
+};
+use tracka_adapters::{AgentAdapter, NormalizedEvent};
+use tracka_protocol::{
+    AgentKind, ContextSnapshot, GoalSource, HostWindowRef, SessionFlags, SessionRecord,
+    SessionStatus,
+};
+
+const MAX_MODIFIED_FILES: usize = 25;
+const TRANSIENT_HEADLESS_THRESHOLD_MS: i64 = 5_000;
+
+#[derive(Debug, Clone)]
+pub enum FsmApplyOutcome {
+    /// Event belonged to a background subagent and was folded into parent (no top-level card noise).
+    FoldedSubagent { parent_session_id: Option<String> },
+    /// Session finished as a transient (<5s, <=1 tool) headless script and was silently archived.
+    FilteredTransient { session_id: String },
+    /// Top-level session created or updated.
+    Updated {
+        session: SessionRecord,
+        status_changed: bool,
+        previous_status: Option<SessionStatus>,
+    },
+}
+
+pub fn apply_normalized_event(
+    store: &SessionStore,
+    adapter: &dyn AgentAdapter,
+    ev: NormalizedEvent,
+) -> Result<FsmApplyOutcome, StorageError> {
+    // 1) Subagent folding rule: never pollute top-level HUD with subagent spawns/completions.
+    if ev.is_subagent_only {
+        let target_parent = ev
+            .parent_session_key
+            .as_deref()
+            .unwrap_or(ev.session_key.as_str());
+        if let Some(mut parent) = store.get_session(target_parent)? {
+            let next_count = (parent.active_subagent_count as i32 + ev.subagent_delta).max(0) as u32;
+            parent.active_subagent_count = next_count;
+            parent.last_heartbeat_at_ms = ev.timestamp_ms;
+            store.upsert_session(&parent)?;
+            return Ok(FsmApplyOutcome::FoldedSubagent {
+                parent_session_id: Some(parent.session_id),
+            });
+        }
+        return Ok(FsmApplyOutcome::FoldedSubagent {
+            parent_session_id: None,
+        });
+    }
+
+    let existing = store.get_session(&ev.session_key)?;
+    let previous_status = existing.as_ref().map(|r| r.status);
+
+    let mut rec = match existing {
+        Some(mut r) => {
+            // Unarchive if an old session resumes actively
+            if r.flags.archived && !ev.is_session_end {
+                r.flags.archived = false;
+            }
+            r
+        }
+        None => {
+            let project_name = project_name_from_workspace(ev.workspace_path.as_deref());
+            let git_branch = ev.workspace_path.as_deref().and_then(read_git_branch);
+            let deep_link_uri = match (&ev.agent, ev.workspace_path.as_deref()) {
+                (AgentKind::Cursor, Some(wp)) => Some(format!("cursor://file/{}", wp)),
+                _ => None,
+            };
+
+            SessionRecord {
+                session_id: ev.session_key.clone(),
+                parent_session_id: ev.parent_session_key.clone(),
+                active_subagent_count: 0,
+                agent: ev.agent.clone(),
+                environment: ev.environment.clone(),
+                project_name: project_name.clone(),
+                disambiguation_index: 0,
+                workspace_path: ev.workspace_path.clone(),
+                git_branch,
+                model_name: ev.model_name.clone(),
+                status: SessionStatus::Running,
+                approval_confidence: None,
+                status_reason: None,
+                host_window: HostWindowRef {
+                    agent_pid: ev.agent_pid,
+                    host_app: ev.host_app.clone(),
+                    workspace_matcher: Some(project_name.clone()),
+                    deep_link_uri,
+                },
+                transcript_path: ev.transcript_path.clone(),
+                transcript_offset: 0,
+                context: ContextSnapshot {
+                    goal: Some(format!("{} 会话进行中", project_name)),
+                    goal_source: GoalSource::FallbackWorkspace,
+                    ..Default::default()
+                },
+                flags: SessionFlags::default(),
+                nag_sent: false,
+                created_at_ms: ev.timestamp_ms,
+                turn_started_at_ms: Some(ev.timestamp_ms),
+                status_changed_at_ms: ev.timestamp_ms,
+                last_heartbeat_at_ms: ev.timestamp_ms,
+            }
+        }
+    };
+
+    rec.last_heartbeat_at_ms = ev.timestamp_ms;
+
+    // Update host metadata if newly discovered
+    if let Some(pid) = ev.agent_pid {
+        rec.host_window.agent_pid = Some(pid);
+    }
+    if let Some(app) = ev.host_app {
+        rec.host_window.host_app = Some(app);
+    }
+    if let Some(wp) = ev.workspace_path {
+        if rec.workspace_path.is_none() {
+            rec.project_name = project_name_from_workspace(Some(&wp));
+            rec.host_window.workspace_matcher = Some(rec.project_name.clone());
+            if rec.agent == AgentKind::Cursor {
+                rec.host_window.deep_link_uri = Some(format!("cursor://file/{}", wp));
+            }
+            rec.git_branch = read_git_branch(&wp);
+            rec.workspace_path = Some(wp);
+        } else if rec.git_branch.is_none() {
+            rec.git_branch = rec.workspace_path.as_deref().and_then(read_git_branch);
+        }
+    }
+    if let Some(tp) = ev.transcript_path {
+        rec.transcript_path = Some(tp);
+    }
+    if let Some(m) = ev.model_name {
+        rec.model_name = Some(m);
+    }
+
+    // 2) Three-tier deterministic goal fallback chain:
+    //    UserNote > AgentSummary > CleanedPrompt > FallbackWorkspace
+    if let Some(ref summary) = ev.native_summary_title {
+        let clean = scrub_secrets(summary);
+        if !clean.is_empty() && rec.context.goal_source != GoalSource::UserNote {
+            rec.context.goal = Some(clean);
+            rec.context.goal_source = GoalSource::AgentSummary;
+        }
+    }
+
+    if let Some(ref raw_prompt) = ev.prompt_text {
+        if let Some(cleaned_goal) = sanitize_prompt_for_goal(raw_prompt) {
+            if rec.context.goal_source == GoalSource::FallbackWorkspace || rec.context.goal.is_none()
+            {
+                rec.context.goal = Some(cleaned_goal);
+                rec.context.goal_source = GoalSource::CleanedPrompt;
+            }
+        }
+    }
+
+    // 3) Context details: focus, steps, modified files, tool count, conclusion
+    if let Some(focus) = ev.current_focus {
+        rec.context.current_focus = Some(scrub_secrets(&focus));
+    }
+    if let Some(steps) = ev.steps_update {
+        rec.context.steps = steps;
+    }
+    if ev.increment_tool_count {
+        rec.context.tool_call_count = rec.context.tool_call_count.saturating_add(1);
+    }
+    if let Some(tool_sum) = ev.tool_summary {
+        rec.context.last_tool_call = Some(scrub_secrets(&tool_sum));
+    }
+    if let Some(file_raw) = ev.modified_file {
+        let rel = relativize_file(&file_raw, rec.workspace_path.as_deref());
+        if !rec.context.modified_files.contains(&rel) {
+            if rec.context.modified_files.len() >= MAX_MODIFIED_FILES {
+                rec.context.modified_files.remove(0);
+            }
+            rec.context.modified_files.push(rel);
+        }
+    }
+    if let Some(conclusion) = ev.agent_conclusion {
+        rec.context.last_agent_conclusion = Some(scrub_secrets(&conclusion));
+    }
+
+    if ev.is_new_turn {
+        rec.turn_started_at_ms = Some(ev.timestamp_ms);
+        rec.flags.unread = false;
+        rec.nag_sent = false;
+    }
+
+    // 4) Eager transcript delta sync on Stop / completion so latest conclusion & summary are ready immediately
+    if matches!(
+        ev.status_transition,
+        Some(SessionStatus::Completed) | Some(SessionStatus::Error)
+    ) {
+        if let Some(ref tp) = rec.transcript_path {
+            if let Ok(delta) = adapter.parse_transcript_delta(Path::new(tp), rec.transcript_offset) {
+                rec.transcript_offset = delta.new_offset;
+                if let Some(sum) = delta.summary_title {
+                    if rec.context.goal_source != GoalSource::UserNote {
+                        rec.context.goal = Some(sum);
+                        rec.context.goal_source = GoalSource::AgentSummary;
+                    }
+                }
+                if let Some(steps) = delta.latest_steps {
+                    rec.context.steps = steps;
+                }
+                if let Some(conc) = delta.last_agent_conclusion {
+                    rec.context.last_agent_conclusion = Some(conc);
+                }
+            }
+        }
+    }
+
+    // 5) Status transition & <5s transient headless filter
+    if let Some(next_status) = ev.status_transition {
+        if rec.status != next_status || rec.approval_confidence != ev.approval_confidence {
+            rec.status = next_status;
+            rec.status_changed_at_ms = ev.timestamp_ms;
+            rec.nag_sent = false;
+        }
+        rec.approval_confidence = ev.approval_confidence;
+        if let Some(reason) = ev.status_reason {
+            rec.status_reason = Some(scrub_secrets(&reason));
+        } else if next_status == SessionStatus::Running {
+            rec.status_reason = None;
+        }
+
+        match next_status {
+            SessionStatus::WaitingApproval
+            | SessionStatus::WaitingInput
+            | SessionStatus::Error => {
+                rec.flags.unread = true;
+            }
+            SessionStatus::Completed => {
+                rec.active_subagent_count = 0;
+                rec.flags.unread = true;
+            }
+            SessionStatus::Running => {
+                rec.approval_confidence = None;
+            }
+            _ => {}
+        }
+    }
+
+    if ev.is_session_end {
+        let lifetime_ms = ev.timestamp_ms.saturating_sub(rec.created_at_ms);
+        let was_transient = lifetime_ms < TRANSIENT_HEADLESS_THRESHOLD_MS
+            && rec.context.tool_call_count <= 1
+            && !matches!(
+                rec.status,
+                SessionStatus::WaitingApproval
+                    | SessionStatus::WaitingInput
+                    | SessionStatus::Error
+            );
+
+        if was_transient {
+            rec.status = SessionStatus::Archived;
+            rec.flags.archived = true;
+            rec.flags.unread = false;
+            store.upsert_session(&rec)?;
+            return Ok(FsmApplyOutcome::FilteredTransient {
+                session_id: rec.session_id,
+            });
+        } else if rec.status == SessionStatus::Running {
+            rec.status = SessionStatus::Completed;
+            rec.status_changed_at_ms = ev.timestamp_ms;
+            rec.status_reason = Some("会话已结束".to_string());
+        }
+    }
+
+    let status_changed = previous_status != Some(rec.status);
+    store.upsert_session(&rec)?;
+    // Reload to pick up recomputed disambiguation_index
+    let fresh = store.get_session(&rec.session_id)?.unwrap_or(rec);
+
+    Ok(FsmApplyOutcome::Updated {
+        session: fresh,
+        status_changed,
+        previous_status,
+    })
+}
+
+fn relativize_file(file_path: &str, workspace_path: Option<&str>) -> String {
+    let norm_file = file_path.replace('\\', "/");
+    if let Some(wp) = workspace_path {
+        let prefix = format!("{}/", wp.trim_end_matches('/'));
+        if norm_file.len() > prefix.len()
+            && norm_file[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        {
+            return norm_file[prefix.len()..].to_string();
+        }
+    }
+    norm_file
+}
