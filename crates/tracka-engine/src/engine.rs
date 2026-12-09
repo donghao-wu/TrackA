@@ -21,10 +21,16 @@ use tracka_adapters::{
     CodexAdapter, CursorAdapter, CustomAdapterSpec, DeclarativeCustomAdapter, DetectReport,
     GeminiCliAdapter,
 };
+use tracka_platform::{foreground_matches_session, ForegroundInfo};
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
     EnvContext, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
+
+pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
+pub const DEFAULT_HOTKEY_INSTANT_JUMP: &str = "Alt+Shift+J";
+pub const DEFAULT_HOTKEY_TOGGLE_PILL: &str = "Alt+Shift+P";
+const PING_PONG_EXPIRY_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -49,6 +55,15 @@ pub struct AppSettings {
     /// When true (default), `tracka-hook` automatically wakes TrackA Desktop on demand and replays the triggering event.
     #[serde(default = "default_true")]
     pub auto_wake_on_hook: bool,
+    /// Global shortcut to toggle the main TrackA drawer (`""` disables).
+    #[serde(default = "default_hotkey_toggle_drawer")]
+    pub hotkey_toggle_drawer: String,
+    /// Global shortcut for zero-mouse Instant Jump / Ping-Pong return (`""` disables).
+    #[serde(default = "default_hotkey_instant_jump")]
+    pub hotkey_instant_jump: String,
+    /// Global shortcut to recall or hide the floating pill without visiting the system tray (`""` disables).
+    #[serde(default = "default_hotkey_toggle_pill")]
+    pub hotkey_toggle_pill: String,
 }
 
 fn default_true() -> bool {
@@ -61,6 +76,142 @@ fn default_theme() -> String {
 
 fn default_font_preset() -> String {
     "editorial".to_string()
+}
+
+fn default_hotkey_toggle_drawer() -> String {
+    DEFAULT_HOTKEY_TOGGLE_DRAWER.to_string()
+}
+
+fn default_hotkey_instant_jump() -> String {
+    DEFAULT_HOTKEY_INSTANT_JUMP.to_string()
+}
+
+fn default_hotkey_toggle_pill() -> String {
+    DEFAULT_HOTKEY_TOGGLE_PILL.to_string()
+}
+
+/// Validates and normalizes a global shortcut string into canonical `"Ctrl+Alt+Shift+Super+<Key>"` form.
+/// An empty string `""` is permitted (explicitly disables that shortcut).
+/// Bare single keys without modifiers (e.g. `"A"`, `"Enter"`) and reserved OS traps (`"Alt+F4"`, `"Alt+Tab"`) are rejected.
+pub fn validate_and_normalize_hotkey(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_super = false;
+    let mut main_key: Option<String> = None;
+
+    for part in trimmed.split('+') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("无效的快捷键格式: {}", trimmed));
+        }
+        let lower = tok.to_ascii_lowercase();
+        match lower.as_str() {
+            "ctrl" | "control" => has_ctrl = true,
+            "alt" | "option" => has_alt = true,
+            "shift" => has_shift = true,
+            "super" | "meta" | "cmd" | "command" | "win" => has_super = true,
+            _ => {
+                if main_key.is_some() {
+                    return Err(format!("快捷键只能包含一个主触发键: {}", trimmed));
+                }
+                let canon_key = canonicalize_hotkey_code(&lower)
+                    .ok_or_else(|| format!("不支持的按键名称: {}", tok))?;
+                main_key = Some(canon_key);
+            }
+        }
+    }
+
+    if !(has_ctrl || has_alt || has_shift || has_super) {
+        return Err("全局快捷键必须至少包含一个修饰键 (Alt / Ctrl / Shift / Win)".to_string());
+    }
+    let Some(key) = main_key else {
+        return Err("全局快捷键缺少主触发键 (例如字母、数字或 F1-F12)".to_string());
+    };
+
+    // Guard against reserved OS window-management shortcuts
+    if !has_ctrl && has_alt && !has_shift && !has_super && (key == "F4" || key == "Tab") {
+        return Err(format!("系统保留快捷键不可占用: Alt+{}", key));
+    }
+
+    let mut pieces = Vec::with_capacity(5);
+    if has_ctrl {
+        pieces.push("Ctrl");
+    }
+    if has_alt {
+        pieces.push("Alt");
+    }
+    if has_shift {
+        pieces.push("Shift");
+    }
+    if has_super {
+        pieces.push("Super");
+    }
+    let mut out = pieces.join("+");
+    out.push('+');
+    out.push_str(&key);
+    Ok(out)
+}
+
+fn canonicalize_hotkey_code(lower: &str) -> Option<String> {
+    if lower.len() == 1 {
+        let ch = lower.as_bytes()[0] as char;
+        if ch.is_ascii_alphabetic() {
+            return Some(ch.to_ascii_uppercase().to_string());
+        }
+        if ch.is_ascii_digit() {
+            return Some(ch.to_string());
+        }
+    }
+    if let Some(letter) = lower.strip_prefix("key") {
+        if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic() {
+            return Some(letter.to_ascii_uppercase());
+        }
+    }
+    if let Some(digit) = lower.strip_prefix("digit") {
+        if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() {
+            return Some(digit.to_string());
+        }
+    }
+    if let Some(fnum) = lower.strip_prefix('f') {
+        if let Ok(n) = fnum.parse::<u8>() {
+            if (1..=12).contains(&n) {
+                return Some(format!("F{}", n));
+            }
+        }
+    }
+    let mapped = match lower {
+        "space" => "Space",
+        "tab" => "Tab",
+        "enter" | "return" => "Enter",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "insert" => "Insert",
+        "up" | "arrowup" => "ArrowUp",
+        "down" | "arrowdown" => "ArrowDown",
+        "left" | "arrowleft" => "ArrowLeft",
+        "right" | "arrowright" => "ArrowRight",
+        "`" | "backquote" => "Backquote",
+        "-" | "minus" => "Minus",
+        "=" | "equal" => "Equal",
+        "[" | "bracketleft" => "BracketLeft",
+        "]" | "bracketright" => "BracketRight",
+        "\\" | "backslash" => "Backslash",
+        ";" | "semicolon" => "Semicolon",
+        "'" | "quote" => "Quote",
+        "," | "comma" => "Comma",
+        "." | "period" => "Period",
+        "/" | "slash" => "Slash",
+        _ => return None,
+    };
+    Some(mapped.to_string())
 }
 
 impl AppSettings {
@@ -78,6 +229,48 @@ impl AppSettings {
             _ => default_font_preset(),
         };
     }
+
+    /// Strict hotkey validation & canonicalization used on `update_settings` (returns human-readable error on invalid/duplicate bindings).
+    pub fn validate_and_normalize_hotkeys(&mut self) -> Result<(), String> {
+        let h_drawer = validate_and_normalize_hotkey(&self.hotkey_toggle_drawer)?;
+        let h_jump = validate_and_normalize_hotkey(&self.hotkey_instant_jump)?;
+        let h_pill = validate_and_normalize_hotkey(&self.hotkey_toggle_pill)?;
+
+        let non_empty: Vec<&str> = [h_drawer.as_str(), h_jump.as_str(), h_pill.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        for i in 0..non_empty.len() {
+            for j in (i + 1)..non_empty.len() {
+                if non_empty[i].eq_ignore_ascii_case(non_empty[j]) {
+                    return Err(format!(
+                        "快捷键冲突：多个动作不能同时绑定 {}",
+                        non_empty[i]
+                    ));
+                }
+            }
+        }
+
+        self.hotkey_toggle_drawer = h_drawer;
+        self.hotkey_instant_jump = h_jump;
+        self.hotkey_toggle_pill = h_pill;
+        Ok(())
+    }
+
+    /// Safe fallback sanitizer used when loading persisted JSON from SQLite on boot.
+    pub fn sanitize_hotkeys_fallback(&mut self) {
+        self.hotkey_toggle_drawer = validate_and_normalize_hotkey(&self.hotkey_toggle_drawer)
+            .unwrap_or_else(|_| default_hotkey_toggle_drawer());
+        self.hotkey_instant_jump = validate_and_normalize_hotkey(&self.hotkey_instant_jump)
+            .unwrap_or_else(|_| default_hotkey_instant_jump());
+        self.hotkey_toggle_pill = validate_and_normalize_hotkey(&self.hotkey_toggle_pill)
+            .unwrap_or_else(|_| default_hotkey_toggle_pill());
+        if self.validate_and_normalize_hotkeys().is_err() {
+            self.hotkey_toggle_drawer = default_hotkey_toggle_drawer();
+            self.hotkey_instant_jump = default_hotkey_instant_jump();
+            self.hotkey_toggle_pill = default_hotkey_toggle_pill();
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -91,6 +284,149 @@ impl Default for AppSettings {
             theme: default_theme(),
             font_preset: default_font_preset(),
             auto_wake_on_hook: true,
+            hotkey_toggle_drawer: default_hotkey_toggle_drawer(),
+            hotkey_instant_jump: default_hotkey_instant_jump(),
+            hotkey_toggle_pill: default_hotkey_toggle_pill(),
+        }
+    }
+}
+
+/// Decision returned by `PingPongJumpTracker` on `Alt+Shift+J` (PRD v0.2 M3.1).
+#[derive(Debug, Clone)]
+pub enum InstantJumpDecision {
+    JumpToSession(SessionRecord),
+    ReturnToOrigin(ForegroundInfo),
+    NothingToJump,
+}
+
+/// Stateful batch-approval + return-to-origin window coordinator for `Alt+Shift+J`:
+/// - Saves the developer's starting non-TrackA foreground window (`origin_fg`);
+/// - Steps through all urgent sessions (`WaitingApproval` with High risk first, `WaitingInput`, `Error`, or unread `Completed`);
+/// - Once all urgent sessions are handled (or cycled through), one more press snaps right back to `origin_fg`.
+#[derive(Debug, Default)]
+pub struct PingPongJumpTracker {
+    origin_fg: Option<ForegroundInfo>,
+    visited_session_ids: Vec<String>,
+    last_jump_at_ms: i64,
+}
+
+impl PingPongJumpTracker {
+    pub fn reset(&mut self) {
+        self.origin_fg = None;
+        self.visited_session_ids.clear();
+        self.last_jump_at_ms = 0;
+    }
+
+    pub fn decide_next(
+        &mut self,
+        ordered_sessions: &[SessionRecord],
+        current_fg: Option<&ForegroundInfo>,
+        fallback_external_fg: Option<&ForegroundInfo>,
+        own_pid: u32,
+        now_ms: i64,
+    ) -> InstantJumpDecision {
+        if self.origin_fg.is_some()
+            && self.last_jump_at_ms > 0
+            && now_ms.saturating_sub(self.last_jump_at_ms) > PING_PONG_EXPIRY_MS
+        {
+            self.reset();
+        }
+
+        // Resolve effective non-TrackA foreground window (falls back to last external window if TrackA drawer had focus)
+        let effective_fg = match current_fg {
+            Some(fg) if fg.process_id != own_pid && fg.hwnd != 0 => Some(fg),
+            _ => fallback_external_fg.filter(|fg| fg.process_id != own_pid && fg.hwnd != 0),
+        };
+
+        // If user manually Alt+Tabbed back to `origin_fg`, reset the old cycle cleanly
+        if let (Some(orig), Some(cur)) = (self.origin_fg.as_ref(), effective_fg) {
+            if orig.hwnd == cur.hwnd {
+                self.reset();
+            }
+        }
+
+        // Priority Group A: actionable blockers (Confirmed approval, WaitingInput, Error)
+        let mut candidates: Vec<&SessionRecord> = ordered_sessions
+            .iter()
+            .filter(|s| {
+                !s.flags.archived
+                    && ((s.status == SessionStatus::WaitingApproval
+                        && s.approval_confidence == Some(ApprovalConfidence::Confirmed))
+                        || s.status == SessionStatus::WaitingInput
+                        || s.status == SessionStatus::Error)
+            })
+            .collect();
+
+        // Priority Group B: unread Completed sessions (only when no blockers exist)
+        if candidates.is_empty() {
+            candidates = ordered_sessions
+                .iter()
+                .filter(|s| {
+                    !s.flags.archived && s.status == SessionStatus::Completed && s.flags.unread
+                })
+                .collect();
+        }
+
+        if self.origin_fg.is_none() {
+            let Some(target) = candidates
+                .iter()
+                .copied()
+                .find(|s| {
+                    !effective_fg
+                        .map(|fg| {
+                            foreground_matches_session(
+                                fg,
+                                s.host_window.host_app.as_deref(),
+                                &s.project_name,
+                            )
+                        })
+                        .unwrap_or(false)
+                })
+                .or_else(|| candidates.first().copied())
+            else {
+                return InstantJumpDecision::NothingToJump;
+            };
+
+            if let Some(fg) = effective_fg {
+                if !foreground_matches_session(
+                    fg,
+                    target.host_window.host_app.as_deref(),
+                    &target.project_name,
+                ) {
+                    self.origin_fg = Some(fg.clone());
+                }
+            }
+            self.visited_session_ids.clear();
+            self.visited_session_ids.push(target.session_id.clone());
+            self.last_jump_at_ms = now_ms;
+            return InstantJumpDecision::JumpToSession(target.clone());
+        }
+
+        // Active Ping-Pong cycle: jump to next unvisited urgent session, or return to `origin_fg`!
+        let next_unvisited = candidates.into_iter().find(|s| {
+            !self.visited_session_ids.contains(&s.session_id)
+                && !effective_fg
+                    .map(|fg| {
+                        foreground_matches_session(
+                            fg,
+                            s.host_window.host_app.as_deref(),
+                            &s.project_name,
+                        )
+                    })
+                    .unwrap_or(false)
+        });
+
+        if let Some(next_s) = next_unvisited {
+            self.visited_session_ids.push(next_s.session_id.clone());
+            self.last_jump_at_ms = now_ms;
+            InstantJumpDecision::JumpToSession(next_s.clone())
+        } else if let Some(origin) = self.origin_fg.take() {
+            self.visited_session_ids.clear();
+            self.last_jump_at_ms = 0;
+            InstantJumpDecision::ReturnToOrigin(origin)
+        } else {
+            self.reset();
+            InstantJumpDecision::NothingToJump
         }
     }
 }
@@ -539,12 +875,14 @@ impl TrackaEngine {
             .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
             .unwrap_or_default();
         settings.sanitize_appearance();
+        settings.sanitize_hotkeys_fallback();
         settings
     }
 
     pub fn update_settings(&self, settings: &AppSettings) -> Result<(), String> {
         let mut clean = settings.clone();
         clean.sanitize_appearance();
+        clean.validate_and_normalize_hotkeys()?;
         let raw = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
         self.core
             .store

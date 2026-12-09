@@ -20,6 +20,8 @@ export interface HostWindowRef {
   deep_link_uri: string | null;
 }
 
+export type CommandRiskLevel = "low" | "medium" | "high";
+
 export interface SessionRecord {
   session_id: string;
   parent_session_id: string | null;
@@ -41,6 +43,7 @@ export interface SessionRecord {
     | "STALLED"
     | "ARCHIVED";
   approval_confidence: "confirmed" | "suspected" | null;
+  risk_level?: CommandRiskLevel | null;
   status_reason: string | null;
   host_window: HostWindowRef;
   context: {
@@ -89,6 +92,15 @@ export interface AppSettings {
   theme: string;
   font_preset: string;
   auto_wake_on_hook: boolean;
+  hotkey_toggle_drawer: string;
+  hotkey_instant_jump: string;
+  hotkey_toggle_pill: string;
+}
+
+export interface InstantJumpResult {
+  action: string;
+  session_id: string | null;
+  project_name: string | null;
 }
 
 export interface DetectReport {

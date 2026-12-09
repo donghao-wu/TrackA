@@ -208,6 +208,42 @@ impl ApprovalConfidence {
     }
 }
 
+/// Deterministic 3-tier risk level for pending approval commands and tool invocations (PRD v0.2 M4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRiskLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl CommandRiskLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Low => "只读",
+            Self::Medium => "变更",
+            Self::High => "高危",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepItem {
     pub title: String,
@@ -313,6 +349,8 @@ pub struct SessionRecord {
     pub model_name: Option<String>,
     pub status: SessionStatus,
     pub approval_confidence: Option<ApprovalConfidence>,
+    #[serde(default)]
+    pub risk_level: Option<CommandRiskLevel>,
     pub status_reason: Option<String>,
     pub host_window: HostWindowRef,
     pub transcript_path: Option<String>,
@@ -342,6 +380,8 @@ pub struct StaleNagEvent {
     pub project_name: String,
     pub agent: AgentKind,
     pub status: SessionStatus,
+    #[serde(default)]
+    pub risk_level: Option<CommandRiskLevel>,
     pub status_reason: Option<String>,
     pub waited_ms: i64,
 }

@@ -6,6 +6,7 @@ pub mod cursor;
 pub mod custom;
 pub mod gemini;
 pub mod installer;
+pub mod risk;
 pub mod wsl;
 
 pub use antigravity::AntigravityAdapter;
@@ -17,6 +18,10 @@ pub use custom::{
     CustomAdapterSpec, CustomFieldMappings, DeclarativeCustomAdapter,
 };
 pub use gemini::GeminiCliAdapter;
+pub use risk::{
+    classify_approval_risk, classify_shell_command_risk, is_sensitive_file_target,
+    split_compound_shell_commands,
+};
 pub use wsl::{
     discover_wsl_distros, parse_wsl_list_utf16le, resolve_host_readable_path, windows_to_wsl_path,
     wsl_to_windows_host_path, WslDistroInfo,
@@ -31,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracka_protocol::{
-    AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
+    AgentKind, ApprovalConfidence, CommandRiskLevel, EnvContext, RawHookEnvelope, SessionStatus,
+    StepItem,
 };
 
 #[derive(Debug, Error)]
@@ -66,6 +72,7 @@ pub struct NormalizedEvent {
     pub model_name: Option<String>,
     pub status_transition: Option<SessionStatus>,
     pub approval_confidence: Option<ApprovalConfidence>,
+    pub risk_level: Option<CommandRiskLevel>,
     pub status_reason: Option<String>,
     pub prompt_text: Option<String>,
     pub native_summary_title: Option<String>,

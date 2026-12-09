@@ -34,9 +34,19 @@ function normalizeWorkspaceKey(s: SessionRecord): string {
 export function WorkspaceGroupList({
   sessions,
   nowMs,
+  selectedSessionId = null,
+  expandedMap = {},
+  onToggleExpand,
+  onSelectSession,
+  indexById,
 }: {
   sessions: SessionRecord[];
   nowMs: number;
+  selectedSessionId?: string | null;
+  expandedMap?: Record<string, boolean>;
+  onToggleExpand?: (sessionId: string, open: boolean) => void;
+  onSelectSession?: (sessionId: string) => void;
+  indexById?: Map<string, number>;
 }) {
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
 
@@ -168,9 +178,29 @@ export function WorkspaceGroupList({
 
             {!collapsed && (
               <div>
-                {grp.sessions.map((s) => (
-                  <SessionCard key={s.session_id} session={s} nowMs={nowMs} />
-                ))}
+                {grp.sessions.map((s) => {
+                  const idx = indexById?.get(s.session_id);
+                  return (
+                    <SessionCard
+                      key={s.session_id}
+                      session={s}
+                      nowMs={nowMs}
+                      isSelected={selectedSessionId === s.session_id}
+                      isExpanded={Boolean(expandedMap[s.session_id])}
+                      onToggleExpand={
+                        onToggleExpand
+                          ? (open) => onToggleExpand(s.session_id, open)
+                          : undefined
+                      }
+                      onSelect={
+                        onSelectSession
+                          ? () => onSelectSession(s.session_id)
+                          : undefined
+                      }
+                      shortcutNumber={typeof idx === "number" ? idx + 1 : null}
+                    />
+                  );
+                })}
               </div>
             )}
           </section>

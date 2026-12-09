@@ -151,6 +151,7 @@ impl AgentAdapter for CursorAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: None,
             prompt_text: None,
             native_summary_title: None,

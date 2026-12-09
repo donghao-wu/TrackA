@@ -313,6 +313,26 @@ impl PlatformBridge for MacosPlatformBridge {
         Ok(FocusOutcome::NotFound)
     }
 
+    fn focus_foreground_window(&self, target: &ForegroundInfo) -> Result<bool, PlatformError> {
+        if target.process_id == std::process::id() {
+            return Ok(false);
+        }
+        let app_hint = normalize_macos_app_name(&target.app_name);
+        if !target.window_title.is_empty()
+            && try_focus_exact_window_applescript(app_hint, &target.window_title)
+        {
+            return Ok(true);
+        }
+        if !app_hint.is_empty() {
+            if let Ok(st) = Command::new("/usr/bin/open").arg("-a").arg(app_hint).status() {
+                if st.success() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         query_monitor_work_rects()
     }

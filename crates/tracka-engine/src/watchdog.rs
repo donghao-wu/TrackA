@@ -362,6 +362,7 @@ pub fn reconcile_active_sessions(
                     if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
                         rec.status = SessionStatus::Completed;
                         rec.approval_confidence = None;
+                        rec.risk_level = None;
                         rec.active_subagent_count = 0;
                         rec.status_reason = Some("宿主进程已退出".to_string());
                         rec.status_changed_at_ms = now_ms;
@@ -373,6 +374,7 @@ pub fn reconcile_active_sessions(
                         {
                             rec.status = SessionStatus::Running;
                             rec.approval_confidence = None;
+                            rec.risk_level = None;
                             rec.status_reason = None;
                             rec.status_changed_at_ms = now_ms;
                             dirty = true;
@@ -451,6 +453,7 @@ pub fn reconcile_active_sessions(
                         project_name: rec.project_name.clone(),
                         agent: rec.agent.clone(),
                         status: rec.status,
+                        risk_level: rec.risk_level,
                         status_reason: rec.status_reason.clone(),
                         waited_ms,
                     });

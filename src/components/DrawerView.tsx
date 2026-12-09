@@ -1,19 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   isActionableSession,
   isRunningSession,
   type AppSettings,
+  type FocusOutcome,
   type IngestStatsSnapshot,
   type SessionRecord,
   type SessionSummaryCounts,
 } from "../types";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { AgentsSettingsPanel } from "./AgentsSettingsPanel";
 import { HistoryTimelineView } from "./HistoryTimelineView";
 import {
   BellIcon,
   BellOffIcon,
+  PillCapsuleIcon,
   PinIcon,
   SearchIcon,
   TrackaRadarIcon,
@@ -52,8 +55,14 @@ export function DrawerView({
   });
   const [query, setQuery] = useState("");
   const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [pillVisible, setPillVisible] = useState(true);
   const [archivedSessions, setArchivedSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [keyboardNavActive, setKeyboardNavActive] = useState(false);
+  const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [kbdFeedback, setKbdFeedback] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const changeViewMode = (next: ViewMode) => {
     setViewMode(next);
@@ -70,6 +79,12 @@ export function DrawerView({
   }, []);
 
   useEffect(() => {
+    void invoke<boolean>("cmd_get_pill_visible")
+      .then((vis) => setPillVisible(Boolean(vis)))
+      .catch(() => {});
+    const unlistenPill = listen<boolean>("pill:visibility_changed", (event) => {
+      setPillVisible(Boolean(event.payload));
+    });
     const unlistenTab = listen<string>("drawer:switch_tab", (event) => {
       if (
         event.payload === "settings" ||
@@ -80,6 +95,7 @@ export function DrawerView({
       }
     });
     return () => {
+      void unlistenPill.then((u) => u());
       void unlistenTab.then((u) => u());
     };
   }, []);
@@ -92,22 +108,6 @@ export function DrawerView({
       })
       .catch(() => {});
   }, [filter, sessions]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLSelectElement
-      ) {
-        e.target.blur();
-        return;
-      }
-      void invoke("cmd_hide_drawer");
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   const doneCount = useMemo(
     () => sessions.filter((s) => s.status === "COMPLETED").length,
@@ -139,6 +139,188 @@ export function DrawerView({
       return hay.includes(q);
     });
   }, [sessions, archivedSessions, filter, query]);
+
+  const effectiveSelectedId = useMemo(() => {
+    if (filteredSessions.length === 0) return null;
+    if (selectedId && filteredSessions.some((s) => s.session_id === selectedId)) {
+      return selectedId;
+    }
+    return filteredSessions[0].session_id;
+  }, [filteredSessions, selectedId]);
+
+  const indexById = useMemo(() => {
+    const map = new Map<string, number>();
+    filteredSessions.forEach((s, idx) => map.set(s.session_id, idx));
+    return map;
+  }, [filteredSessions]);
+
+  const flashKbdNotice = (msg: string) => {
+    setKbdFeedback(msg);
+    window.setTimeout(() => {
+      setKbdFeedback((cur) => (cur === msg ? null : cur));
+    }, 2000);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      // Never intercept keys while recording a global shortcut in Settings
+      if (document.querySelector('[data-hotkey-recorder="true"]')) return;
+
+      const isInputFocused =
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement;
+
+      if (e.key === "Escape") {
+        if (isInputFocused) {
+          (e.target as HTMLElement).blur();
+          return;
+        }
+        void invoke("cmd_hide_drawer");
+        return;
+      }
+
+      // Ctrl+1..4 / Cmd+1..4 quick tab switching
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        if (e.key === "1") {
+          e.preventDefault();
+          setTab("sessions");
+          return;
+        }
+        if (e.key === "2") {
+          e.preventDefault();
+          setTab("history");
+          return;
+        }
+        if (e.key === "3" || e.key === "4") {
+          e.preventDefault();
+          setTab("settings");
+          return;
+        }
+      }
+
+      if (isInputFocused || tab !== "sessions") return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      if (e.key === "/") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        return;
+      }
+
+      if (filteredSessions.length === 0) return;
+      const curIdx = Math.max(
+        0,
+        filteredSessions.findIndex((s) => s.session_id === effectiveSelectedId),
+      );
+
+      if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        if (!keyboardNavActive) {
+          setKeyboardNavActive(true);
+          setSelectedId(filteredSessions[curIdx].session_id);
+        } else {
+          const nextIdx = Math.min(filteredSessions.length - 1, curIdx + 1);
+          setSelectedId(filteredSessions[nextIdx].session_id);
+        }
+        return;
+      }
+
+      if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        setKeyboardNavActive(true);
+        const prevIdx = Math.max(0, curIdx - 1);
+        setSelectedId(filteredSessions[prevIdx].session_id);
+        return;
+      }
+
+      // 1..9 instant jump by row index
+      if (e.key >= "1" && e.key <= "9") {
+        const targetIdx = Number(e.key) - 1;
+        const target = filteredSessions[targetIdx];
+        if (target) {
+          e.preventDefault();
+          setSelectedId(target.session_id);
+          void invoke<FocusOutcome>("cmd_jump_to_session", {
+            sessionId: target.session_id,
+          }).then((outcome) => {
+            if (outcome === "not_found") {
+              flashKbdNotice(`未找到 ${target.project_name} 原窗口`);
+            }
+          });
+        }
+        return;
+      }
+
+      const isButtonFocused = e.target instanceof HTMLButtonElement;
+      const activeSession = filteredSessions[curIdx];
+      if (!activeSession) return;
+
+      if (e.key === "Enter" && !isButtonFocused) {
+        e.preventDefault();
+        setKeyboardNavActive(true);
+        void invoke<FocusOutcome>("cmd_jump_to_session", {
+          sessionId: activeSession.session_id,
+        }).then((outcome) => {
+          if (outcome === "not_found") {
+            flashKbdNotice(`未找到 ${activeSession.project_name} 原窗口`);
+          }
+        });
+        return;
+      }
+
+      if (e.key === " " && !isButtonFocused) {
+        e.preventDefault();
+        setKeyboardNavActive(true);
+        setSelectedId(activeSession.session_id);
+        setExpandedMap((prev) => ({
+          ...prev,
+          [activeSession.session_id]: !prev[activeSession.session_id],
+        }));
+        return;
+      }
+
+      if (e.key === "c" || e.key === "C") {
+        e.preventDefault();
+        setKeyboardNavActive(true);
+        void invoke<string>("cmd_export_handoff_markdown", {
+          sessionId: activeSession.session_id,
+        })
+          .then((md) => copyTextToClipboard(md))
+          .then((ok) => {
+            flashKbdNotice(
+              ok
+                ? `已复制 ${activeSession.project_name} 摘要`
+                : "复制剪贴板失败",
+            );
+          })
+          .catch(() => flashKbdNotice("导出摘要失败"));
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    tab,
+    filteredSessions,
+    effectiveSelectedId,
+    keyboardNavActive,
+  ]);
+
+  const togglePillVisibility = async () => {
+    try {
+      const vis = await invoke<boolean>("cmd_toggle_pill");
+      setPillVisible(vis);
+    } catch {
+      // Ignore error
+    }
+  };
+
+  const handleToggleSessionExpand = (sessionId: string, open: boolean) => {
+    setExpandedMap((prev) => ({ ...prev, [sessionId]: open }));
+  };
 
   const togglePinDrawer = () => {
     const next = !pinnedOpen;
@@ -195,6 +377,23 @@ export function DrawerView({
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void togglePillVisibility()}
+              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
+              style={{
+                color: pillVisible ? "var(--ink-2)" : "var(--st-wait)",
+                background: pillVisible ? "transparent" : "var(--st-wait-soft)",
+              }}
+              title={
+                pillVisible
+                  ? `隐藏桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${settings.hotkey_toggle_pill})` : ""}`
+                  : `显示桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${settings.hotkey_toggle_pill})` : "（免托盘一键召回）"}`
+              }
+              aria-label={pillVisible ? "隐藏悬浮胶囊" : "显示悬浮胶囊"}
+            >
+              <PillCapsuleIcon size={13} hidden={!pillVisible} />
+            </button>
             <button
               type="button"
               onClick={() => void toggleDnd()}
@@ -296,10 +495,11 @@ export function DrawerView({
                     className="pointer-events-none absolute left-2.5 text-[var(--ink-3)]"
                   />
                   <input
+                    ref={searchInputRef}
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索项目、分支、目标..."
+                    placeholder="搜索项目、分支、目标... (按 / 聚焦)"
                     className="h-7 w-full rounded-md pl-7 pr-2.5 text-[11.5px] outline-none transition-colors focus:border-[var(--accent-border)]"
                     style={{
                       background: "var(--well)",
@@ -411,14 +611,39 @@ export function DrawerView({
                   )}
                 </div>
               ) : viewMode === "grouped" ? (
-                <WorkspaceGroupList sessions={filteredSessions} nowMs={nowMs} />
+                <WorkspaceGroupList
+                  sessions={filteredSessions}
+                  nowMs={nowMs}
+                  selectedSessionId={
+                    keyboardNavActive ? effectiveSelectedId : null
+                  }
+                  expandedMap={expandedMap}
+                  onToggleExpand={handleToggleSessionExpand}
+                  onSelectSession={(sid) => {
+                    setSelectedId(sid);
+                    setKeyboardNavActive(false);
+                  }}
+                  indexById={indexById}
+                />
               ) : (
-                filteredSessions.map((s) => (
+                filteredSessions.map((s, idx) => (
                   <SessionCard
                     key={s.session_id}
                     session={s}
                     nowMs={nowMs}
                     enableViewTransition
+                    isSelected={
+                      keyboardNavActive && effectiveSelectedId === s.session_id
+                    }
+                    isExpanded={Boolean(expandedMap[s.session_id])}
+                    onToggleExpand={(open) =>
+                      handleToggleSessionExpand(s.session_id, open)
+                    }
+                    onSelect={() => {
+                      setSelectedId(s.session_id);
+                      setKeyboardNavActive(false);
+                    }}
+                    shortcutNumber={idx < 9 ? idx + 1 : null}
                   />
                 ))
               )}
@@ -440,17 +665,29 @@ export function DrawerView({
 
         {/* Terse Technical Telemetry Footer */}
         <footer
-          className="font-mono-tabular flex h-7 shrink-0 items-center justify-between px-3.5 text-[10px]"
+          className="font-mono-tabular flex h-7 shrink-0 items-center justify-between gap-2 px-3.5 text-[10px]"
           style={{
             background: "var(--well)",
             borderTop: "1px solid var(--hairline)",
             color: "var(--ink-3)",
           }}
         >
-          <span>
-            {stats ? `${stats.host}:${stats.port}` : "127.0.0.1"} · Alt+Shift+A
+          <span className="truncate">
+            {kbdFeedback ? (
+              <span style={{ color: "var(--st-done)" }}>{kbdFeedback}</span>
+            ) : (
+              <>
+                {stats ? `${stats.host}:${stats.port}` : "127.0.0.1"}
+                {settings.hotkey_toggle_drawer
+                  ? ` · ${settings.hotkey_toggle_drawer} 抽屉`
+                  : ""}
+                {settings.hotkey_instant_jump
+                  ? ` · ${settings.hotkey_instant_jump} 秒跳`
+                  : ""}
+              </>
+            )}
           </span>
-          <span>SQLite WAL</span>
+          <span className="shrink-0">↑↓ Enter Space</span>
         </footer>
       </div>
     </div>

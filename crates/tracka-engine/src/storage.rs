@@ -8,8 +8,9 @@ static BACKUP_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 use thiserror::Error;
 use tracka_adapters::cleaner::scrub_secrets;
 use tracka_protocol::{
-    now_epoch_ms, AgentKind, ApprovalConfidence, ContextSnapshot, EnvContext, GoalSource,
-    HostWindowRef, SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts, StepItem,
+    now_epoch_ms, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, EnvContext,
+    GoalSource, HostWindowRef, SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts,
+    StepItem,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,9 +115,30 @@ impl SessionStore {
             );
             ",
         )?;
+        Self::ensure_column_exists(&conn, "sessions", "risk_level", "TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        col_def: &str,
+    ) -> Result<(), StorageError> {
+        let pragma = format!("PRAGMA table_info({})", table);
+        let mut stmt = conn.prepare(&pragma)?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name.eq_ignore_ascii_case(column));
+        drop(stmt);
+        if !exists {
+            let alter = format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, col_def);
+            conn.execute(&alter, [])?;
+        }
+        Ok(())
     }
 
     pub fn upsert_session(&self, rec: &SessionRecord) -> Result<(), StorageError> {
@@ -124,6 +146,7 @@ impl SessionStore {
         let files_json = serde_json::to_string(&rec.context.modified_files)?;
         let host_json = serde_json::to_string(&rec.host_window)?;
         let conf_str = rec.approval_confidence.map(|c| c.as_str().to_string());
+        let risk_str = rec.risk_level.map(|r| r.as_str().to_string());
 
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
         conn.execute(
@@ -131,7 +154,7 @@ impl SessionStore {
             INSERT INTO sessions (
                 session_id, parent_session_id, agent_kind, environment, project_name,
                 disambiguation_idx, workspace_path, git_branch, model_name, status,
-                approval_confidence, status_reason, goal, goal_source, current_focus,
+                approval_confidence, risk_level, status_reason, goal, goal_source, current_focus,
                 steps_json, modified_files_json, tool_call_count, last_tool_call,
                 last_agent_conclusion, user_note, host_window_json, transcript_path,
                 transcript_offset, active_subagent_count, pinned, unread, muted,
@@ -140,12 +163,12 @@ impl SessionStore {
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23,
-                ?24, ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32,
-                ?33, ?34
+                ?11, ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24,
+                ?25, ?26, ?27, ?28, ?29,
+                ?30, ?31, ?32, ?33,
+                ?34, ?35
             )
             ON CONFLICT(session_id) DO UPDATE SET
                 parent_session_id = excluded.parent_session_id,
@@ -158,6 +181,7 @@ impl SessionStore {
                 model_name = excluded.model_name,
                 status = excluded.status,
                 approval_confidence = excluded.approval_confidence,
+                risk_level = excluded.risk_level,
                 status_reason = excluded.status_reason,
                 goal = excluded.goal,
                 goal_source = excluded.goal_source,
@@ -193,6 +217,7 @@ impl SessionStore {
                 rec.model_name,
                 rec.status.as_str(),
                 conf_str,
+                risk_str,
                 rec.status_reason,
                 rec.context.goal,
                 rec.context.goal_source.as_str(),
@@ -280,6 +305,7 @@ impl SessionStore {
         list.sort_by(|a, b| {
             urgency_rank(a)
                 .cmp(&urgency_rank(b))
+                .then_with(|| b.risk_level.cmp(&a.risk_level))
                 .then_with(|| b.flags.pinned.cmp(&a.flags.pinned))
                 .then_with(|| b.status_changed_at_ms.cmp(&a.status_changed_at_ms))
         });
@@ -572,6 +598,7 @@ impl SessionStore {
         let env_str: String = row.get("environment")?;
         let status_str: String = row.get("status")?;
         let conf_opt: Option<String> = row.get("approval_confidence")?;
+        let risk_opt: Option<String> = row.get("risk_level").ok().flatten();
         let goal_src_str: String = row.get("goal_source")?;
         let steps_raw: String = row.get("steps_json")?;
         let files_raw: String = row.get("modified_files_json")?;
@@ -595,6 +622,7 @@ impl SessionStore {
             model_name: row.get("model_name")?,
             status: SessionStatus::from_db_str(&status_str),
             approval_confidence: conf_opt.as_deref().and_then(ApprovalConfidence::from_db_str),
+            risk_level: risk_opt.as_deref().and_then(CommandRiskLevel::from_db_str),
             status_reason: row.get("status_reason")?,
             host_window,
             transcript_path: row.get("transcript_path")?,

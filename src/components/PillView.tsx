@@ -25,11 +25,12 @@ function shortBlockerVerb(s: SessionRecord): string {
     return s.status_reason ? s.status_reason.slice(0, 18) : "执行异常";
   }
   if (s.status === "WAITING_APPROVAL") {
+    const highPrefix = s.risk_level === "high" ? "高危 · " : "";
     if (s.context.last_tool_call) {
       const tool = s.context.last_tool_call.split(/[\s:(]/)[0];
-      if (tool) return `${tool} 审批`;
+      if (tool) return `${highPrefix}${tool} 审批`;
     }
-    return "待审批";
+    return s.risk_level === "high" ? "高危审批" : "待审批";
   }
   if (s.status === "WAITING_INPUT") return "待回复";
   return "待处理";
@@ -56,11 +57,25 @@ export function PillView({
 
   const urgentCount = counts.waiting_action + counts.error;
   const isAlertExpanded = !settings.dnd && urgentCount > 0;
-  const hasError = !settings.dnd && counts.error > 0;
+  const hasHighRiskApproval =
+    !settings.dnd &&
+    sessions.some(
+      (s) =>
+        s.status === "WAITING_APPROVAL" &&
+        s.approval_confidence === "confirmed" &&
+        s.risk_level === "high",
+    );
+  const hasCrimsonAlert = !settings.dnd && (counts.error > 0 || hasHighRiskApproval);
 
   const topUrgent = useMemo(() => {
     if (!isAlertExpanded) return null;
     return (
+      sessions.find(
+        (s) =>
+          s.status === "WAITING_APPROVAL" &&
+          s.approval_confidence === "confirmed" &&
+          s.risk_level === "high",
+      ) ??
       sessions.find((s) => s.status === "ERROR") ??
       sessions.find(isActionableSession) ??
       null
@@ -191,9 +206,9 @@ export function PillView({
   }
 
   // Action-Required / Error Expanded Telemetry Ticker:
-  const borderColor = hasError ? "var(--st-error-border)" : "var(--st-wait-border)";
-  const ledClass = hasError ? "led-error" : "led-wait";
-  const verbColor = hasError ? "var(--st-error)" : "var(--st-wait)";
+  const borderColor = hasCrimsonAlert ? "var(--st-error-border)" : "var(--st-wait-border)";
+  const ledClass = hasCrimsonAlert ? "led-error" : "led-wait";
+  const verbColor = hasCrimsonAlert ? "var(--st-error)" : "var(--st-wait)";
   const elapsed = topUrgent
     ? formatElapsed(topUrgent.status_changed_at_ms, nowMs)
     : "";
@@ -251,7 +266,7 @@ export function PillView({
           />
           <span
             className="font-mono-tabular px-1 text-[11px]"
-            style={{ color: hasError ? "var(--st-error)" : "var(--ink-2)" }}
+            style={{ color: hasCrimsonAlert ? "var(--st-error)" : "var(--ink-2)" }}
           >
             {counts.total_active > 0
               ? `${urgentCount}/${counts.total_active}`

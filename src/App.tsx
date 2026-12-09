@@ -35,6 +35,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: DEFAULT_THEME,
   font_preset: DEFAULT_FONT_PRESET,
   auto_wake_on_hook: true,
+  hotkey_toggle_drawer: "Alt+Shift+A",
+  hotkey_instant_jump: "Alt+Shift+J",
+  hotkey_toggle_pill: "Alt+Shift+P",
 };
 
 export default function App() {

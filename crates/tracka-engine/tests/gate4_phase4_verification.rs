@@ -76,6 +76,7 @@ fn make_test_session(
         model_name: None,
         status: SessionStatus::Idle,
         approval_confidence: None,
+        risk_level: None,
         status_reason: None,
         host_window: HostWindowRef::default(),
         transcript_path: None,

@@ -2,8 +2,9 @@ use serde::Serialize;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{
@@ -13,11 +14,12 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{
     AppSettings, CommunityPresetStatus, DetectReport, EngineConfig, HookBackupRecord,
-    IngestStatsSnapshot, StatusTransitionEvent, TrackaEngine,
+    IngestStatsSnapshot, InstantJumpDecision, PingPongJumpTracker, StatusTransitionEvent,
+    TrackaEngine,
 };
 use tracka_platform::{
     create_platform_bridge, foreground_matches_session, FocusOutcome, ForegroundInfo,
@@ -25,8 +27,8 @@ use tracka_platform::{
 };
 use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
-    write_launcher_config_in, AgentKind, EnvContext, LauncherConfig, RawHookEnvelope,
-    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
+    write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, LauncherConfig,
+    RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -56,12 +58,159 @@ fn should_expand_alert_pill(engine: &TrackaEngine) -> bool {
     !settings.dnd && (counts.waiting_action + counts.error > 0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    ToggleDrawer,
+    InstantJump,
+    TogglePill,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InstantJumpResult {
+    action: String,
+    session_id: Option<String>,
+    project_name: Option<String>,
+}
+
 struct AppState {
     engine: Arc<TrackaEngine>,
     platform: Arc<dyn PlatformBridge>,
     drawer_pinned: Arc<AtomicBool>,
     user_hid_pill: Arc<AtomicBool>,
     idle_stealth_until_active: Arc<AtomicBool>,
+    hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>>,
+    jump_tracker: Arc<Mutex<PingPongJumpTracker>>,
+    last_external_fg: Arc<Mutex<Option<ForegroundInfo>>>,
+}
+
+fn parse_desired_hotkeys(settings: &AppSettings) -> Result<Vec<(Shortcut, HotkeyAction, String)>, String> {
+    let mut out = Vec::with_capacity(3);
+    for (raw, action) in [
+        (&settings.hotkey_toggle_drawer, HotkeyAction::ToggleDrawer),
+        (&settings.hotkey_instant_jump, HotkeyAction::InstantJump),
+        (&settings.hotkey_toggle_pill, HotkeyAction::TogglePill),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sc = Shortcut::from_str(trimmed)
+            .map_err(|e| format!("无法解析快捷键 {} ({})", trimmed, e))?;
+        out.push((sc, action, trimmed.to_string()));
+    }
+    Ok(out)
+}
+
+fn apply_global_hotkeys(
+    app: &AppHandle,
+    registry: &RwLock<Vec<(Shortcut, HotkeyAction)>>,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let desired = parse_desired_hotkeys(settings)?;
+    let previous: Vec<(Shortcut, HotkeyAction)> = registry
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mgr = app.global_shortcut();
+    let _ = mgr.unregister_all();
+
+    let mut active = Vec::with_capacity(desired.len());
+    for (sc, action, label) in desired {
+        if let Err(err) = mgr.register(sc) {
+            // Roll back to previous working hotkeys so user never ends up without shortcuts
+            let _ = mgr.unregister_all();
+            for (old_sc, _) in &previous {
+                let _ = mgr.register(*old_sc);
+            }
+            return Err(format!(
+                "快捷键 {} 注册失败（可能已被系统或其他软件占用: {}）",
+                label, err
+            ));
+        }
+        active.push((sc, action));
+    }
+
+    if let Ok(mut guard) = registry.write() {
+        *guard = active;
+    }
+    Ok(())
+}
+
+fn execute_instant_jump(app: &AppHandle, state: &AppState) -> InstantJumpResult {
+    let sessions = state.engine.list_sessions(false);
+    let cur_fg = state.platform.get_foreground_window_info();
+    let ext_fg = state
+        .last_external_fg
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let decision = {
+        let Ok(mut tracker) = state.jump_tracker.lock() else {
+            return InstantJumpResult {
+                action: "none".to_string(),
+                session_id: None,
+                project_name: None,
+            };
+        };
+        tracker.decide_next(
+            &sessions,
+            cur_fg.as_ref(),
+            ext_fg.as_ref(),
+            std::process::id(),
+            now_epoch_ms(),
+        )
+    };
+
+    match decision {
+        InstantJumpDecision::JumpToSession(target) => {
+            if !state.drawer_pinned.load(Ordering::Relaxed) {
+                if let Some(drawer) = app.get_webview_window("drawer") {
+                    let _ = drawer.hide();
+                }
+            }
+            let outcome = state
+                .platform
+                .focus_session_window(&target.host_window)
+                .unwrap_or(FocusOutcome::NotFound);
+            let _ = state.engine.mark_read(&target.session_id);
+            InstantJumpResult {
+                action: if outcome == FocusOutcome::NotFound {
+                    "not_found".to_string()
+                } else {
+                    "jumped_to_session".to_string()
+                },
+                session_id: Some(target.session_id),
+                project_name: Some(target.project_name),
+            }
+        }
+        InstantJumpDecision::ReturnToOrigin(origin) => {
+            if !state.drawer_pinned.load(Ordering::Relaxed) {
+                if let Some(drawer) = app.get_webview_window("drawer") {
+                    let _ = drawer.hide();
+                }
+            }
+            let ok = state
+                .platform
+                .focus_foreground_window(&origin)
+                .unwrap_or(false);
+            InstantJumpResult {
+                action: if ok {
+                    "returned_to_origin".to_string()
+                } else {
+                    "origin_closed".to_string()
+                },
+                session_id: None,
+                project_name: Some(origin.window_title),
+            }
+        }
+        InstantJumpDecision::NothingToJump => InstantJumpResult {
+            action: "none".to_string(),
+            session_id: None,
+            project_name: None,
+        },
+    }
 }
 
 fn sync_launcher_config(engine: &TrackaEngine, quit_cooldown_until_ms: i64) {
@@ -225,13 +374,28 @@ fn cmd_update_settings(
 ) -> Result<AppSettings, String> {
     let prev = state.engine.get_settings();
     // Preserve authoritative pill_x / pill_y from SQLite so UI preference updates
-    // (theme, font, DND, notifications) never overwrite or teleport a dragged pill.
-    let merged = AppSettings {
+    // (theme, font, DND, notifications, hotkeys) never overwrite or teleport a dragged pill.
+    let mut merged = AppSettings {
         pill_x: prev.pill_x,
         pill_y: prev.pill_y,
         ..settings
     };
-    state.engine.update_settings(&merged)?;
+    merged.sanitize_appearance();
+    merged.validate_and_normalize_hotkeys()?;
+
+    let hotkeys_changed = prev.hotkey_toggle_drawer != merged.hotkey_toggle_drawer
+        || prev.hotkey_instant_jump != merged.hotkey_instant_jump
+        || prev.hotkey_toggle_pill != merged.hotkey_toggle_pill;
+
+    if hotkeys_changed {
+        apply_global_hotkeys(&app, &state.hotkey_bindings, &merged)?;
+    }
+    if let Err(e) = state.engine.update_settings(&merged) {
+        if hotkeys_changed {
+            let _ = apply_global_hotkeys(&app, &state.hotkey_bindings, &prev);
+        }
+        return Err(e);
+    }
     let saved = state.engine.get_settings();
 
     // Restore pill visibility ONLY when `hide_pill_in_fullscreen` transitions true -> false while hidden
@@ -362,6 +526,32 @@ fn cmd_hide_drawer(app: AppHandle) {
 fn cmd_hide_pill(app: AppHandle, state: State<'_, AppState>) {
     state.user_hid_pill.store(true, Ordering::Relaxed);
     hide_pill_silently(&app, state.platform.as_ref());
+}
+
+#[tauri::command]
+fn cmd_get_pill_visible(app: AppHandle, state: State<'_, AppState>) -> bool {
+    app.get_webview_window("pill")
+        .map(|p| pill_is_visible(&p, state.platform.as_ref()))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn cmd_toggle_pill(app: AppHandle, state: State<'_, AppState>) -> bool {
+    toggle_pill_window(
+        &app,
+        &state.engine,
+        state.user_hid_pill.as_ref(),
+        state.idle_stealth_until_active.as_ref(),
+        state.platform.as_ref(),
+    );
+    app.get_webview_window("pill")
+        .map(|p| pill_is_visible(&p, state.platform.as_ref()))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn cmd_instant_jump(app: AppHandle, state: State<'_, AppState>) -> InstantJumpResult {
+    execute_instant_jump(&app, &state)
 }
 
 #[tauri::command]
@@ -586,11 +776,13 @@ fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     if let Ok(hwnd) = pill.hwnd() {
         let _ = platform.resize_and_move_non_activating_pill(hwnd.0 as usize, tx, ty, tw, th);
         let _ = platform.show_non_activating_pill(hwnd.0 as usize, tx, ty);
+        let _ = app.emit("pill:visibility_changed", true);
         return;
     }
     let _ = pill.set_size(PhysicalSize::new(tw, th));
     let _ = pill.set_position(PhysicalPosition::new(tx, ty));
     let _ = pill.show();
+    let _ = app.emit("pill:visibility_changed", true);
 }
 
 fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge) {
@@ -600,9 +792,11 @@ fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge) {
     #[cfg(windows)]
     if let Ok(hwnd) = pill.hwnd() {
         let _ = platform.hide_pill_window(hwnd.0 as usize);
+        let _ = app.emit("pill:visibility_changed", false);
         return;
     }
     let _ = pill.hide();
+    let _ = app.emit("pill:visibility_changed", false);
 }
 
 fn toggle_pill_window(
@@ -722,8 +916,16 @@ fn dispatch_status_toast(
     } else {
         String::new()
     };
+    let high_risk_prefix = if s.status == SessionStatus::WaitingApproval
+        && s.risk_level == Some(CommandRiskLevel::High)
+    {
+        "[高危审批] "
+    } else {
+        ""
+    };
     let title = format!(
-        "[{}] {}{} · {}",
+        "{}[{}] {}{} · {}",
+        high_risk_prefix,
         s.agent.display_name(),
         s.project_name,
         idx_suffix,
@@ -763,8 +965,16 @@ fn dispatch_nag_toast(
         }
     }
     let mins = (nag.waited_ms / 60_000).max(1);
+    let high_risk_prefix = if nag.status == SessionStatus::WaitingApproval
+        && nag.risk_level == Some(CommandRiskLevel::High)
+    {
+        "[高危审批] "
+    } else {
+        ""
+    };
     let title = format!(
-        "[{}] {} 已搁置 {} 分钟",
+        "{}[{}] {} 已搁置 {} 分钟",
+        high_risk_prefix,
         nag.agent.display_name(),
         nag.project_name,
         mins
@@ -876,17 +1086,41 @@ fn setup_system_tray(
     user_hid_pill: Arc<AtomicBool>,
     idle_stealth_until_active: Arc<AtomicBool>,
 ) -> tauri::Result<()> {
+    let init_hotkeys = engine.get_settings();
+    let drawer_hk_hint = if init_hotkeys.hotkey_toggle_drawer.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", init_hotkeys.hotkey_toggle_drawer)
+    };
+    let jump_hk_hint = if init_hotkeys.hotkey_instant_jump.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", init_hotkeys.hotkey_instant_jump)
+    };
+    let pill_hk_hint = if init_hotkeys.hotkey_toggle_pill.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", init_hotkeys.hotkey_toggle_pill)
+    };
+
     let toggle_drawer_item = MenuItem::with_id(
         app,
         "toggle_drawer",
-        "打开 / 收起会话抽屉 (Alt+Shift+A)",
+        format!("打开 / 收起会话抽屉{}", drawer_hk_hint),
+        true,
+        None::<&str>,
+    )?;
+    let instant_jump_item = MenuItem::with_id(
+        app,
+        "instant_jump",
+        format!("秒跳最紧急窗口{}", jump_hk_hint),
         true,
         None::<&str>,
     )?;
     let toggle_pill_item = MenuItem::with_id(
         app,
         "toggle_pill",
-        "显示 / 隐藏悬浮胶囊",
+        format!("显示 / 隐藏悬浮胶囊{}", pill_hk_hint),
         true,
         None::<&str>,
     )?;
@@ -910,6 +1144,7 @@ fn setup_system_tray(
         app,
         &[
             &toggle_drawer_item,
+            &instant_jump_item,
             &toggle_pill_item,
             &toggle_dnd_item,
             &settings_item,
@@ -929,6 +1164,11 @@ fn setup_system_tray(
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle_drawer" => toggle_drawer_window(app, menu_platform.as_ref()),
+            "instant_jump" => {
+                if let Some(st) = app.try_state::<AppState>() {
+                    let _ = execute_instant_jump(app, &st);
+                }
+            }
             "toggle_pill" => toggle_pill_window(
                 app,
                 &menu_engine,
@@ -1152,20 +1392,67 @@ pub fn run() {
                 });
             }
 
-            // Register Global Shortcut: Alt+Shift+A -> toggle drawer
-            let shortcut_platform = Arc::clone(&platform);
+            // Register Customizable 3 Global Shortcuts:
+            // - Toggle Drawer (default Alt+Shift+A)
+            // - Batch Ping-Pong Instant Jump (default Alt+Shift+J)
+            // - Toggle Floating Pill without visiting system tray (default Alt+Shift+P)
+            let hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>> =
+                Arc::new(RwLock::new(Vec::new()));
+            let jump_tracker = Arc::new(Mutex::new(PingPongJumpTracker::default()));
+            let last_external_fg: Arc<Mutex<Option<ForegroundInfo>>> = Arc::new(Mutex::new(None));
+            if let Some(init_fg) = platform.get_foreground_window_info() {
+                if init_fg.process_id != std::process::id() && init_fg.hwnd != 0 {
+                    if let Ok(mut guard) = last_external_fg.lock() {
+                        *guard = Some(init_fg);
+                    }
+                }
+            }
+
+            let handler_bindings = Arc::clone(&hotkey_bindings);
             let _ = app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
-                        if event.state() == ShortcutState::Pressed
-                            && shortcut.matches(Modifiers::ALT | Modifiers::SHIFT, Code::KeyA)
-                        {
-                            toggle_drawer_window(app, shortcut_platform.as_ref());
+                        if event.state() != ShortcutState::Pressed {
+                            return;
+                        }
+                        let matched_action = handler_bindings
+                            .read()
+                            .ok()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|(sc, _)| sc == shortcut)
+                                    .map(|(_, act)| *act)
+                            });
+                        let Some(action) = matched_action else {
+                            return;
+                        };
+                        let Some(st) = app.try_state::<AppState>() else {
+                            return;
+                        };
+                        match action {
+                            HotkeyAction::ToggleDrawer => {
+                                toggle_drawer_window(app, st.platform.as_ref());
+                            }
+                            HotkeyAction::InstantJump => {
+                                let _ = execute_instant_jump(app, &st);
+                            }
+                            HotkeyAction::TogglePill => {
+                                toggle_pill_window(
+                                    app,
+                                    &st.engine,
+                                    st.user_hid_pill.as_ref(),
+                                    st.idle_stealth_until_active.as_ref(),
+                                    st.platform.as_ref(),
+                                );
+                            }
                         }
                     })
                     .build(),
             );
-            let _ = app.global_shortcut().register("Alt+Shift+A");
+            let initial_settings = engine.get_settings();
+            if let Err(err) = apply_global_hotkeys(&handle, &hotkey_bindings, &initial_settings) {
+                eprintln!("[TrackA] Global shortcut registration notice: {err}");
+            }
 
             // Push live session snapshots + dynamically morph pill & recolor tray icon on changes
             let emit_handle = handle.clone();
@@ -1291,7 +1578,13 @@ pub fn run() {
             let fg_user_hid = Arc::clone(&user_hid_pill);
             let fg_fs_hidden = Arc::clone(&auto_hidden_fullscreen);
             let fg_platform = Arc::clone(&platform);
+            let fg_last_ext = Arc::clone(&last_external_fg);
             let _ = platform.start_foreground_watcher(Arc::new(move |fg: ForegroundInfo| {
+                if fg.process_id != std::process::id() && fg.hwnd != 0 {
+                    if let Ok(mut ext_guard) = fg_last_ext.lock() {
+                        *ext_guard = Some(fg.clone());
+                    }
+                }
                 // (1) Optional fullscreen auto-hide (opt-in via `settings.hide_pill_in_fullscreen`,
                 // default false so pill floats non-actively over fullscreen videos without popping taskbar)
                 if let Some(eng) = fg_engine.upgrade() {
@@ -1324,6 +1617,9 @@ pub fn run() {
                 drawer_pinned,
                 user_hid_pill,
                 idle_stealth_until_active,
+                hotkey_bindings,
+                jump_tracker,
+                last_external_fg,
             });
             Ok(())
         })
@@ -1358,6 +1654,9 @@ pub fn run() {
             cmd_toggle_drawer,
             cmd_hide_drawer,
             cmd_hide_pill,
+            cmd_get_pill_visible,
+            cmd_toggle_pill,
+            cmd_instant_jump,
             cmd_snap_pill_position
         ])
         .run(tauri::generate_context!())

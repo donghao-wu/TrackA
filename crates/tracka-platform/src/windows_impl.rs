@@ -679,6 +679,19 @@ impl PlatformBridge for Win32PlatformBridge {
         Ok(FocusOutcome::NotFound)
     }
 
+    fn focus_foreground_window(&self, target: &ForegroundInfo) -> Result<bool, PlatformError> {
+        if target.hwnd == 0 || target.process_id == std::process::id() {
+            return Ok(false);
+        }
+        unsafe {
+            let hwnd = HWND(target.hwnd as *mut core::ffi::c_void);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return Ok(false);
+            }
+            Ok(activate_hwnd(hwnd))
+        }
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         collect_monitor_work_rects()
     }

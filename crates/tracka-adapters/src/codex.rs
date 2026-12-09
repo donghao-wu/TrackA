@@ -260,6 +260,7 @@ impl AgentAdapter for CodexAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: None,
             prompt_text: None,
             native_summary_title: None,
@@ -333,11 +334,17 @@ impl AgentAdapter for CodexAdapter {
             "PermissionRequest" | "approval-requested" => {
                 ev.status_transition = Some(SessionStatus::WaitingApproval);
                 ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
-                let msg = j
+                let tool_name = j.get("tool_name").and_then(Value::as_str);
+                let msg_raw = j
                     .get("message")
                     .or_else(|| j.get("command"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex 正在等待审批确认");
+                    .and_then(Value::as_str);
+                ev.risk_level = Some(crate::risk::classify_approval_risk(
+                    tool_name,
+                    j.get("tool_input").unwrap_or(j),
+                    msg_raw,
+                ));
+                let msg = msg_raw.unwrap_or("Codex 正在等待审批确认");
                 ev.status_reason = Some(scrub_secrets(&truncate_chars(msg, 96)));
             }
             "Interrupt" => {

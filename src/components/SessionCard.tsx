@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -9,6 +10,7 @@ import {
   formatAgentLabel,
   formatElapsed,
   toViewTransitionName,
+  type CommandRiskLevel,
   type FocusOutcome,
   type SessionRecord,
 } from "../types";
@@ -35,11 +37,12 @@ interface StatusMeta {
 function getStatusMeta(s: SessionRecord): StatusMeta {
   if (s.status === "WAITING_APPROVAL") {
     if (s.approval_confidence === "confirmed") {
+      const isHigh = s.risk_level === "high";
       return {
         label: "待审批",
-        ledClass: "led-wait",
-        textColor: "var(--st-wait)",
-        railColor: "var(--st-wait)",
+        ledClass: isHigh ? "led-error" : "led-wait",
+        textColor: isHigh ? "var(--st-error)" : "var(--st-wait)",
+        railColor: isHigh ? "var(--st-error)" : "var(--st-wait)",
       };
     }
     return {
@@ -95,22 +98,81 @@ function getStatusMeta(s: SessionRecord): StatusMeta {
   }
 }
 
+function getRiskBadgeMeta(level: CommandRiskLevel | null | undefined): {
+  label: string;
+  bg: string;
+  border: string;
+  color: string;
+  title: string;
+} | null {
+  switch (level) {
+    case "high":
+      return {
+        label: "高危",
+        bg: "var(--st-error-soft)",
+        border: "var(--st-error-border)",
+        color: "var(--st-error)",
+        title: "检测到破坏性删除、强制覆盖或敏感路径高危操作，请仔细核对命令后再放行",
+      };
+    case "medium":
+      return {
+        label: "变更",
+        bg: "var(--st-wait-soft)",
+        border: "var(--st-wait-border)",
+        color: "var(--st-wait)",
+        title: "包含文件修改、依赖安装或常规状态变更",
+      };
+    case "low":
+      return {
+        label: "只读",
+        bg: "var(--well)",
+        border: "var(--hairline)",
+        color: "var(--ink-3)",
+        title: "纯查询或本地测试验证命令",
+      };
+    default:
+      return null;
+  }
+}
+
 export function SessionCard({
   session,
   nowMs,
   enableViewTransition = false,
+  isSelected = false,
+  isExpanded,
+  onToggleExpand,
+  onSelect,
+  shortcutNumber = null,
 }: {
   session: SessionRecord;
   nowMs: number;
   enableViewTransition?: boolean;
+  isSelected?: boolean;
+  isExpanded?: boolean;
+  onToggleExpand?: (open: boolean) => void;
+  onSelect?: () => void;
+  shortcutNumber?: number | null;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const skipNextBlurSaveRef = useRef(false);
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  useEffect(() => {
+    if (isSelected && detailsRef.current) {
+      detailsRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [isSelected]);
 
   const meta = getStatusMeta(session);
+  const riskBadge =
+    session.status === "WAITING_APPROVAL" &&
+    session.approval_confidence === "confirmed"
+      ? getRiskBadgeMeta(session.risk_level)
+      : null;
   const elapsed = formatElapsed(session.status_changed_at_ms, nowMs);
   const doneSteps = session.context.steps.filter(
     (st) => st.status === "done",
@@ -176,8 +238,16 @@ export function SessionCard({
     }
   };
 
+  const controlledExpand = typeof isExpanded === "boolean" && Boolean(onToggleExpand);
   const rowStyle: CSSProperties = {
     borderBottom: "1px solid var(--hairline)",
+    ...(isSelected
+      ? {
+          outline: "1px solid var(--accent-border)",
+          outlineOffset: "-1px",
+          background: isExpanded ? undefined : "var(--hover)",
+        }
+      : {}),
     ...(enableViewTransition
       ? { viewTransitionName: toViewTransitionName(session.session_id) }
       : {}),
@@ -185,7 +255,10 @@ export function SessionCard({
 
   return (
     <details
-      className={`session-details relative ${enableViewTransition ? "session-vt-row" : ""}`}
+      ref={detailsRef}
+      {...(controlledExpand ? { open: isExpanded } : {})}
+      data-session-selected={isSelected ? "true" : undefined}
+      className={`session-details group/row relative ${enableViewTransition ? "session-vt-row" : ""}`}
       style={rowStyle}
     >
       {meta.railColor && (
@@ -196,8 +269,18 @@ export function SessionCard({
         />
       )}
 
-      {/* Default Collapsed Row: 1-second scan (Status + Elapsed + Project/Branch + Official Logo + Jump) */}
-      <summary className="cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)]">
+      {/* Default Collapsed Row: 1-second scan (Status + Risk + Elapsed + Project/Branch + Official Logo + Jump) */}
+      <summary
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button, a, input")) return;
+          onSelect?.();
+          if (controlledExpand && onToggleExpand) {
+            e.preventDefault();
+            onToggleExpand(!isExpanded);
+          }
+        }}
+        className="cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)]"
+      >
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
             <span className={`led-dot ${meta.ledClass}`} />
@@ -207,6 +290,19 @@ export function SessionCard({
             >
               {meta.label}
             </span>
+            {riskBadge && (
+              <span
+                title={riskBadge.title}
+                className="shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight"
+                style={{
+                  background: riskBadge.bg,
+                  border: `1px solid ${riskBadge.border}`,
+                  color: riskBadge.color,
+                }}
+              >
+                {riskBadge.label}
+              </span>
+            )}
             <span
               className="font-mono-tabular shrink-0 text-[11px]"
               style={{ color: "var(--ink-3)" }}
@@ -261,6 +357,21 @@ export function SessionCard({
             >
               <AgentLogo agent={session.agent} size={14} />
             </span>
+            {shortcutNumber !== null && shortcutNumber >= 1 && shortcutNumber <= 9 && (
+              <span
+                className={`font-mono-tabular rounded px-1 py-px text-[9.5px] transition-opacity ${
+                  isSelected ? "opacity-90" : "opacity-0 group-hover/row:opacity-70"
+                }`}
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-3)",
+                }}
+                title={`按数字键 ${shortcutNumber} 直接跳回此会话`}
+              >
+                {shortcutNumber}
+              </span>
+            )}
             <button
               type="button"
               onClick={(e) => void handleJump(e)}

@@ -238,6 +238,7 @@ impl AgentAdapter for GeminiCliAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: None,
             prompt_text: None,
             native_summary_title: None,
@@ -306,6 +307,13 @@ impl AgentAdapter for GeminiCliAdapter {
                 if lower.contains("permission") || lower.contains("approve") {
                     ev.status_transition = Some(SessionStatus::WaitingApproval);
                     ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                    let tool_name = j.get("tool_name").and_then(Value::as_str);
+                    let tool_input = j.get("tool_input").unwrap_or(j);
+                    ev.risk_level = Some(crate::risk::classify_approval_risk(
+                        tool_name,
+                        tool_input,
+                        if msg.is_empty() { None } else { Some(msg) },
+                    ));
                     ev.status_reason = Some(if msg.is_empty() {
                         "Gemini CLI 正在等待工具审批".to_string()
                     } else {

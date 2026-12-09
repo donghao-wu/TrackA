@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FONT_PRESETS,
@@ -26,6 +26,155 @@ function envParam(env: DetectReport["environment"]): string | null {
 
 function reportRowKey(rep: DetectReport): string {
   return `${agentKey(rep.agent)}@${envParam(rep.environment) ?? "native"}`;
+}
+
+const DEFAULT_HOTKEYS = {
+  hotkey_toggle_drawer: "Alt+Shift+A",
+  hotkey_instant_jump: "Alt+Shift+J",
+  hotkey_toggle_pill: "Alt+Shift+P",
+} as const;
+
+function mapDomCodeToCanonicalKey(code: string, key: string): string | null {
+  if (code.startsWith("Key") && code.length === 4) {
+    return code.slice(3).toUpperCase();
+  }
+  if (code.startsWith("Digit") && code.length === 6) {
+    return code.slice(5);
+  }
+  if (/^F([1-9]|1[0-2])$/.test(code)) {
+    return code;
+  }
+  const directMap: Record<string, string> = {
+    Space: "Space",
+    Tab: "Tab",
+    Enter: "Enter",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown",
+    Insert: "Insert",
+    ArrowUp: "ArrowUp",
+    ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft",
+    ArrowRight: "ArrowRight",
+    Backquote: "Backquote",
+    Minus: "Minus",
+    Equal: "Equal",
+    BracketLeft: "BracketLeft",
+    BracketRight: "BracketRight",
+    Backslash: "Backslash",
+    Semicolon: "Semicolon",
+    Quote: "Quote",
+    Comma: "Comma",
+    Period: "Period",
+    Slash: "Slash",
+  };
+  if (directMap[code]) {
+    return directMap[code];
+  }
+  if (key.length === 1 && /[a-zA-Z0-9]/.test(key)) {
+    return key.toUpperCase();
+  }
+  return null;
+}
+
+function HotkeyRecorder({
+  value,
+  onCommit,
+  onInvalidHint,
+  label,
+}: {
+  value: string;
+  onCommit: (next: string) => void;
+  onInvalidHint: (msg: string) => void;
+  label: string;
+}) {
+  const [recording, setRecording] = useState(false);
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === "Escape") {
+      setRecording(false);
+      return;
+    }
+
+    if (
+      (e.key === "Backspace" || e.key === "Delete") &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      setRecording(false);
+      onCommit("");
+      return;
+    }
+
+    if (
+      e.key === "Control" ||
+      e.key === "Shift" ||
+      e.key === "Alt" ||
+      e.key === "Meta"
+    ) {
+      return;
+    }
+
+    if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      onInvalidHint("全局快捷键需至少配合一个修饰键 (Alt / Ctrl / Shift / Win)");
+      return;
+    }
+
+    const mainKey = mapDomCodeToCanonicalKey(e.code, e.key);
+    if (!mainKey) {
+      onInvalidHint(`暂不支持该按键 (${e.code || e.key})，请换用字母、数字或功能键`);
+      return;
+    }
+
+    const mods: string[] = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    if (e.metaKey) mods.push("Super");
+
+    const combo = `${mods.join("+")}+${mainKey}`;
+    setRecording(false);
+    onCommit(combo);
+  };
+
+  return (
+    <button
+      type="button"
+      data-hotkey-recorder={recording ? "true" : undefined}
+      onClick={() => setRecording((r) => !r)}
+      onBlur={() => setRecording(false)}
+      onKeyDown={handleKeyDown}
+      aria-label={`录制快捷键: ${label}`}
+      title={
+        recording
+          ? "按下组合键完成设置；按 Backspace 停用；按 Esc 取消"
+          : "点击录制自定义快捷键（录制时按 Backspace 可停用）"
+      }
+      className="font-mono-tabular h-6 min-w-[104px] cursor-pointer rounded px-2 text-[11px] transition-colors outline-none"
+      style={
+        recording
+          ? {
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent)",
+              color: "var(--accent)",
+            }
+          : {
+              background: "var(--well)",
+              border: "1px solid var(--hairline)",
+              color: value ? "var(--ink)" : "var(--ink-3)",
+            }
+      }
+    >
+      {recording ? "按下组合键..." : value || "已停用"}
+    </button>
+  );
 }
 
 function ToggleSwitch({
@@ -76,7 +225,9 @@ export function AgentsSettingsPanel({
   const [adaptersDir, setAdaptersDir] = useState<string>("");
   const [autostart, setAutostart] = useState<boolean>(false);
   const [busyRow, setBusyRow] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(
+    null,
+  );
 
   const activeTheme = sanitizeTheme(settings.theme);
   const activeFont = sanitizeFontPreset(settings.font_preset);
@@ -96,7 +247,7 @@ export function AgentsSettingsPanel({
       setAdaptersDir(dirPath);
       setAutostart(Boolean(autoOn));
     } catch (err) {
-      setNotice(`扫描失败: ${String(err)}`);
+      setNotice({ text: `扫描失败: ${String(err)}`, isError: true });
     }
   };
 
@@ -116,32 +267,40 @@ export function AgentsSettingsPanel({
           agent: key,
           env,
         });
-        setNotice(`已卸载 ${formatAgentLabel(rep.agent)}`);
+        setNotice({ text: `已卸载 ${formatAgentLabel(rep.agent)}` });
       } else {
         await invoke<DetectReport>("cmd_install_agent_hooks", {
           agent: key,
           env,
         });
-        setNotice(`已接入 ${formatAgentLabel(rep.agent)}`);
+        setNotice({ text: `已接入 ${formatAgentLabel(rep.agent)}` });
       }
       await refresh();
     } catch (err) {
-      setNotice(`操作失败: ${String(err)}`);
+      setNotice({ text: `操作失败: ${String(err)}`, isError: true });
     } finally {
       setBusyRow(null);
     }
   };
 
   const updateSetting = async (patch: Partial<AppSettings>) => {
+    const prev = settings;
     const next: AppSettings = { ...settings, ...patch };
     onSettingsChange(next);
+    setNotice(null);
     try {
       const saved = await invoke<AppSettings>("cmd_update_settings", {
         settings: next,
       });
       onSettingsChange(saved);
     } catch (err) {
-      setNotice(`保存设置失败: ${String(err)}`);
+      onSettingsChange(prev);
+      void invoke<AppSettings>("cmd_get_settings")
+        .then((authoritative) => {
+          if (authoritative) onSettingsChange(authoritative);
+        })
+        .catch(() => {});
+      setNotice({ text: String(err), isError: true });
     }
   };
 
@@ -154,7 +313,7 @@ export function AgentsSettingsPanel({
       setAutostart(saved);
     } catch (err) {
       setAutostart(!next);
-      setNotice(`开机自启设置失败: ${String(err)}`);
+      setNotice({ text: `开机自启设置失败: ${String(err)}`, isError: true });
     }
   };
 
@@ -165,16 +324,16 @@ export function AgentsSettingsPanel({
     try {
       if (preset.enabled) {
         await invoke("cmd_remove_custom_adapter", { adapterId: preset.id });
-        setNotice(`已停用 ${preset.display_name}`);
+        setNotice({ text: `已停用 ${preset.display_name}` });
       } else {
         await invoke<DetectReport>("cmd_enable_community_preset", {
           presetId: preset.id,
         });
-        setNotice(`已启用 ${preset.display_name}`);
+        setNotice({ text: `已启用 ${preset.display_name}` });
       }
       await refresh();
     } catch (err) {
-      setNotice(`扩展操作失败: ${String(err)}`);
+      setNotice({ text: `扩展操作失败: ${String(err)}`, isError: true });
     } finally {
       setBusyRow(null);
     }
@@ -185,9 +344,9 @@ export function AgentsSettingsPanel({
     try {
       const count = await invoke<number>("cmd_reload_custom_adapters");
       await refresh();
-      setNotice(`已重载 ${count} 个 JSON 扩展`);
+      setNotice({ text: `已重载 ${count} 个 JSON 扩展` });
     } catch (err) {
-      setNotice(`重载失败: ${String(err)}`);
+      setNotice({ text: `重载失败: ${String(err)}`, isError: true });
     } finally {
       setBusyRow(null);
     }
@@ -271,12 +430,12 @@ export function AgentsSettingsPanel({
         <div
           className="px-3.5 py-1.5 text-[11px]"
           style={{
-            background: "var(--well)",
+            background: notice.isError ? "var(--st-error-soft)" : "var(--well)",
             borderBottom: "1px solid var(--hairline)",
-            color: "var(--st-done)",
+            color: notice.isError ? "var(--st-error)" : "var(--st-done)",
           }}
         >
-          {notice}
+          {notice.text}
         </div>
       )}
 
@@ -360,6 +519,87 @@ export function AgentsSettingsPanel({
               );
             })}
           </div>
+        </div>
+      </section>
+
+      {/* Global Keyboard Shortcuts (Instant Live Rebind) */}
+      <section
+        className="space-y-1.5 px-3.5 py-2.5"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center justify-between">
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            全局快捷键
+          </h2>
+          {(settings.hotkey_toggle_drawer !==
+            DEFAULT_HOTKEYS.hotkey_toggle_drawer ||
+            settings.hotkey_instant_jump !==
+              DEFAULT_HOTKEYS.hotkey_instant_jump ||
+            settings.hotkey_toggle_pill !==
+              DEFAULT_HOTKEYS.hotkey_toggle_pill) && (
+            <button
+              type="button"
+              onClick={() => void updateSetting({ ...DEFAULT_HOTKEYS })}
+              className="cursor-pointer text-[10.5px] transition-opacity hover:opacity-80"
+              style={{ color: "var(--accent)" }}
+            >
+              恢复默认
+            </button>
+          )}
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 py-1"
+          title="在任意桌面位置快速唤出或收起 TrackA 会话主抽屉"
+        >
+          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+            呼出 / 收起主抽屉
+          </span>
+          <HotkeyRecorder
+            value={settings.hotkey_toggle_drawer}
+            label="呼出或收起主抽屉"
+            onCommit={(next) =>
+              void updateSetting({ hotkey_toggle_drawer: next })
+            }
+            onInvalidHint={(msg) => setNotice({ text: msg, isError: true })}
+          />
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 py-1"
+          title="零鼠标一键跳往最紧急待处理窗口；全部处理完毕再按一次自动弹回原工作窗"
+        >
+          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+            秒跳紧急窗口 (往返)
+          </span>
+          <HotkeyRecorder
+            value={settings.hotkey_instant_jump}
+            label="秒跳紧急窗口"
+            onCommit={(next) =>
+              void updateSetting({ hotkey_instant_jump: next })
+            }
+            onInvalidHint={(msg) => setNotice({ text: msg, isError: true })}
+          />
+        </div>
+
+        <div
+          className="flex items-center justify-between gap-2 py-1"
+          title="胶囊被手动关闭后，免翻找系统托盘直接一键召回桌面"
+        >
+          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+            显示 / 隐藏悬浮胶囊
+          </span>
+          <HotkeyRecorder
+            value={settings.hotkey_toggle_pill}
+            label="显示或隐藏悬浮胶囊"
+            onCommit={(next) =>
+              void updateSetting({ hotkey_toggle_pill: next })
+            }
+            onInvalidHint={(msg) => setNotice({ text: msg, isError: true })}
+          />
         </div>
       </section>
 

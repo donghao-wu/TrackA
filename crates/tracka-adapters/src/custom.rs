@@ -461,6 +461,7 @@ impl AgentAdapter for DeclarativeCustomAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: reason.clone(),
             prompt_text,
             native_summary_title: None,
@@ -490,6 +491,11 @@ impl AgentAdapter for DeclarativeCustomAdapter {
             "WAITING_APPROVAL" => {
                 ev.status_transition = Some(SessionStatus::WaitingApproval);
                 ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                ev.risk_level = Some(crate::risk::classify_approval_risk(
+                    tool_name,
+                    j.get("tool_input").unwrap_or(j),
+                    reason.as_deref(),
+                ));
                 if ev.status_reason.is_none() {
                     ev.status_reason = Some(format!("{} 请求权限审批", self.spec.display_name));
                 }

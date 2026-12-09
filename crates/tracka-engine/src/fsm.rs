@@ -5,8 +5,8 @@ use tracka_adapters::cleaner::{
 };
 use tracka_adapters::{resolve_host_readable_path, AgentAdapter, NormalizedEvent};
 use tracka_protocol::{
-    AgentKind, ContextSnapshot, GoalSource, HostWindowRef, SessionFlags, SessionRecord,
-    SessionStatus, StepItem,
+    AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, GoalSource, HostWindowRef,
+    SessionFlags, SessionRecord, SessionStatus, StepItem,
 };
 
 fn build_cursor_deep_link(workspace_path: &str) -> String {
@@ -104,6 +104,7 @@ pub fn apply_normalized_event(
                 model_name: ev.model_name.clone(),
                 status: ev.status_transition.unwrap_or(SessionStatus::Idle),
                 approval_confidence: None,
+                risk_level: None,
                 status_reason: None,
                 host_window: HostWindowRef {
                     agent_pid: ev.agent_pid,
@@ -279,6 +280,15 @@ pub fn apply_normalized_event(
             rec.nag_sent = false;
         }
         rec.approval_confidence = ev.approval_confidence;
+        if next_status == SessionStatus::WaitingApproval {
+            rec.risk_level = if ev.approval_confidence == Some(ApprovalConfidence::Confirmed) {
+                ev.risk_level.or(Some(CommandRiskLevel::Medium))
+            } else {
+                ev.risk_level
+            };
+        } else {
+            rec.risk_level = None;
+        }
         if let Some(reason) = ev.status_reason {
             rec.status_reason = Some(scrub_secrets(&reason));
         } else if matches!(next_status, SessionStatus::Running | SessionStatus::Idle) {

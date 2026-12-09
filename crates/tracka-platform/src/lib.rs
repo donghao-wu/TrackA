@@ -330,6 +330,9 @@ pub trait PlatformBridge: Send + Sync {
         Ok(())
     }
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError>;
+    fn focus_foreground_window(&self, _target: &ForegroundInfo) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;
 
     /// Returns the OS desktop/session surface name when detectable (e.g. `"Default"` on Windows).

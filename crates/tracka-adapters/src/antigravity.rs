@@ -191,6 +191,7 @@ impl AgentAdapter for AntigravityAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: None,
             prompt_text: j
                 .get("lastUserInput")

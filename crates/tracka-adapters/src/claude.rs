@@ -196,6 +196,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             model_name,
             status_transition: None,
             approval_confidence: None,
+            risk_level: None,
             status_reason: None,
             prompt_text: None,
             native_summary_title: None,
@@ -277,11 +278,20 @@ impl AgentAdapter for ClaudeCodeAdapter {
             "PermissionRequest" => {
                 ev.status_transition = Some(SessionStatus::WaitingApproval);
                 ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                let msg_opt = j.get("message").and_then(Value::as_str);
+                ev.risk_level = Some(crate::risk::classify_approval_risk(
+                    if tool_name.is_empty() {
+                        None
+                    } else {
+                        Some(tool_name)
+                    },
+                    tool_input,
+                    msg_opt,
+                ));
                 let summary = if !tool_name.is_empty() {
                     format!("请求授权 {}", format_claude_tool_summary(tool_name, tool_input))
                 } else {
-                    j.get("message")
-                        .and_then(Value::as_str)
+                    msg_opt
                         .map(|m| scrub_secrets(&truncate_chars(m, 96)))
                         .unwrap_or_else(|| "请求执行工具权限确认".to_string())
                 };
@@ -297,6 +307,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 if lower.contains("permission") || lower.contains("approve") {
                     ev.status_transition = Some(SessionStatus::WaitingApproval);
                     ev.approval_confidence = Some(ApprovalConfidence::Confirmed);
+                    ev.risk_level = Some(crate::risk::classify_approval_risk(
+                        if tool_name.is_empty() {
+                            None
+                        } else {
+                            Some(tool_name)
+                        },
+                        tool_input,
+                        if msg.is_empty() { None } else { Some(msg) },
+                    ));
                     ev.status_reason = Some(if msg.is_empty() {
                         "等待权限确认".to_string()
                     } else {

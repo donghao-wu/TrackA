@@ -457,3 +457,29 @@ export function RefreshIcon({ size = 12, className = "" }: IconProps) {
     </svg>
   );
 }
+
+export function PillCapsuleIcon({
+  size = 13,
+  hidden = false,
+  className = "",
+}: IconProps & { hidden?: boolean }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <rect x="2.5" y="7" width="19" height="10" rx="5" />
+      <circle cx="8" cy="12" r="1.8" fill="currentColor" stroke="none" />
+      <line x1="12.5" y1="12" x2="17" y2="12" />
+      {hidden && <line x1="4" y1="20" x2="20" y2="4" />}
+    </svg>
+  );
+}
