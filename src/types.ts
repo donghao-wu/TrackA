@@ -161,6 +161,24 @@ export interface InstantJumpResult {
   project_name: string | null;
 }
 
+export interface GitFileStat {
+  rel_path: string;
+  insertions: number;
+  deletions: number;
+  is_binary: boolean;
+  is_untracked: boolean;
+}
+
+export interface GitDiffSnapshot {
+  is_git_repo: boolean;
+  branch: string | null;
+  files: GitFileStat[];
+  total_insertions: number;
+  total_deletions: number;
+  truncated: boolean;
+  captured_at_ms: number;
+}
+
 export interface DetectReport {
   agent: string | { custom: string };
   environment: { type: string; distro?: string };

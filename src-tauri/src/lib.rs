@@ -27,9 +27,9 @@ use tracka_platform::{
 };
 use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
-    write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, LauncherConfig,
-    RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
-    UsageReportPayload,
+    write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, GitDiffSnapshot,
+    LauncherConfig, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts,
+    StaleNagEvent, UsageReportPayload,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -451,6 +451,48 @@ async fn cmd_rescan_usage_logs(state: State<'_, AppState>) -> Result<usize, Stri
     tauri::async_runtime::spawn_blocking(move || engine.rescan_local_usage_logs())
         .await
         .map_err(|e| format!("Token 日志重扫任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn cmd_get_workspace_git_diff(
+    state: State<'_, AppState>,
+    session_id: String,
+    force_refresh: Option<bool>,
+) -> Result<GitDiffSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || engine.get_workspace_git_diff(&session_id, force))
+        .await
+        .map_err(|e| format!("Git 变更读取任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn cmd_get_file_diff_preview(
+    state: State<'_, AppState>,
+    session_id: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.get_file_diff_preview(&session_id, &rel_path)
+    })
+    .await
+    .map_err(|e| format!("文件 Diff 预览任务异常: {}", e))?
+}
+
+#[tauri::command]
+fn cmd_open_workspace_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    rel_path: String,
+) -> Result<bool, String> {
+    let uri = state
+        .engine
+        .resolve_workspace_file_deep_link(&session_id, &rel_path)?;
+    state
+        .platform
+        .open_deep_link(&uri)
+        .map_err(|e| format!("打开 IDE 深链失败: {}", e))
 }
 
 #[tauri::command]
@@ -1777,6 +1819,9 @@ pub fn run() {
             cmd_export_handoff_markdown,
             cmd_get_usage_report,
             cmd_rescan_usage_logs,
+            cmd_get_workspace_git_diff,
+            cmd_get_file_diff_preview,
+            cmd_open_workspace_file,
             cmd_set_hotkey_recording,
             cmd_jump_to_session,
             cmd_get_settings,

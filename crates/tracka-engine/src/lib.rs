@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod fsm;
+pub mod git_diff;
 pub mod handoff;
 pub mod ingest;
 pub mod storage;
@@ -12,6 +13,10 @@ pub use engine::{
     StatusTransitionEvent, TrackaEngine, DEFAULT_CONTEXT_CRITICAL_TOKENS,
     DEFAULT_CONTEXT_WARN_TOKENS, DEFAULT_HOTKEY_INSTANT_JUMP, DEFAULT_HOTKEY_TOGGLE_DRAWER,
     DEFAULT_HOTKEY_TOGGLE_PILL,
+};
+pub use git_diff::{
+    build_ide_file_deep_link, collect_file_diff_preview, collect_workspace_git_diff,
+    validate_git_rel_path,
 };
 pub use handoff::export_session_handoff_markdown;
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};

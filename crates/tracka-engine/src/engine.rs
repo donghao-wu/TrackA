@@ -1,4 +1,8 @@
 use crate::fsm::{apply_normalized_event, FsmApplyOutcome};
+use crate::git_diff::{
+    build_ide_file_deep_link, collect_file_diff_preview, collect_workspace_git_diff,
+    validate_git_rel_path, GitDiffCache,
+};
 use crate::handoff::export_session_handoff_markdown;
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
@@ -28,8 +32,8 @@ use tracka_adapters::{
 use tracka_platform::{foreground_matches_session, ForegroundInfo};
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
-    EnvContext, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
-    UsageReportPayload,
+    EnvContext, GitDiffSnapshot, RawHookEnvelope, SessionRecord, SessionStatus,
+    SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
 };
 
 pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
@@ -545,6 +549,7 @@ struct CoreShared {
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
     transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
     telemetry_scan_running: AtomicBool,
+    git_diff_cache: Mutex<GitDiffCache>,
 }
 
 struct AtomicFlagGuard<'a>(&'a AtomicBool);
@@ -802,6 +807,7 @@ impl TrackaEngine {
             nag_listeners: Mutex::new(Vec::new()),
             transition_listeners: Mutex::new(Vec::new()),
             telemetry_scan_running: AtomicBool::new(false),
+            git_diff_cache: Mutex::new(GitDiffCache::default()),
         });
         // Load any declarative community adapters already present in `<data_dir>/adapters/*.json`
         let existing_custom_dir = core.custom_adapters_dir();
@@ -1048,6 +1054,101 @@ impl TrackaEngine {
         now_ms: i64,
     ) -> usize {
         self.core.run_telemetry_scan_exclusive(roots, now_ms)
+    }
+
+    pub fn get_workspace_git_diff(
+        &self,
+        session_id: &str,
+        force_refresh: bool,
+    ) -> Result<GitDiffSnapshot, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let Some(ws) = session
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(GitDiffSnapshot {
+                is_git_repo: false,
+                captured_at_ms: now_epoch_ms(),
+                ..GitDiffSnapshot::default()
+            });
+        };
+
+        if !force_refresh {
+            if let Ok(mut cache) = self.core.git_diff_cache.lock() {
+                if let Some(hit) = cache.get_fresh(&session.environment, ws) {
+                    return Ok(hit);
+                }
+            }
+        }
+
+        let snap = collect_workspace_git_diff(&session.environment, ws)?;
+        if let Ok(mut cache) = self.core.git_diff_cache.lock() {
+            cache.put(&session.environment, ws, snap.clone());
+        }
+        Ok(snap)
+    }
+
+    pub fn get_file_diff_preview(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+    ) -> Result<String, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let ws = session
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "该会话未关联本地工作区".to_string())?;
+        collect_file_diff_preview(&session.environment, ws, rel_path)
+    }
+
+    pub fn resolve_workspace_file_deep_link(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+    ) -> Result<String, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let ws = session
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "该会话未关联本地工作区".to_string())?;
+        let clean_rel = validate_git_rel_path(rel_path, Some(ws))
+            .ok_or_else(|| "非法或越界的文件相对路径".to_string())?;
+
+        // Symlink containment guard on native workspaces before opening IDE URI
+        if !matches!(session.environment, EnvContext::Wsl { .. }) {
+            let ws_path = Path::new(ws);
+            if let Ok(canon_ws) = fs::canonicalize(ws_path) {
+                let candidate = canon_ws.join(&clean_rel);
+                if candidate.exists() {
+                    if let Ok(canon_target) = fs::canonicalize(&candidate) {
+                        if !canon_target.starts_with(&canon_ws) {
+                            return Err("检测到指向工作区外的符号链接，已拒绝打开".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        build_ide_file_deep_link(
+            &session.agent,
+            session.host_window.host_app.as_deref(),
+            &session.environment,
+            ws,
+            &clean_rel,
+        )
+        .ok_or_else(|| "无法为该路径构造安全的 IDE 深链".to_string())
     }
 
     pub fn adapters_dir(&self) -> PathBuf {

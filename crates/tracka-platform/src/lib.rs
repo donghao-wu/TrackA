@@ -200,17 +200,23 @@ pub fn compute_drawer_anchor_in_monitors(
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
-/// Strict IDE deep-link scheme allowlist (BH-07) preventing arbitrary executable/file launch
+/// Strict IDE deep-link scheme allowlist (BH-07 / Phase 9) preventing arbitrary executable/file launch
 /// through `ShellExecuteW` (Windows) or `/usr/bin/open` (macOS).
 pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b < 0x20 || b == b'"' || b == 0x7f)
+        || trimmed.len() > 2048
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == b'"' || b == b'\'' || b == b'`' || b == 0x7f)
         || trimmed.contains("..")
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e%2e") || lower.contains("%2e.") || lower.contains(".%2e") {
+        return false;
+    }
     const ALLOWED_PREFIXES: &[&str] = &[
         "cursor://",
         "vscode://",
@@ -331,6 +337,9 @@ pub trait PlatformBridge: Send + Sync {
     }
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError>;
     fn focus_foreground_window(&self, _target: &ForegroundInfo) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+    fn open_deep_link(&self, _uri: &str) -> Result<bool, PlatformError> {
         Ok(false)
     }
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;

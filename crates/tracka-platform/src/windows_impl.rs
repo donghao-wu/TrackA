@@ -692,6 +692,13 @@ impl PlatformBridge for Win32PlatformBridge {
         }
     }
 
+    fn open_deep_link(&self, uri: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_deep_link_uri(uri) {
+            return Ok(false);
+        }
+        Ok(open_uri_via_shell(uri))
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         collect_monitor_work_rects()
     }

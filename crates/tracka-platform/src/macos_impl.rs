@@ -333,6 +333,16 @@ impl PlatformBridge for MacosPlatformBridge {
         Ok(false)
     }
 
+    fn open_deep_link(&self, uri: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_deep_link_uri(uri) {
+            return Ok(false);
+        }
+        if let Ok(st) = Command::new("/usr/bin/open").arg(uri).status() {
+            return Ok(st.success());
+        }
+        Ok(false)
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         query_monitor_work_rects()
     }

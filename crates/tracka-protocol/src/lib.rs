@@ -467,6 +467,30 @@ pub struct StaleNagEvent {
     pub waited_ms: i64,
 }
 
+/// Per-file diff line count summary produced by on-demand `git diff --numstat` (PRD v0.2 M5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileStat {
+    pub rel_path: String,
+    pub insertions: u64,
+    pub deletions: u64,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub is_untracked: bool,
+}
+
+/// On-demand workspace Git diff snapshot cached per workspace for 5 seconds (PRD v0.2 M5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffSnapshot {
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub files: Vec<GitFileStat>,
+    pub total_insertions: u64,
+    pub total_deletions: u64,
+    pub truncated: bool,
+    pub captured_at_ms: i64,
+}
+
 /// Local daemon discovery metadata persisted at `~/.tracka/runtime.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeDiscovery {

@@ -13,6 +13,7 @@ import {
   toViewTransitionName,
   type CommandRiskLevel,
   type FocusOutcome,
+  type GitDiffSnapshot,
   type SessionRecord,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
@@ -21,11 +22,13 @@ import {
   ArchiveIcon,
   BellOffIcon,
   CheckIcon,
+  ChevronDownIcon,
   CircleOutlineIcon,
   CopyIcon,
   JumpIcon,
   NoteIcon,
   PinIcon,
+  RefreshIcon,
 } from "./Icons";
 
 interface StatusMeta {
@@ -163,8 +166,100 @@ export function SessionCard({
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [gitDiff, setGitDiff] = useState<GitDiffSnapshot | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [showAllGitFiles, setShowAllGitFiles] = useState(false);
+  const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
+  const [diffPreviewText, setDiffPreviewText] = useState<string | null>(null);
+  const [diffPreviewLoading, setDiffPreviewLoading] = useState(false);
   const skipNextBlurSaveRef = useRef(false);
   const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const diffReqSeqRef = useRef(0);
+  const previewReqSeqRef = useRef(0);
+
+  const controlledExpand = typeof isExpanded === "boolean" && Boolean(onToggleExpand);
+  const effectiveOpen = controlledExpand ? Boolean(isExpanded) : uncontrolledOpen;
+
+  const loadGitDiff = async (forceRefresh: boolean) => {
+    if (!session.workspace_path) return;
+    const seq = ++diffReqSeqRef.current;
+    setDiffLoading(true);
+    try {
+      const snap = await invoke<GitDiffSnapshot>("cmd_get_workspace_git_diff", {
+        sessionId: session.session_id,
+        forceRefresh,
+      });
+      if (seq === diffReqSeqRef.current) {
+        setGitDiff(snap);
+      }
+    } catch {
+      // Non-git or inaccessible workspace fails silently with zero UI noise
+    } finally {
+      if (seq === diffReqSeqRef.current) {
+        setDiffLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!effectiveOpen || !session.workspace_path) return;
+    void loadGitDiff(false);
+  }, [effectiveOpen, session.session_id, session.workspace_path, session.last_heartbeat_at_ms]);
+
+  useEffect(() => {
+    if (!effectiveOpen) {
+      setActiveDiffFile(null);
+      setDiffPreviewText(null);
+      setDiffPreviewLoading(false);
+    }
+  }, [effectiveOpen]);
+
+  const handleOpenFileInIde = async (relPath: string) => {
+    try {
+      const opened = await invoke<boolean>("cmd_open_workspace_file", {
+        sessionId: session.session_id,
+        relPath,
+      });
+      if (!opened) {
+        setJumpFeedback(`未能调起 IDE 打开 ${relPath}`);
+        setTimeout(() => setJumpFeedback(null), 2600);
+      }
+    } catch (err) {
+      setJumpFeedback(`打开文件失败: ${String(err)}`);
+      setTimeout(() => setJumpFeedback(null), 2600);
+    }
+  };
+
+  const handleToggleFilePreview = async (relPath: string) => {
+    if (activeDiffFile === relPath) {
+      setActiveDiffFile(null);
+      setDiffPreviewText(null);
+      setDiffPreviewLoading(false);
+      return;
+    }
+    const seq = ++previewReqSeqRef.current;
+    setActiveDiffFile(relPath);
+    setDiffPreviewText(null);
+    setDiffPreviewLoading(true);
+    try {
+      const text = await invoke<string>("cmd_get_file_diff_preview", {
+        sessionId: session.session_id,
+        relPath,
+      });
+      if (seq === previewReqSeqRef.current) {
+        setDiffPreviewText(text);
+      }
+    } catch (err) {
+      if (seq === previewReqSeqRef.current) {
+        setDiffPreviewText(`无法获取 Diff 预览: ${String(err)}`);
+      }
+    } finally {
+      if (seq === previewReqSeqRef.current) {
+        setDiffPreviewLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
     if (isSelected && detailsRef.current) {
@@ -247,7 +342,6 @@ export function SessionCard({
     }
   };
 
-  const controlledExpand = typeof isExpanded === "boolean" && Boolean(onToggleExpand);
   const rowStyle: CSSProperties = {
     borderBottom: "1px solid var(--hairline)",
     ...(isSelected
@@ -266,6 +360,11 @@ export function SessionCard({
     <details
       ref={detailsRef}
       {...(controlledExpand ? { open: isExpanded } : {})}
+      onToggle={(e) => {
+        if (!controlledExpand) {
+          setUncontrolledOpen((e.currentTarget as HTMLDetailsElement).open);
+        }
+      }}
       data-session-selected={isSelected ? "true" : undefined}
       className={`session-details group/row relative ${enableViewTransition ? "session-vt-row" : ""}`}
       style={rowStyle}
@@ -574,33 +673,299 @@ export function SessionCard({
             </div>
           )}
 
-          {/* Modified Files */}
-          {session.context.modified_files.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {session.context.modified_files.slice(-6).map((f) => (
-                <span
-                  key={f}
-                  title={f}
-                  className="font-mono-tabular max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10.5px]"
-                  style={{
-                    background: "var(--shell-solid)",
-                    border: "1px solid var(--hairline)",
-                    color: "var(--ink-2)",
-                  }}
-                >
-                  {f}
-                </span>
-              ))}
-              {session.context.modified_files.length > 6 && (
-                <span
-                  className="font-mono-tabular px-1 text-[10.5px]"
-                  style={{ color: "var(--ink-3)" }}
-                >
-                  +{session.context.modified_files.length - 6}
-                </span>
-              )}
-            </div>
-          )}
+          {/* Workspace Git Diff Stats, File Chips & Inline 40-Line Scrubbed Diff Preview (Phase 9) */}
+          {(() => {
+            const liveFiles = gitDiff?.is_git_repo ? gitDiff.files : [];
+            const livePathSet = new Set(
+              liveFiles.map((f) => f.rel_path.replace(/\\/g, "/").toLowerCase()),
+            );
+            const liveBaseSet = new Set(
+              liveFiles.map((f) => {
+                const norm = f.rel_path.replace(/\\/g, "/");
+                const parts = norm.split("/");
+                return parts[parts.length - 1].toLowerCase();
+              }),
+            );
+            const fallbackModified = session.context.modified_files
+              .slice(-6)
+              .filter((f) => {
+                const norm = f.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+                const parts = norm.split("/");
+                const base = parts[parts.length - 1];
+                return !livePathSet.has(norm) && !liveBaseSet.has(base);
+              });
+
+            if (liveFiles.length === 0 && fallbackModified.length === 0) {
+              return null;
+            }
+
+            const visibleGitFiles = showAllGitFiles
+              ? liveFiles
+              : liveFiles.slice(0, 8);
+
+            return (
+              <div className="space-y-1.5">
+                {liveFiles.length > 0 && gitDiff && (
+                  <div className="font-mono-tabular flex items-center justify-between gap-2 text-[10.5px]">
+                    <div className="flex items-center gap-1.5">
+                      <span style={{ color: "var(--ink-3)" }}>工作区变更</span>
+                      <span style={{ color: "var(--ink-2)" }}>
+                        {liveFiles.length}
+                        {gitDiff.truncated ? "+" : ""} files
+                      </span>
+                      <span style={{ color: "var(--st-done)" }}>
+                        +{gitDiff.total_insertions}
+                      </span>
+                      <span style={{ color: "var(--st-error)" }}>
+                        -{gitDiff.total_deletions}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadGitDiff(true)}
+                      disabled={diffLoading}
+                      title="刷新实时 Git Diff 统计"
+                      aria-label="刷新实时 Git Diff 统计"
+                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
+                      style={{ color: "var(--ink-3)" }}
+                    >
+                      <span className={diffLoading ? "animate-spin" : ""}>
+                        <RefreshIcon size={10} />
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1">
+                  {visibleGitFiles.map((f) => {
+                    const isPreviewing = activeDiffFile === f.rel_path;
+                    const segs = f.rel_path.split("/");
+                    const shortLabel =
+                      segs.length > 1
+                        ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}`
+                        : f.rel_path;
+                    return (
+                      <div
+                        key={f.rel_path}
+                        className="font-mono-tabular inline-flex max-w-full items-center overflow-hidden rounded text-[10.5px]"
+                        style={{
+                          background: "var(--shell-solid)",
+                          border: `1px solid ${
+                            isPreviewing ? "var(--accent-border)" : "var(--hairline)"
+                          }`,
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFileInIde(f.rel_path)}
+                          title={`在 IDE 中打开: ${f.rel_path}`}
+                          className="max-w-[168px] cursor-pointer truncate px-1.5 py-0.5 text-left transition-colors hover:bg-[var(--hover)]"
+                          style={{ color: "var(--ink-2)" }}
+                        >
+                          {shortLabel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleFilePreview(f.rel_path)}
+                          title={
+                            isPreviewing
+                              ? "收起 Diff 预览"
+                              : `内联预览前 40 行脱敏 Diff: ${f.rel_path}`
+                          }
+                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 px-1.5 py-0.5 transition-colors hover:bg-[var(--hover)]"
+                          style={{
+                            borderLeft: "1px solid var(--hairline)",
+                            background: isPreviewing
+                              ? "var(--accent-soft)"
+                              : "transparent",
+                          }}
+                        >
+                          {f.is_binary ? (
+                            <span style={{ color: "var(--ink-3)" }}>bin</span>
+                          ) : f.is_untracked ? (
+                            <span style={{ color: "var(--st-done)" }}>
+                              {f.insertions > 0 ? `+${f.insertions}` : "新"}
+                            </span>
+                          ) : (
+                            <>
+                              {f.insertions > 0 && (
+                                <span style={{ color: "var(--st-done)" }}>
+                                  +{f.insertions}
+                                </span>
+                              )}
+                              {f.deletions > 0 && (
+                                <span style={{ color: "var(--st-error)" }}>
+                                  -{f.deletions}
+                                </span>
+                              )}
+                              {f.insertions === 0 && f.deletions === 0 && (
+                                <span style={{ color: "var(--ink-3)" }}>0</span>
+                              )}
+                            </>
+                          )}
+                          <span
+                            className="inline-flex transition-transform duration-150"
+                            style={{
+                              color: isPreviewing ? "var(--accent)" : "var(--ink-3)",
+                              transform: isPreviewing
+                                ? "rotate(180deg)"
+                                : "rotate(0deg)",
+                            }}
+                          >
+                            <ChevronDownIcon size={9} />
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {liveFiles.length > 8 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllGitFiles((v) => !v)}
+                      className="font-mono-tabular cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+                      style={{
+                        color: "var(--ink-3)",
+                        border: "1px solid var(--hairline)",
+                      }}
+                    >
+                      {showAllGitFiles ? "收起" : `+${liveFiles.length - 8}`}
+                    </button>
+                  )}
+
+                  {fallbackModified.map((f) => {
+                    const canOpen = Boolean(session.workspace_path);
+                    return canOpen ? (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => void handleOpenFileInIde(f)}
+                        title={`在 IDE 中打开: ${f}`}
+                        className="font-mono-tabular max-w-[180px] cursor-pointer truncate rounded px-1.5 py-0.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+                        style={{
+                          background: "var(--shell-solid)",
+                          border: "1px solid var(--hairline)",
+                          color: "var(--ink-3)",
+                        }}
+                      >
+                        {f}
+                      </button>
+                    ) : (
+                      <span
+                        key={f}
+                        title={f}
+                        className="font-mono-tabular max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10.5px]"
+                        style={{
+                          background: "var(--shell-solid)",
+                          border: "1px solid var(--hairline)",
+                          color: "var(--ink-3)",
+                        }}
+                      >
+                        {f}
+                      </span>
+                    );
+                  })}
+                </div>
+
+                {/* Inline Scrubbed 40-Line Unified Diff Viewer */}
+                {activeDiffFile && (
+                  <div
+                    className="overflow-hidden rounded-md"
+                    style={{
+                      background: "var(--shell-solid)",
+                      border: "1px solid var(--hairline)",
+                    }}
+                  >
+                    <div
+                      className="font-mono-tabular flex items-center justify-between gap-2 px-2 py-1 text-[10px]"
+                      style={{
+                        background: "var(--well)",
+                        borderBottom: "1px solid var(--hairline)",
+                      }}
+                    >
+                      <span
+                        className="truncate"
+                        style={{ color: "var(--ink-2)" }}
+                        title={activeDiffFile}
+                      >
+                        {activeDiffFile}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFileInIde(activeDiffFile)}
+                          className="cursor-pointer transition-opacity hover:opacity-80"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          IDE 打开
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveDiffFile(null);
+                            setDiffPreviewText(null);
+                          }}
+                          className="cursor-pointer transition-opacity hover:opacity-80"
+                          style={{ color: "var(--ink-3)" }}
+                        >
+                          收起
+                        </button>
+                      </div>
+                    </div>
+                    <div className="hud-scroller max-h-[210px] overflow-x-auto p-1.5">
+                      {diffPreviewLoading ? (
+                        <p
+                          className="font-mono-tabular px-1 py-2 text-[10.5px]"
+                          style={{ color: "var(--ink-3)" }}
+                        >
+                          正在读取脱敏 Diff 预览...
+                        </p>
+                      ) : (
+                        <pre className="font-mono-tabular m-0 text-[10.5px] leading-[1.45] whitespace-pre">
+                          {(diffPreviewText ?? "").split("\n").map((line, idx) => {
+                            const isAdd =
+                              line.startsWith("+") && !line.startsWith("+++");
+                            const isDel =
+                              line.startsWith("-") && !line.startsWith("---");
+                            const isHunk = line.startsWith("@@");
+                            const isMeta =
+                              line.startsWith("diff ") ||
+                              line.startsWith("index ") ||
+                              line.startsWith("--- ") ||
+                              line.startsWith("+++ ");
+                            return (
+                              <div
+                                key={idx}
+                                className="px-1"
+                                style={{
+                                  color: isAdd
+                                    ? "var(--st-done)"
+                                    : isDel
+                                      ? "var(--st-error)"
+                                      : isHunk
+                                        ? "var(--accent)"
+                                        : isMeta
+                                          ? "var(--ink-3)"
+                                          : "var(--ink-2)",
+                                  background: isAdd
+                                    ? "var(--st-done-soft)"
+                                    : isDel
+                                      ? "var(--st-error-soft)"
+                                      : "transparent",
+                                }}
+                              >
+                                {line || " "}
+                              </div>
+                            );
+                          })}
+                        </pre>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Latest Agent Conclusion */}
           {session.context.last_agent_conclusion && (
