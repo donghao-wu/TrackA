@@ -22,8 +22,9 @@ pub use git_diff::{
     validate_git_rel_path,
 };
 pub use llm::{
-    build_session_sampling_context, generate_memory_anchor, is_forbidden_cloud_ip, parse_http_url,
-    resolve_and_validate_endpoint, EndpointMode,
+    build_pinned_http_agent, build_session_sampling_context, generate_memory_anchor,
+    is_forbidden_cloud_ip, parse_http_url, resolve_and_validate_endpoint, strip_think_blocks,
+    EndpointMode,
 };
 pub use handoff::export_session_handoff_markdown;
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};

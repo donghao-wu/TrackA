@@ -1,5 +1,5 @@
 use crate::engine::AppSettings;
-use crate::llm::{invoke_llm_completion, MAX_SAMPLING_CONTEXT_BYTES};
+use crate::llm::{invoke_llm_completion, strip_think_blocks, MAX_SAMPLING_CONTEXT_BYTES};
 use crate::storage::SessionStore;
 use crate::telemetry::{format_local_mm_dd, local_day_start_epoch_ms, PricingCatalog};
 use std::collections::{BTreeMap, HashMap};
@@ -252,8 +252,8 @@ pub fn build_daily_digest(
             }
             bounded.truncate(end);
         }
-        if let Ok((highlights, _)) = invoke_llm_completion(settings, vault, sys, &bounded, 360) {
-            let clean_hl = scrub_secrets(highlights.trim());
+        if let Ok((highlights, _)) = invoke_llm_completion(settings, vault, sys, &bounded, 1024) {
+            let clean_hl = scrub_secrets(strip_think_blocks(&highlights).trim());
             if !clean_hl.is_empty() {
                 let mut combined = String::with_capacity(md.len() + clean_hl.len() + 64);
                 combined.push_str(&format!("# TrackA {title_label}\n\n"));

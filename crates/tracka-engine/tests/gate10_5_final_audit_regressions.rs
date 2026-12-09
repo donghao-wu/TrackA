@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracka_engine::{
-    collect_file_diff_preview, collect_workspace_git_diff, default_adapters, is_forbidden_cloud_ip,
-    parse_http_url, validate_git_rel_path, AppSettings, EngineConfig, IngestConfig,
-    ProcessInspector, ProcessSnapshot, TrackaEngine,
+    build_pinned_http_agent, collect_file_diff_preview, collect_workspace_git_diff,
+    default_adapters, is_forbidden_cloud_ip, parse_http_url, strip_think_blocks,
+    validate_git_rel_path, AppSettings, EngineConfig, IngestConfig, ProcessInspector,
+    ProcessSnapshot, TrackaEngine,
 };
 use tracka_platform::{is_allowed_deep_link_uri, MemoryVault};
 use tracka_protocol::{AgentKind, EnvContext, RawHookEnvelope};
@@ -622,3 +623,39 @@ fn bh2_08_no_head_staged_plus_unstaged_preview_and_untracked_truncation_flag() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bh2_09_https_native_tls_connector_registered_and_thinking_model_compatible() {
+    // 1. Bind a plaintext TCP socket and send an `https://` request via `build_pinned_http_agent`:
+    //    If native-tls TlsConnector is properly wired, ureq attempts a real TLS handshake and
+    //    returns a TLS/connection error — NEVER `UnknownScheme` ("Unknown Scheme")!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"NOT_TLS\r\n");
+        }
+    });
+
+    let agent = build_pinned_http_agent(vec![local_addr]).expect("init native-tls agent");
+    let err = agent
+        .post("https://kspmas.ksyun.com/v1/chat/completions")
+        .send_string("{}")
+        .expect_err("non-TLS socket must fail TLS handshake");
+    let err_str = err.to_string();
+    assert!(
+        !err_str.contains("Unknown Scheme") && !err_str.to_ascii_lowercase().contains("unknown scheme"),
+        "CRITICAL REGRESSION: https:// failed with Unknown Scheme (TlsConnector not wired!): {err_str}"
+    );
+    let _ = srv.join();
+
+    // 2. Verify `<think>...</think>` stripping for DeepSeek / Qwen reasoning models
+    let raw_think = "<think>\n用户希望提炼三行记忆锚点，包含 {干扰花括号}\n</think>\n{\"intent\":\"接入金山云 DeepSeek\",\"progress\":\"已修复原生 TLS 连接器\",\"next_action\":\"点击测试连接验证\"}";
+    let cleaned = strip_think_blocks(raw_think);
+    let parsed: serde_json::Value = serde_json::from_str(&cleaned).expect("valid JSON after stripping <think>");
+    assert_eq!(parsed["intent"], "接入金山云 DeepSeek");
+    assert_eq!(parsed["progress"], "已修复原生 TLS 连接器");
+}
+

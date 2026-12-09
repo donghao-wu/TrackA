@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracka_adapters::cleaner::{is_safe_local_file_path, scrub_secrets};
@@ -17,8 +18,8 @@ use tracka_protocol::{
 
 pub const MAX_SAMPLING_CONTEXT_BYTES: usize = 3500;
 pub const MAX_ANCHOR_LINE_CHARS: usize = 42;
-const HTTP_CONNECT_TIMEOUT_SECS: u64 = 4;
-const HTTP_TOTAL_TIMEOUT_SECS: u64 = 10;
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 6;
+const HTTP_TOTAL_TIMEOUT_SECS: u64 = 20;
 const LOCAL_CLI_TIMEOUT_MS: u64 = 12_000;
 const MAX_HTTP_RESPONSE_BYTES: u64 = 64 * 1024;
 const MAX_CLI_STDOUT_BYTES: usize = 32 * 1024;
@@ -247,13 +248,30 @@ impl ureq::Resolver for PinnedResolver {
     }
 }
 
-fn build_pinned_http_agent(addrs: Vec<SocketAddr>) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn shared_native_tls_connector() -> Result<Arc<ureq::native_tls::TlsConnector>, String> {
+    static TLS_CONNECTOR: OnceLock<Result<Arc<ureq::native_tls::TlsConnector>, String>> =
+        OnceLock::new();
+    TLS_CONNECTOR
+        .get_or_init(|| {
+            ureq::native_tls::TlsConnector::new()
+                .map(Arc::new)
+                .map_err(|e| format!("初始化系统原生 TLS 失败: {e}"))
+        })
+        .clone()
+}
+
+/// Builds an SSRF-pinned `ureq::Agent` wired with the OS native TLS stack (`SChannel` / `Security.framework`).
+/// Note: in `ureq 2.x` with `default-features = false, features = ["native-tls"]`, `.tls_connector(...)`
+/// MUST be registered explicitly, otherwise `https://` fails with `ErrorKind::UnknownScheme`!
+pub fn build_pinned_http_agent(addrs: Vec<SocketAddr>) -> Result<ureq::Agent, String> {
+    let tls = shared_native_tls_connector()?;
+    Ok(ureq::AgentBuilder::new()
+        .tls_connector(tls)
         .timeout_connect(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(HTTP_TOTAL_TIMEOUT_SECS))
         .redirects(0)
         .resolver(PinnedResolver { addrs })
-        .build()
+        .build())
 }
 
 fn post_json_pinned(
@@ -263,7 +281,7 @@ fn post_json_pinned(
     body: &Value,
 ) -> Result<Value, String> {
     let (_parsed, addrs) = resolve_and_validate_endpoint(url, mode)?;
-    let agent = build_pinned_http_agent(addrs);
+    let agent = build_pinned_http_agent(addrs)?;
 
     let mut req = agent
         .post(url)
@@ -288,7 +306,11 @@ fn post_json_pinned(
             return Err(format!("模型接口返回 HTTP {}: {}", code, safe_err.trim()));
         }
         Err(ureq::Error::Transport(t)) => {
-            return Err(format!("网络请求失败: {}", t.kind()));
+            let detail = t
+                .message()
+                .map(|m| format!("{} ({})", t.kind(), scrub_secrets(m)))
+                .unwrap_or_else(|| t.kind().to_string());
+            return Err(format!("网络请求失败: {detail}"));
         }
     };
 
@@ -708,19 +730,45 @@ pub fn invoke_llm_completion(
                 ]
             });
             let resp = post_json_pinned(&url, endpoint_mode, &headers, &body)?;
-            let text = resp
+            let msg_opt = resp
                 .get("choices")
                 .and_then(|v| v.as_array())
                 .and_then(|arr| arr.first())
-                .and_then(|c| c.get("message"))
+                .and_then(|c| c.get("message"));
+            let content_text = msg_opt
                 .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if text.trim().is_empty() {
+                .map(|c| {
+                    if let Some(s) = c.as_str() {
+                        s.to_string()
+                    } else if let Some(arr) = c.as_array() {
+                        arr.iter()
+                            .filter_map(|blk| blk.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        String::new()
+                    }
+                })
+                .unwrap_or_default();
+            let cleaned = strip_think_blocks(&content_text);
+            let final_text = if !cleaned.trim().is_empty() {
+                cleaned
+            } else {
+                // Fallback for thinking/reasoning models (e.g. deepseek-v4-flash / deepseek-reasoner)
+                // when `content` is empty during short connectivity pings
+                msg_opt
+                    .and_then(|m| {
+                        m.get("reasoning_content")
+                            .or_else(|| m.get("reasoning"))
+                            .and_then(|r| r.as_str())
+                    })
+                    .map(strip_think_blocks)
+                    .unwrap_or_default()
+            };
+            if final_text.trim().is_empty() {
                 return Err("OpenAI 兼容接口未返回文本内容".to_string());
             }
-            Ok((text, label))
+            Ok((final_text, label))
         }
     }
 }
@@ -836,8 +884,28 @@ fn sanitize_anchor_line(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// Strips `<think>...</think>` blocks emitted inline by DeepSeek / Qwen / reasoning gateways.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut current = raw.to_string();
+    while let Some(start) = current.find("<think>") {
+        if let Some(rel_end) = current[start + 7..].find("</think>") {
+            let end = start + 7 + rel_end + 8;
+            current.replace_range(start..end, "");
+        } else {
+            // Unclosed `<think>`: keep anything before `<think>` if non-empty
+            let before = current[..start].trim();
+            if !before.is_empty() {
+                current.truncate(start);
+            }
+            break;
+        }
+    }
+    current.trim().to_string()
+}
+
 fn extract_json_object(raw: &str) -> Option<Value> {
-    let trimmed = raw.trim();
+    let stripped = strip_think_blocks(raw);
+    let trimmed = stripped.trim();
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         if v.is_object() {
             return Some(v);
@@ -877,7 +945,7 @@ pub fn generate_memory_anchor(
     let user_prompt = format!("请提炼以下 AI 编码会话的三行记忆锚点：\n\n{sampled_ctx}");
 
     let (raw_reply, provider_label) =
-        invoke_llm_completion(settings, vault, system_prompt, &user_prompt, 240)?;
+        invoke_llm_completion(settings, vault, system_prompt, &user_prompt, 1024)?;
 
     let fallback_intent = session
         .context
@@ -967,9 +1035,9 @@ pub fn generate_smart_handoff_prompt(
     let system_prompt = "你是资深架构师，请将下面即将超限的 AI 编码会话压缩为一份高密度、可直接粘贴到新会话开头的交接 Prompt（Markdown，0 emoji，不超过 500 字），必须包含：1) 明确目标；2) 已完成与涉及文件；3) 待解决卡点与立即执行的下一步。";
     let bounded_input = truncate_utf8_bytes(&scrub_secrets(&base_md), MAX_SAMPLING_CONTEXT_BYTES);
 
-    match invoke_llm_completion(settings, vault, system_prompt, &bounded_input, 600) {
+    match invoke_llm_completion(settings, vault, system_prompt, &bounded_input, 1600) {
         Ok((compressed, _)) if !compressed.trim().is_empty() => {
-            scrub_secrets(compressed.trim())
+            scrub_secrets(strip_think_blocks(&compressed).trim())
         }
         _ => base_md,
     }
@@ -996,7 +1064,7 @@ pub fn test_llm_connection(
         vault,
         "Reply with OK only.",
         "Ping",
-        16,
+        128,
     ) {
         Ok((_reply, label)) => LlmTestResult {
             ok: true,
