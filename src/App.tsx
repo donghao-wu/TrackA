@@ -32,6 +32,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   hide_pill_in_fullscreen: false,
   pill_x: null,
   pill_y: null,
+  drawer_width: null,
+  drawer_height: null,
   theme: DEFAULT_THEME,
   font_preset: DEFAULT_FONT_PRESET,
   auto_wake_on_hook: true,

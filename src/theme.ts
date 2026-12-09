@@ -109,7 +109,12 @@ export function applyAppearance(themeRaw?: string | null, fontRaw?: string | nul
   const root = document.documentElement;
   root.dataset.theme = theme;
   root.dataset.font = font;
-  root.style.colorScheme = preset.isLight ? "light" : "dark";
+  // IMPORTANT: Never set `color-scheme: dark` on `:root` (`<html>`) in WebView2/Chromium!
+  // Blink paints an opaque `#121212` rectangular root canvas when `:root` has `color-scheme: dark`,
+  // breaking window transparency behind the rounded capsule. Keep `:root` `normal` and scope
+  // `color-scheme` strictly inside `.hud-shell` via `--hud-color-scheme` (`styles.css`).
+  root.style.removeProperty("color-scheme");
+  root.dataset.scheme = preset.isLight ? "light" : "dark";
 
   try {
     localStorage.setItem(STORAGE_THEME_KEY, theme);

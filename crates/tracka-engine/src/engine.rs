@@ -65,6 +65,12 @@ pub struct AppSettings {
     pub pill_x: Option<i32>,
     #[serde(default)]
     pub pill_y: Option<i32>,
+    /// Optional user-resized floating drawer logical width in px (default `444`, clamped `380..=2400`).
+    #[serde(default)]
+    pub drawer_width: Option<u32>,
+    /// Optional user-resized floating drawer logical height in px (default `584`, clamped `440..=1800`).
+    #[serde(default)]
+    pub drawer_height: Option<u32>,
     /// Visual theme preset ("mono" default, plus "obsidian", "graphite", "titanium", "nord", "light").
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -320,6 +326,8 @@ impl AppSettings {
         };
         self.llm_base_url = self.llm_base_url.trim().chars().take(512).collect();
         self.llm_model = self.llm_model.trim().chars().take(128).collect();
+        self.drawer_width = self.drawer_width.map(|w| w.clamp(380, 2400));
+        self.drawer_height = self.drawer_height.map(|h| h.clamp(440, 1800));
     }
 
     /// Validates optional LLM URL configuration immediately when saving settings (BH2-07).
@@ -415,6 +423,8 @@ impl Default for AppSettings {
             hide_pill_in_fullscreen: false,
             pill_x: None,
             pill_y: None,
+            drawer_width: None,
+            drawer_height: None,
             theme: default_theme(),
             font_preset: default_font_preset(),
             auto_wake_on_hook: true,

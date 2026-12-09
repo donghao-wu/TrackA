@@ -332,6 +332,14 @@ pub fn is_terminal_exe(exe_lower: &str) -> bool {
 /// OS native windowing, foreground hook, and multi-monitor safety abstraction.
 pub trait PlatformBridge: Send + Sync {
     fn configure_non_activating_pill(&self, raw_window_handle: usize) -> Result<(), PlatformError>;
+    /// Strips OS DWM window borders / system backdrops and preserves per-pixel alpha transparency
+    /// for custom-shaped transparent HUD windows (`pill` and `drawer`).
+    fn configure_transparent_undecorated_window(
+        &self,
+        _raw_window_handle: usize,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn show_non_activating_pill(
         &self,
         raw_window_handle: usize,

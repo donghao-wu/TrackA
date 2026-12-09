@@ -9,8 +9,11 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  agentKey,
+  formatAgentLabel,
   formatElapsed,
   isActionableSession,
+  isRunningSession,
   type AppSettings,
   type IngestStatsSnapshot,
   type SessionRecord,
@@ -19,6 +22,17 @@ import {
 import { AgentLogo, ChevronDownIcon, CloseIcon } from "./Icons";
 
 const DRAG_THRESHOLD_PX = 4;
+const MAX_PILL_AGENT_BADGES = 4;
+
+interface PillAgentGroup {
+  key: string;
+  agent: SessionRecord["agent"];
+  label: string;
+  total: number;
+  running: number;
+  urgent: number;
+  doneUnread: number;
+}
 
 function shortBlockerVerb(s: SessionRecord): string {
   if (s.status === "ERROR") {
@@ -82,6 +96,51 @@ export function PillView({
     );
   }, [isAlertExpanded, sessions]);
 
+  // Per-agent active session breakdown: e.g. `(Cursor Logo) 1  (Gemini Logo) 1`
+  const { visibleAgents, overflowTotal, breakdownHint } = useMemo(() => {
+    const map = new Map<string, PillAgentGroup>();
+    for (const s of sessions) {
+      if (s.flags.archived) continue;
+      const key = agentKey(s.agent).toLowerCase();
+      let grp = map.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          agent: s.agent,
+          label: formatAgentLabel(s.agent),
+          total: 0,
+          running: 0,
+          urgent: 0,
+          doneUnread: 0,
+        };
+        map.set(key, grp);
+      }
+      grp.total += 1;
+      if (isRunningSession(s)) grp.running += 1;
+      if (isActionableSession(s)) grp.urgent += 1;
+      if (s.status === "COMPLETED" && s.flags.unread) grp.doneUnread += 1;
+    }
+
+    const sorted = Array.from(map.values()).sort(
+      (a, b) =>
+        b.urgent - a.urgent ||
+        b.running - a.running ||
+        b.doneUnread - a.doneUnread ||
+        b.total - a.total ||
+        a.key.localeCompare(b.key),
+    );
+    const visible = sorted.slice(0, MAX_PILL_AGENT_BADGES);
+    const overflow = sorted
+      .slice(MAX_PILL_AGENT_BADGES)
+      .reduce((acc, g) => acc + g.total, 0);
+    const hint = sorted.map((g) => `${g.label} ${g.total}`).join(" · ");
+    return {
+      visibleAgents: visible,
+      overflowTotal: overflow,
+      breakdownHint: hint,
+    };
+  }, [sessions]);
+
   // Unified pointer gesture: < 4px movement toggles the drawer; >= 4px initiates native OS drag.
   const handleBodyPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -122,8 +181,7 @@ export function PillView({
     }
   };
 
-  // Calm / Running / Completed / Idle / DND micro-pill:
-  // Fills the 96x38 OS window cleanly (zero invisible dead zone on either left or right screen edge).
+  // Calm / Running / Completed / Idle / DND capsule with per-agent Logo + count breakdown:
   if (!isAlertExpanded) {
     const ledClass = settings.dnd
       ? "led-idle"
@@ -133,14 +191,6 @@ export function PillView({
           ? "led-done"
           : "led-idle";
 
-    const primaryCount = settings.dnd
-      ? counts.total_active
-      : counts.running > 0
-        ? counts.running
-        : counts.completed_unread > 0
-          ? counts.completed_unread
-          : counts.total_active;
-
     const statusHint = settings.dnd
       ? "勿扰模式"
       : counts.running > 0
@@ -148,6 +198,8 @@ export function PillView({
         : counts.completed_unread > 0
           ? `${counts.completed_unread} 个任务已完成`
           : "待命";
+
+    const fullHint = breakdownHint ? `${breakdownHint} · ${statusHint}` : statusHint;
 
     return (
       <div className="flex h-screen w-screen items-center justify-center p-1">
@@ -158,26 +210,53 @@ export function PillView({
           onPointerMove={handleBodyPointerMove}
           onPointerUp={handleBodyPointerUp}
           onKeyDown={handleBodyKeyDown}
-          className="pill-shell pill-calm group flex h-7.5 w-full cursor-grab items-center justify-between rounded-full px-2.5 backdrop-blur-md active:cursor-grabbing"
+          className="pill-shell pill-calm group flex h-7.5 w-full cursor-grab items-center justify-between gap-1.5 rounded-full px-2.5 active:cursor-grabbing"
           style={{ boxShadow: "var(--pill-shadow)" }}
           title={
             stats
-              ? `TrackA · ${statusHint} (点击展开 / 按住拖动 · :${stats.port})`
-              : `TrackA · ${statusHint} (点击展开 / 按住拖动)`
+              ? `TrackA · ${fullHint} (点击展开 / 按住拖动 · :${stats.port})`
+              : `TrackA · ${fullHint} (点击展开 / 按住拖动)`
           }
-          aria-label={`打开 TrackA 抽屉，${statusHint}`}
+          aria-label={`打开 TrackA 抽屉，${fullHint}`}
         >
-          <div className="flex items-center gap-1.5 text-[12px] font-semibold">
+          <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold">
             <span className={`led-dot ${ledClass}`} />
-            <span
-              className="font-mono-tabular leading-none"
-              style={{ color: "var(--ink)" }}
-            >
-              {primaryCount}
-            </span>
+            {visibleAgents.length > 0 ? (
+              <div className="flex items-center gap-2">
+                {visibleAgents.map((g) => (
+                  <span
+                    key={g.key}
+                    className="inline-flex shrink-0 items-center gap-1"
+                  >
+                    <AgentLogo agent={g.agent} size={13} />
+                    <span
+                      className="font-mono-tabular leading-none"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      {g.total}
+                    </span>
+                  </span>
+                ))}
+                {overflowTotal > 0 && (
+                  <span
+                    className="font-mono-tabular text-[11px] leading-none"
+                    style={{ color: "var(--ink-2)" }}
+                  >
+                    +{overflowTotal}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span
+                className="font-mono-tabular leading-none"
+                style={{ color: "var(--ink)" }}
+              >
+                0
+              </span>
+            )}
           </div>
 
-          <div className="flex items-center gap-0.5">
+          <div className="flex shrink-0 items-center gap-0.5">
             <span
               className="flex h-4.5 w-4.5 items-center justify-center rounded-full opacity-45 transition-opacity group-hover:opacity-100"
               style={{ color: "var(--ink-2)" }}
@@ -222,14 +301,14 @@ export function PillView({
         onPointerMove={handleBodyPointerMove}
         onPointerUp={handleBodyPointerUp}
         onKeyDown={handleBodyKeyDown}
-        className="pill-shell pill-alert group flex h-9 w-full cursor-grab items-center justify-between gap-2 rounded-full px-3 backdrop-blur-md active:cursor-grabbing"
+        className="pill-shell pill-alert group flex h-9 w-full cursor-grab items-center justify-between gap-2 rounded-full px-3 active:cursor-grabbing"
         style={{
           border: `1px solid ${borderColor}`,
           boxShadow: "var(--pill-shadow)",
         }}
         title={
           topUrgent
-            ? `${topUrgent.project_name} · ${topUrgent.status_reason ?? shortBlockerVerb(topUrgent)} (点击查看 / 按住拖动)`
+            ? `${topUrgent.project_name} · ${topUrgent.status_reason ?? shortBlockerVerb(topUrgent)}${breakdownHint ? ` (${breakdownHint})` : ""} · 点击查看 / 按住拖动`
             : "点击查看待处理会话 / 按住拖动"
         }
         aria-label="打开 TrackA 待处理会话抽屉"
@@ -264,14 +343,48 @@ export function PillView({
             className="h-3.5 w-px"
             style={{ background: "var(--hairline)" }}
           />
-          <span
-            className="font-mono-tabular px-1 text-[11px]"
-            style={{ color: hasCrimsonAlert ? "var(--st-error)" : "var(--ink-2)" }}
-          >
-            {counts.total_active > 0
-              ? `${urgentCount}/${counts.total_active}`
-              : `${urgentCount}`}
-          </span>
+          {visibleAgents.length > 1 ? (
+            <div className="flex items-center gap-1.5 px-0.5 text-[11px] font-medium">
+              {visibleAgents.map((g) => (
+                <span
+                  key={g.key}
+                  className="inline-flex shrink-0 items-center gap-0.5"
+                >
+                  <AgentLogo agent={g.agent} size={12} />
+                  <span
+                    className="font-mono-tabular leading-none"
+                    style={{
+                      color:
+                        g.urgent > 0
+                          ? hasCrimsonAlert
+                            ? "var(--st-error)"
+                            : "var(--st-wait)"
+                          : "var(--ink-2)",
+                    }}
+                  >
+                    {g.total}
+                  </span>
+                </span>
+              ))}
+              {overflowTotal > 0 && (
+                <span
+                  className="font-mono-tabular text-[10.5px] leading-none"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  +{overflowTotal}
+                </span>
+              )}
+            </div>
+          ) : (
+            <span
+              className="font-mono-tabular px-1 text-[11px]"
+              style={{ color: hasCrimsonAlert ? "var(--st-error)" : "var(--ink-2)" }}
+            >
+              {counts.total_active > 0
+                ? `${urgentCount}/${counts.total_active}`
+                : `${urgentCount}`}
+            </span>
+          )}
           <button
             type="button"
             data-pill-no-drag

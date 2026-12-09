@@ -10,10 +10,15 @@ use std::thread;
 use tracka_protocol::HostWindowRef;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE,
+    DWM_BLURBEHIND,
+};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -453,7 +458,60 @@ unsafe extern "system" fn enum_monitors_proc(
     BOOL(1)
 }
 
+/// Eliminates Windows 11 DWM's 1px rectangular/rounded frame border (`DWMWA_BORDER_COLOR`),
+/// disables system Mica/Acrylic plates (`DWMSBT_NONE`), and re-anchors empty-region
+/// `DwmEnableBlurBehindWindow` per-pixel alpha transparency after any `SWP_FRAMECHANGED` update.
+unsafe fn apply_transparent_borderless_dwm(hwnd: HWND) {
+    let border_none: u32 = DWMWA_COLOR_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border_none as *const u32 as *const core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let corner_pref = DWMWCP_DONOTROUND;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner_pref as *const _ as *const core::ffi::c_void,
+        std::mem::size_of_val(&corner_pref) as u32,
+    );
+    let backdrop_none = DWMSBT_NONE;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        &backdrop_none as *const _ as *const core::ffi::c_void,
+        std::mem::size_of_val(&backdrop_none) as u32,
+    );
+
+    let region = CreateRectRgn(0, 0, -1, -1);
+    let bb = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+        fEnable: BOOL(1),
+        hRgnBlur: region,
+        fTransitionOnMaximized: BOOL(0),
+    };
+    let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+    if !region.is_invalid() {
+        let _ = DeleteObject(region.into());
+    }
+}
+
 impl PlatformBridge for Win32PlatformBridge {
+    fn configure_transparent_undecorated_window(
+        &self,
+        raw_window_handle: usize,
+    ) -> Result<(), PlatformError> {
+        if raw_window_handle == 0 {
+            return Err(PlatformError::WindowOp("null HWND".to_string()));
+        }
+        unsafe {
+            let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+            apply_transparent_borderless_dwm(hwnd);
+        }
+        Ok(())
+    }
+
     fn configure_non_activating_pill(&self, raw_window_handle: usize) -> Result<(), PlatformError> {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null HWND".to_string()));
@@ -475,6 +533,7 @@ impl PlatformBridge for Win32PlatformBridge {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            apply_transparent_borderless_dwm(hwnd);
         }
         Ok(())
     }
@@ -505,6 +564,7 @@ impl PlatformBridge for Win32PlatformBridge {
                 0,
                 SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOACTIVATE,
             );
+            apply_transparent_borderless_dwm(hwnd);
             // Strictly use SW_SHOWNOACTIVATE (never Tauri's SW_SHOW) so fullscreen videos
             // never lose foreground focus and Windows Explorer never pops up the taskbar!
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);

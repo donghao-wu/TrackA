@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   formatTokenCompact,
   isActionableSession,
@@ -19,8 +20,11 @@ import { HistoryTimelineView } from "./HistoryTimelineView";
 import {
   BellIcon,
   BellOffIcon,
+  MaximizeIcon,
   PillCapsuleIcon,
   PinIcon,
+  ResizeGripIcon,
+  RestoreIcon,
   SearchIcon,
   TrackaRadarIcon,
 } from "./Icons";
@@ -64,6 +68,7 @@ export function DrawerView({
   });
   const [query, setQuery] = useState("");
   const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [pillVisible, setPillVisible] = useState(true);
   const [archivedSessions, setArchivedSessions] = useState<SessionRecord[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -95,8 +100,14 @@ export function DrawerView({
     void invoke<boolean>("cmd_get_pill_visible")
       .then((vis) => setPillVisible(Boolean(vis)))
       .catch(() => {});
+    void invoke<boolean>("cmd_get_drawer_fullscreen")
+      .then((fs) => setIsFullscreen(Boolean(fs)))
+      .catch(() => {});
     const unlistenPill = listen<boolean>("pill:visibility_changed", (event) => {
       setPillVisible(Boolean(event.payload));
+    });
+    const unlistenFs = listen<boolean>("drawer:fullscreen_changed", (event) => {
+      setIsFullscreen(Boolean(event.payload));
     });
     const unlistenTab = listen<string>("drawer:switch_tab", (event) => {
       if (
@@ -110,6 +121,7 @@ export function DrawerView({
     });
     return () => {
       void unlistenPill.then((u) => u());
+      void unlistenFs.then((u) => u());
       void unlistenTab.then((u) => u());
     };
   }, []);
@@ -214,9 +226,24 @@ export function DrawerView({
         e.target instanceof HTMLTextAreaElement ||
         e.target instanceof HTMLSelectElement;
 
+      if (e.key === "F11") {
+        e.preventDefault();
+        void invoke<boolean>("cmd_toggle_drawer_fullscreen")
+          .then((fs) => setIsFullscreen(Boolean(fs)))
+          .catch(() => {});
+        return;
+      }
+
       if (e.key === "Escape") {
         if (isInputFocused) {
           (e.target as HTMLElement).blur();
+          return;
+        }
+        if (isFullscreen) {
+          e.preventDefault();
+          void invoke<boolean>("cmd_toggle_drawer_fullscreen")
+            .then((fs) => setIsFullscreen(Boolean(fs)))
+            .catch(() => {});
           return;
         }
         void invoke("cmd_hide_drawer");
@@ -361,6 +388,7 @@ export function DrawerView({
     navigableSessions,
     effectiveSelectedId,
     keyboardNavActive,
+    isFullscreen,
   ]);
 
   const togglePillVisibility = async () => {
@@ -390,29 +418,115 @@ export function DrawerView({
     onSettingsChange(saved);
   };
 
+  const toggleFullscreen = async () => {
+    try {
+      const fs = await invoke<boolean>("cmd_toggle_drawer_fullscreen");
+      setIsFullscreen(Boolean(fs));
+    } catch {
+      // Ignore error
+    }
+  };
+
+  const isWideFloating =
+    !isFullscreen && (settings.drawer_width ?? 444) >= 720;
+
+  const toggleSizePreset = async () => {
+    const nextPreset = isWideFloating ? "compact" : "wide";
+    try {
+      const saved = await invoke<AppSettings>("cmd_set_drawer_size_preset", {
+        preset: nextPreset,
+      });
+      onSettingsChange(saved);
+    } catch {
+      // Ignore error
+    }
+  };
+
+  const beginResize = (
+    dir:
+      | "East"
+      | "West"
+      | "North"
+      | "South"
+      | "NorthEast"
+      | "NorthWest"
+      | "SouthEast"
+      | "SouthWest",
+  ) => {
+    if (isFullscreen) return;
+    void getCurrentWindow().startResizeDragging(dir);
+  };
+
+  const handleHeaderDoubleClick = (e: MouseEvent<HTMLElement>) => {
+    if ((e.target as HTMLElement).closest("button")) return;
+    void toggleFullscreen();
+  };
+
   const actionTotal = counts.waiting_action + counts.error;
+  const dragAttr = isFullscreen ? undefined : true;
 
   return (
-    <div className="h-screen w-screen p-1.5">
+    <div className={isFullscreen ? "relative h-screen w-screen p-0" : "relative h-screen w-screen p-1.5"}>
+      {/* 8-Direction Edge & Corner Resize Hit Zones when floating */}
+      {!isFullscreen && (
+        <>
+          <div
+            onPointerDown={() => beginResize("North")}
+            className="absolute inset-x-3 top-0 z-30 h-2 cursor-ns-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("South")}
+            className="absolute inset-x-3 bottom-0 z-30 h-2 cursor-ns-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("West")}
+            className="absolute inset-y-3 left-0 z-30 w-2 cursor-ew-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("East")}
+            className="absolute inset-y-3 right-0 z-30 w-2 cursor-ew-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("NorthWest")}
+            className="absolute left-0 top-0 z-40 h-3.5 w-3.5 cursor-nwse-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("NorthEast")}
+            className="absolute right-0 top-0 z-40 h-3.5 w-3.5 cursor-nesw-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("SouthWest")}
+            className="absolute bottom-0 left-0 z-40 h-3.5 w-3.5 cursor-nesw-resize"
+          />
+          <div
+            onPointerDown={() => beginResize("SouthEast")}
+            className="absolute bottom-0 right-0 z-40 h-4 w-4 cursor-nwse-resize"
+          />
+        </>
+      )}
+
       <div
-        className="hud-shell flex h-full w-full flex-col overflow-hidden rounded-xl backdrop-blur-xl"
+        className={`hud-shell relative flex h-full w-full flex-col overflow-hidden ${
+          isFullscreen ? "rounded-none" : "rounded-xl"
+        }`}
         style={{
-          background: "var(--shell)",
-          border: "1px solid var(--rim)",
-          boxShadow: "var(--drawer-shadow)",
+          background: isFullscreen ? "var(--shell-solid)" : "var(--shell)",
+          border: isFullscreen ? "none" : "1px solid var(--rim)",
+          boxShadow: isFullscreen ? "none" : "var(--drawer-shadow)",
           color: "var(--ink)",
         }}
       >
         {/* Compact 40px Header */}
         <header
-          data-tauri-drag-region
+          data-tauri-drag-region={dragAttr}
+          onDoubleClick={handleHeaderDoubleClick}
           className="flex h-10 shrink-0 items-center justify-between px-3.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <div data-tauri-drag-region className="flex items-center gap-2">
+          <div data-tauri-drag-region={dragAttr} className="flex items-center gap-2">
             <TrackaRadarIcon size={15} />
             <h1
-              data-tauri-drag-region
+              data-tauri-drag-region={dragAttr}
               className="text-[13px] font-semibold tracking-tight"
               style={{ color: "var(--ink)" }}
             >
@@ -431,6 +545,41 @@ export function DrawerView({
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void toggleSizePreset()}
+              className="font-mono-tabular h-6.5 cursor-pointer rounded-md px-1.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+              style={{
+                color: isWideFloating ? "var(--accent)" : "var(--ink-2)",
+                background: isWideFloating ? "var(--accent-soft)" : "transparent",
+                border: `1px solid ${isWideFloating ? "var(--accent-border)" : "var(--hairline)"}`,
+              }}
+              title={
+                isWideFloating
+                  ? "恢复紧凑尺寸 (444×584)，也可直接拖拽任意边框自由调节大小"
+                  : "切换双栏宽屏看板 (860×680)，也可直接拖拽任意边框自由调节大小"
+              }
+              aria-label={isWideFloating ? "恢复紧凑尺寸" : "切换宽屏看板"}
+            >
+              {isWideFloating ? "紧凑" : "宽屏"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
+              style={{
+                color: isFullscreen ? "var(--accent)" : "var(--ink-2)",
+                background: isFullscreen ? "var(--accent-soft)" : "transparent",
+              }}
+              title={
+                isFullscreen
+                  ? "还原浮动窗口 (F11 / Esc / 双击标题栏)"
+                  : "全屏展开看板 (F11 / 双击标题栏)"
+              }
+              aria-label={isFullscreen ? "还原浮动窗口" : "全屏展开看板"}
+            >
+              {isFullscreen ? <RestoreIcon size={13} /> : <MaximizeIcon size={13} />}
+            </button>
             <button
               type="button"
               onClick={() => void togglePillVisibility()}
@@ -695,31 +844,33 @@ export function DrawerView({
                   llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
                 />
               ) : (
-                filteredSessions.map((s, idx) => (
-                  <SessionCard
-                    key={s.session_id}
-                    session={s}
-                    nowMs={nowMs}
-                    enableViewTransition
-                    isSelected={
-                      keyboardNavActive && effectiveSelectedId === s.session_id
-                    }
-                    isExpanded={Boolean(expandedMap[s.session_id])}
-                    onToggleExpand={(open) =>
-                      handleToggleSessionExpand(s.session_id, open)
-                    }
-                    onSelect={() => {
-                      setSelectedId(s.session_id);
-                      setKeyboardNavActive(false);
-                    }}
-                    shortcutNumber={idx < 9 ? idx + 1 : null}
-                    contextWarnTokens={settings.context_warn_tokens || 120_000}
-                    contextCriticalTokens={
-                      settings.context_critical_tokens || 160_000
-                    }
-                    llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
-                  />
-                ))
+                <div className="session-grid">
+                  {filteredSessions.map((s, idx) => (
+                    <SessionCard
+                      key={s.session_id}
+                      session={s}
+                      nowMs={nowMs}
+                      enableViewTransition
+                      isSelected={
+                        keyboardNavActive && effectiveSelectedId === s.session_id
+                      }
+                      isExpanded={Boolean(expandedMap[s.session_id])}
+                      onToggleExpand={(open) =>
+                        handleToggleSessionExpand(s.session_id, open)
+                      }
+                      onSelect={() => {
+                        setSelectedId(s.session_id);
+                        setKeyboardNavActive(false);
+                      }}
+                      shortcutNumber={idx < 9 ? idx + 1 : null}
+                      contextWarnTokens={settings.context_warn_tokens || 120_000}
+                      contextCriticalTokens={
+                        settings.context_critical_tokens || 160_000
+                      }
+                      llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                    />
+                  ))}
+                </div>
               )}
             </main>
           </>
@@ -772,16 +923,32 @@ export function DrawerView({
               </>
             )}
           </span>
-          <button
-            type="button"
-            onClick={() => setTab("usage")}
-            className="shrink-0 cursor-pointer transition-colors hover:text-[var(--ink)]"
-            title="点击查看跨平台 Token 消耗与缓存效率"
-          >
-            {todayUsage && todayUsage.total_tokens > 0
-              ? `今日 ${formatTokenCompact(todayUsage.total_tokens, todayUsage.has_estimated)} tok · 缓 ${Math.round(todayUsage.cache_hit_pct)}%`
-              : "今日 0 tok · 用量"}
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setTab("usage")}
+              className="shrink-0 cursor-pointer transition-colors hover:text-[var(--ink)]"
+              title="点击查看跨平台 Token 消耗与缓存效率"
+            >
+              {todayUsage && todayUsage.total_tokens > 0
+                ? `今日 ${formatTokenCompact(todayUsage.total_tokens, todayUsage.has_estimated)} tok · 缓 ${Math.round(todayUsage.cache_hit_pct)}%`
+                : "今日 0 tok · 用量"}
+            </button>
+            {!isFullscreen && (
+              <span
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  beginResize("SouthEast");
+                }}
+                className="flex h-4 w-4 cursor-nwse-resize items-center justify-center opacity-55 transition-opacity hover:opacity-100"
+                style={{ color: "var(--ink-3)" }}
+                title="按住拖拽调整看板尺寸"
+                aria-hidden="true"
+              >
+                <ResizeGripIcon size={11} />
+              </span>
+            )}
+          </div>
         </footer>
       </div>
     </div>

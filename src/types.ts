@@ -114,6 +114,8 @@ export interface AppSettings {
   hide_pill_in_fullscreen: boolean;
   pill_x: number | null;
   pill_y: number | null;
+  drawer_width: number | null;
+  drawer_height: number | null;
   theme: string;
   font_preset: string;
   auto_wake_on_hook: boolean;

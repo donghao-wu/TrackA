@@ -190,7 +190,7 @@ export function WorkspaceGroupList({
             </button>
 
             {!collapsed && (
-              <div>
+              <div className="session-grid">
                 {grp.sessions.map((s) => {
                   const idx = indexById?.get(s.session_id);
                   return (

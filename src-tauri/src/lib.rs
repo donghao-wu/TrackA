@@ -34,23 +34,59 @@ use tracka_protocol::{
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
 const MANUAL_QUIT_COOLDOWN_MS: i64 = 60_000;
-const PILL_CALM_LOGICAL_W: f64 = 96.0;
+const PILL_CANONICAL_LOGICAL_W: f64 = 96.0;
 const PILL_CALM_LOGICAL_H: f64 = 38.0;
 const PILL_ALERT_LOGICAL_W: f64 = 296.0;
 const PILL_ALERT_LOGICAL_H: f64 = 44.0;
+const DEFAULT_DRAWER_LOGICAL_W: u32 = 444;
+const DEFAULT_DRAWER_LOGICAL_H: u32 = 584;
+const WIDE_DRAWER_LOGICAL_W: u32 = 860;
+const WIDE_DRAWER_LOGICAL_H: u32 = 680;
+const MIN_DRAWER_LOGICAL_W: u32 = 380;
+const MIN_DRAWER_LOGICAL_H: u32 = 440;
 
-fn pill_physical_dims(scale: f64, alert_expanded: bool) -> (u32, u32) {
-    if alert_expanded {
-        (
-            (PILL_ALERT_LOGICAL_W * scale).round() as u32,
-            (PILL_ALERT_LOGICAL_H * scale).round() as u32,
-        )
-    } else {
-        (
-            (PILL_CALM_LOGICAL_W * scale).round() as u32,
-            (PILL_CALM_LOGICAL_H * scale).round() as u32,
-        )
+fn canonical_calm_physical_dims(scale: f64) -> (u32, u32) {
+    (
+        (PILL_CANONICAL_LOGICAL_W * scale).round() as u32,
+        (PILL_CALM_LOGICAL_H * scale).round() as u32,
+    )
+}
+
+fn count_distinct_active_agents(engine: &TrackaEngine) -> usize {
+    let mut set = std::collections::HashSet::new();
+    for s in engine.list_sessions(false) {
+        if !s.flags.archived {
+            set.insert(s.agent.as_str().to_ascii_lowercase());
+        }
     }
+    set.len()
+}
+
+fn desired_pill_physical_dims(scale: f64, engine: &TrackaEngine) -> (u32, u32) {
+    let distinct = count_distinct_active_agents(engine);
+    let visible = distinct.min(4);
+    let has_overflow = distinct > 4;
+
+    let (logical_w, logical_h) = if should_expand_alert_pill(engine) {
+        let extra = if visible > 1 {
+            ((visible - 1) as f64) * 32.0 + if has_overflow { 24.0 } else { 0.0 }
+        } else {
+            0.0
+        };
+        (PILL_ALERT_LOGICAL_W + extra, PILL_ALERT_LOGICAL_H)
+    } else if visible == 0 {
+        (92.0, PILL_CALM_LOGICAL_H)
+    } else {
+        let w = 110.0
+            + ((visible - 1) as f64) * 36.0
+            + if has_overflow { 26.0 } else { 0.0 };
+        (w, PILL_CALM_LOGICAL_H)
+    };
+
+    (
+        (logical_w * scale).round() as u32,
+        (logical_h * scale).round() as u32,
+    )
 }
 
 fn should_expand_alert_pill(engine: &TrackaEngine) -> bool {
@@ -83,6 +119,8 @@ struct AppState {
     engine: Arc<TrackaEngine>,
     platform: Arc<dyn PlatformBridge>,
     drawer_pinned: Arc<AtomicBool>,
+    drawer_fullscreen: Arc<AtomicBool>,
+    drawer_restore_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
     user_hid_pill: Arc<AtomicBool>,
     idle_stealth_until_active: Arc<AtomicBool>,
     hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>>,
@@ -607,6 +645,8 @@ fn cmd_update_settings(
     let mut merged = AppSettings {
         pill_x: prev.pill_x,
         pill_y: prev.pill_y,
+        drawer_width: prev.drawer_width,
+        drawer_height: prev.drawer_height,
         ..settings
     };
     merged.sanitize_appearance();
@@ -765,6 +805,110 @@ fn cmd_hide_drawer(app: AppHandle) {
 }
 
 #[tauri::command]
+fn cmd_get_drawer_fullscreen(state: State<'_, AppState>) -> bool {
+    state.drawer_fullscreen.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn cmd_toggle_drawer_fullscreen(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let Some(drawer) = app.get_webview_window("drawer") else {
+        return Err("未找到看板窗口".to_string());
+    };
+
+    let entering = !state.drawer_fullscreen.load(Ordering::Relaxed);
+    if entering {
+        if let (Ok(pos), Ok(size)) = (drawer.outer_position(), drawer.outer_size()) {
+            if let Ok(mut guard) = state.drawer_restore_bounds.lock() {
+                *guard = Some((pos.x, pos.y, size.width, size.height));
+            }
+        }
+        state.drawer_fullscreen.store(true, Ordering::Relaxed);
+        apply_drawer_fullscreen_bounds(&drawer, state.platform.as_ref());
+        let _ = app.emit("drawer:fullscreen_changed", true);
+        Ok(true)
+    } else {
+        let saved_bounds = state
+            .drawer_restore_bounds
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((rx, ry, rw, rh)) = saved_bounds {
+            let (cx, cy) = state
+                .platform
+                .clamp_to_visible_monitors(rx, ry, rw, rh);
+            let _ = drawer.set_size(PhysicalSize::new(rw, rh));
+            let _ = drawer.set_position(PhysicalPosition::new(cx, cy));
+        } else {
+            let (dw, dh) = resolve_floating_drawer_physical_size(
+                &drawer,
+                &state.engine,
+                state.platform.as_ref(),
+            );
+            let _ = drawer.set_size(PhysicalSize::new(dw, dh));
+            anchor_floating_drawer(&app, &drawer, dw, dh, state.platform.as_ref());
+        }
+        state.drawer_fullscreen.store(false, Ordering::Relaxed);
+        let _ = app.emit("drawer:fullscreen_changed", false);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn cmd_set_drawer_size_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preset: String,
+) -> Result<AppSettings, String> {
+    let (opt_w, opt_h, target_lw, target_lh) = match preset.trim().to_ascii_lowercase().as_str() {
+        "wide" => (
+            Some(WIDE_DRAWER_LOGICAL_W),
+            Some(WIDE_DRAWER_LOGICAL_H),
+            WIDE_DRAWER_LOGICAL_W,
+            WIDE_DRAWER_LOGICAL_H,
+        ),
+        _ => (
+            None,
+            None,
+            DEFAULT_DRAWER_LOGICAL_W,
+            DEFAULT_DRAWER_LOGICAL_H,
+        ),
+    };
+
+    let mut settings = state.engine.get_settings();
+    settings.drawer_width = opt_w;
+    settings.drawer_height = opt_h;
+    state.engine.update_settings(&settings)?;
+    let saved = state.engine.get_settings();
+    let _ = app.emit("settings:updated", &saved);
+
+    if state.drawer_fullscreen.swap(false, Ordering::Relaxed) {
+        if let Ok(mut guard) = state.drawer_restore_bounds.lock() {
+            *guard = None;
+        }
+        let _ = app.emit("drawer:fullscreen_changed", false);
+    }
+
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        let scale = drawer.scale_factor().unwrap_or(1.0);
+        let raw_pw = ((target_lw as f64) * scale).round() as u32;
+        let raw_ph = ((target_lh as f64) * scale).round() as u32;
+        let (pw, ph) = clamp_drawer_size_to_monitor(&drawer, raw_pw, raw_ph, state.platform.as_ref());
+        let _ = drawer.set_size(PhysicalSize::new(pw, ph));
+        if let Ok(pos) = drawer.outer_position() {
+            let (cx, cy) = state.platform.clamp_to_visible_monitors(pos.x, pos.y, pw, ph);
+            let _ = drawer.set_position(PhysicalPosition::new(cx, cy));
+        } else {
+            anchor_floating_drawer(&app, &drawer, pw, ph, state.platform.as_ref());
+        }
+    }
+
+    Ok(saved)
+}
+
+#[tauri::command]
 fn cmd_hide_pill(app: AppHandle, state: State<'_, AppState>) {
     state.user_hid_pill.store(true, Ordering::Relaxed);
     hide_pill_silently(&app, state.platform.as_ref());
@@ -895,9 +1039,9 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
         }
 
         // Canonicalize saved coordinates to calm-pill dimensions so right-anchored
-        // alert expansion never drifts leftward across app restarts or hide/show cycles.
+        // alert/multi-agent expansion never drifts leftward across app restarts or hide/show cycles.
         let scale = pill.scale_factor().unwrap_or(1.0);
-        let (calm_w, calm_h) = pill_physical_dims(scale, false);
+        let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
         let (canon_x, canon_y) =
             if size.width.abs_diff(calm_w) > 2 || size.height.abs_diff(calm_h) > 2 {
                 platform.compute_morphed_pill_pos(cx, cy, size.width, size.height, calm_w, calm_h)
@@ -931,9 +1075,8 @@ fn compute_pill_initial_bounds(
 ) -> (i32, i32, u32, u32) {
     let settings = engine.get_settings();
     let scale = pill.scale_factor().unwrap_or(1.0);
-    let alert_expanded = should_expand_alert_pill(engine);
-    let (calm_w, calm_h) = pill_physical_dims(scale, false);
-    let (target_w, target_h) = pill_physical_dims(scale, alert_expanded);
+    let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
+    let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
     let (base_x, base_y) = if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
         platform.clamp_to_visible_monitors(sx, sy, calm_w, calm_h)
@@ -945,7 +1088,7 @@ fn compute_pill_initial_bounds(
         (48, 64)
     };
 
-    let (tx, ty) = if alert_expanded {
+    let (tx, ty) = if target_w.abs_diff(calm_w) > 2 || target_h.abs_diff(calm_h) > 2 {
         platform.compute_morphed_pill_pos(base_x, base_y, calm_w, calm_h, target_w, target_h)
     } else {
         (base_x, base_y)
@@ -953,8 +1096,8 @@ fn compute_pill_initial_bounds(
     (tx, ty, target_w, target_h)
 }
 
-/// Dynamically morphs the floating pill OS window between compact low-presence mode
-/// (`96×38` logical px) and expanded action-required ticker (`296×44` logical px),
+/// Dynamically morphs the floating pill OS window between compact idle mode (`92×38`),
+/// multi-agent logo+count mode (`110..244×38`), and expanded action-required ticker (`296+×44`),
 /// anchored to whichever horizontal monitor edge the pill sits near — strictly non-activating
 /// (`SWP_NOACTIVATE`) so fullscreen videos never lose focus or pop up the taskbar.
 fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
@@ -966,7 +1109,7 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
     }
 
     let scale = pill.scale_factor().unwrap_or(1.0);
-    let (target_w, target_h) = pill_physical_dims(scale, should_expand_alert_pill(engine));
+    let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
     let (Ok(cur_pos), Ok(cur_size)) = (pill.outer_position(), pill.outer_size()) else {
         return;
@@ -1061,6 +1204,107 @@ fn toggle_pill_window(
     }
 }
 
+fn target_monitor_for_window(
+    win: &tauri::WebviewWindow,
+    platform: &dyn PlatformBridge,
+) -> Option<tracka_platform::MonitorRect> {
+    let monitors = platform.monitor_work_rects();
+    if monitors.is_empty() {
+        return None;
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        let cx = pos.x + (size.width as i32) / 2;
+        let cy = pos.y + (size.height as i32) / 2;
+        if let Some(m) = monitors.iter().find(|m| m.contains_point(cx, cy)) {
+            return Some(*m);
+        }
+        if let Some(m) = monitors
+            .iter()
+            .min_by_key(|m| m.squared_distance_to_point(cx, cy))
+        {
+            return Some(*m);
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .copied()
+        .or_else(|| monitors.first().copied())
+}
+
+fn clamp_drawer_size_to_monitor(
+    drawer: &tauri::WebviewWindow,
+    raw_pw: u32,
+    raw_ph: u32,
+    platform: &dyn PlatformBridge,
+) -> (u32, u32) {
+    let scale = drawer.scale_factor().unwrap_or(1.0);
+    let min_pw = ((MIN_DRAWER_LOGICAL_W as f64) * scale).round() as u32;
+    let min_ph = ((MIN_DRAWER_LOGICAL_H as f64) * scale).round() as u32;
+    if let Some(mon) = target_monitor_for_window(drawer, platform) {
+        let max_pw = ((mon.width() - 16).max(min_pw as i32)) as u32;
+        let max_ph = ((mon.height() - 16).max(min_ph as i32)) as u32;
+        (raw_pw.clamp(min_pw, max_pw), raw_ph.clamp(min_ph, max_ph))
+    } else {
+        (raw_pw.max(min_pw), raw_ph.max(min_ph))
+    }
+}
+
+fn resolve_floating_drawer_physical_size(
+    drawer: &tauri::WebviewWindow,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) -> (u32, u32) {
+    let settings = engine.get_settings();
+    let scale = drawer.scale_factor().unwrap_or(1.0);
+    let lw = settings.drawer_width.unwrap_or(DEFAULT_DRAWER_LOGICAL_W);
+    let lh = settings.drawer_height.unwrap_or(DEFAULT_DRAWER_LOGICAL_H);
+    let raw_pw = ((lw as f64) * scale).round() as u32;
+    let raw_ph = ((lh as f64) * scale).round() as u32;
+    clamp_drawer_size_to_monitor(drawer, raw_pw, raw_ph, platform)
+}
+
+fn apply_drawer_fullscreen_bounds(drawer: &tauri::WebviewWindow, platform: &dyn PlatformBridge) {
+    if let Some(mon) = target_monitor_for_window(drawer, platform) {
+        let _ = drawer.set_position(PhysicalPosition::new(mon.left, mon.top));
+        let _ = drawer.set_size(PhysicalSize::new(
+            mon.width() as u32,
+            mon.height() as u32,
+        ));
+    }
+}
+
+fn anchor_floating_drawer(
+    app: &AppHandle,
+    drawer: &tauri::WebviewWindow,
+    drawer_w: u32,
+    drawer_h: u32,
+    platform: &dyn PlatformBridge,
+) {
+    if let Some(pill) = app.get_webview_window("pill") {
+        if pill_is_visible(&pill, platform) {
+            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+                let (dx, dy) = platform.compute_drawer_anchor(
+                    pos.x,
+                    pos.y,
+                    size.width,
+                    size.height,
+                    drawer_w,
+                    drawer_h,
+                );
+                let _ = drawer.set_position(PhysicalPosition::new(dx, dy));
+                return;
+            }
+        }
+    }
+    let monitors = platform.monitor_work_rects();
+    if let Some(primary) = monitors.first() {
+        let cx = primary.left + (primary.width() - drawer_w as i32) / 2;
+        let cy = primary.top + (primary.height() - drawer_h as i32) / 3;
+        let _ = drawer.set_position(PhysicalPosition::new(cx.max(16), cy.max(16)));
+    }
+}
+
 fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
     let Some(drawer) = app.get_webview_window("drawer") else {
         return;
@@ -1071,33 +1315,29 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
         return;
     }
 
-    let drawer_size = drawer
-        .outer_size()
-        .map(|s| (s.width, s.height))
-        .unwrap_or((444, 584));
+    #[cfg(windows)]
+    if let Ok(hwnd) = drawer.hwnd() {
+        let _ = platform.configure_transparent_undecorated_window(hwnd.0 as usize);
+    }
 
-    if let Some(pill) = app.get_webview_window("pill") {
-        if pill_is_visible(&pill, platform) {
-            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
-                let (dx, dy) = platform.compute_drawer_anchor(
-                    pos.x,
-                    pos.y,
-                    size.width,
-                    size.height,
-                    drawer_size.0,
-                    drawer_size.1,
-                );
-                let _ = drawer.set_position(PhysicalPosition::new(dx, dy));
-            }
+    let is_fs = app
+        .try_state::<AppState>()
+        .map(|st| st.drawer_fullscreen.load(Ordering::Relaxed))
+        .unwrap_or(false);
+
+    if is_fs {
+        apply_drawer_fullscreen_bounds(&drawer, platform);
+    } else {
+        let (dw, dh) = if let Some(st) = app.try_state::<AppState>() {
+            resolve_floating_drawer_physical_size(&drawer, &st.engine, platform)
         } else {
-            // Pill hidden: center drawer on primary monitor
-            let monitors = platform.monitor_work_rects();
-            if let Some(primary) = monitors.first() {
-                let cx = primary.left + (primary.width() - drawer_size.0 as i32) / 2;
-                let cy = primary.top + (primary.height() - drawer_size.1 as i32) / 3;
-                let _ = drawer.set_position(PhysicalPosition::new(cx.max(16), cy.max(16)));
-            }
-        }
+            drawer
+                .outer_size()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((DEFAULT_DRAWER_LOGICAL_W, DEFAULT_DRAWER_LOGICAL_H))
+        };
+        let _ = drawer.set_size(PhysicalSize::new(dw, dh));
+        anchor_floating_drawer(app, &drawer, dw, dh, platform);
     }
 
     let _ = drawer.show();
@@ -1493,6 +1733,8 @@ pub fn run() {
             let handle = app.handle().clone();
             let platform = create_platform_bridge();
             let drawer_pinned = Arc::new(AtomicBool::new(false));
+            let drawer_fullscreen = Arc::new(AtomicBool::new(false));
+            let drawer_restore_bounds = Arc::new(Mutex::new(None::<(i32, i32, u32, u32)>));
             let user_hid_pill = Arc::new(AtomicBool::new(false));
             let auto_hidden_fullscreen = Arc::new(AtomicBool::new(false));
             let started_via_autostart = env::args().any(|a| a == "--autostart");
@@ -1627,23 +1869,108 @@ pub fn run() {
                 }
             }
 
-            // Auto-hide drawer when clicking outside (unless pinned), and restore hotkeys if
-            // the user clicked away while recording a shortcut (AUD-07).
+            // Auto-hide drawer when clicking outside (unless pinned or fullscreen), persist user-resized
+            // floating drawer dimensions (400ms Condvar debounce), and restore hotkeys on blur (AUD-07).
             if let Some(drawer) = app.get_webview_window("drawer") {
+                #[cfg(windows)]
+                if let Ok(hwnd) = drawer.hwnd() {
+                    let _ = platform.configure_transparent_undecorated_window(hwnd.0 as usize);
+                }
+
+                let resize_signal = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+                let resize_worker_sig = Arc::clone(&resize_signal);
+                let resize_handle = handle.clone();
+                let resize_engine = Arc::downgrade(&engine);
+                let resize_fs_flag = Arc::clone(&drawer_fullscreen);
+                let _ = thread::Builder::new()
+                    .name("tracka-drawer-resize-debouncer".to_string())
+                    .spawn(move || {
+                        let (lock, cvar) = &*resize_worker_sig;
+                        loop {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            while guard.is_none() {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            let Some(deadline) = *guard else {
+                                continue;
+                            };
+                            let now = Instant::now();
+                            if deadline > now {
+                                let _ = cvar.wait_timeout(guard, deadline - now);
+                                continue;
+                            }
+                            *guard = None;
+                            drop(guard);
+
+                            if resize_fs_flag.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let Some(eng) = resize_engine.upgrade() else {
+                                break;
+                            };
+                            let Some(drw) = resize_handle.get_webview_window("drawer") else {
+                                continue;
+                            };
+                            if !drw.is_visible().unwrap_or(false) {
+                                continue;
+                            }
+                            if let Ok(size) = drw.outer_size() {
+                                let scale = drw.scale_factor().unwrap_or(1.0);
+                                let lw = ((size.width as f64) / scale)
+                                    .round()
+                                    .clamp(MIN_DRAWER_LOGICAL_W as f64, 2400.0)
+                                    as u32;
+                                let lh = ((size.height as f64) / scale)
+                                    .round()
+                                    .clamp(MIN_DRAWER_LOGICAL_H as f64, 1800.0)
+                                    as u32;
+                                let mut cur = eng.get_settings();
+                                let prev_w = cur.drawer_width.unwrap_or(DEFAULT_DRAWER_LOGICAL_W);
+                                let prev_h = cur.drawer_height.unwrap_or(DEFAULT_DRAWER_LOGICAL_H);
+                                if prev_w.abs_diff(lw) > 2 || prev_h.abs_diff(lh) > 2 {
+                                    cur.drawer_width = Some(lw);
+                                    cur.drawer_height = Some(lh);
+                                    if eng.update_settings(&cur).is_ok() {
+                                        let _ =
+                                            resize_handle.emit("settings:updated", &eng.get_settings());
+                                    }
+                                }
+                            }
+                        }
+                    });
+
                 let drawer_win = drawer.clone();
                 let pin_flag = Arc::clone(&drawer_pinned);
+                let fs_flag = Arc::clone(&drawer_fullscreen);
                 let blur_handle = handle.clone();
                 let blur_bindings = Arc::clone(&hotkey_bindings);
                 let blur_recording = Arc::clone(&hotkey_recording);
-                drawer.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
+                drawer.on_window_event(move |event| match event {
+                    WindowEvent::Focused(false) => {
                         if blur_recording.swap(false, Ordering::SeqCst) {
                             restore_registered_hotkeys(&blur_handle, &blur_bindings);
                         }
-                        if !pin_flag.load(Ordering::Relaxed) {
+                        if !pin_flag.load(Ordering::Relaxed) && !fs_flag.load(Ordering::Relaxed) {
                             let _ = drawer_win.hide();
                         }
                     }
+                    WindowEvent::Resized(_) => {
+                        if !fs_flag.load(Ordering::Relaxed) && drawer_win.is_visible().unwrap_or(false)
+                        {
+                            let (lock, cvar) = &*resize_signal;
+                            if let Ok(mut guard) = lock.lock() {
+                                *guard = Some(Instant::now() + Duration::from_millis(400));
+                                cvar.notify_one();
+                            }
+                        }
+                    }
+                    _ => {}
                 });
             }
 
@@ -1858,6 +2185,8 @@ pub fn run() {
                 engine,
                 platform,
                 drawer_pinned,
+                drawer_fullscreen,
+                drawer_restore_bounds,
                 user_hid_pill,
                 idle_stealth_until_active,
                 hotkey_bindings,
@@ -1911,6 +2240,9 @@ pub fn run() {
             cmd_get_custom_adapters_dir,
             cmd_toggle_drawer,
             cmd_hide_drawer,
+            cmd_get_drawer_fullscreen,
+            cmd_toggle_drawer_fullscreen,
+            cmd_set_drawer_size_preset,
             cmd_hide_pill,
             cmd_get_pill_visible,
             cmd_toggle_pill,
