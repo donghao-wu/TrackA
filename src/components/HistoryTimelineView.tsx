@@ -72,13 +72,23 @@ function historyStatusVisual(s: SessionRecord): {
 
 const INITIAL_FOLD_COUNT = 8;
 
-export function HistoryTimelineView({ liveSignal }: { liveSignal: number }) {
+export function HistoryTimelineView({
+  liveSignal,
+  llmEnabled = false,
+}: {
+  liveSignal: number;
+  llmEnabled?: boolean;
+}) {
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
   const [allProjects, setAllProjects] = useState<string[]>([]);
   const [records, setRecords] = useState<SessionRecord[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [digestRange, setDigestRange] = useState<"today" | "yesterday" | "7d">(
+    "today",
+  );
+  const [exportingDigest, setExportingDigest] = useState(false);
 
   useEffect(() => {
     void invoke<SessionRecord[]>("cmd_search_history", {
@@ -167,6 +177,31 @@ export function HistoryTimelineView({ liveSignal }: { liveSignal: number }) {
     }
   };
 
+  const handleExportDigest = async () => {
+    if (exportingDigest) return;
+    setExportingDigest(true);
+    try {
+      const md = await invoke<string>("cmd_export_daily_digest", {
+        range: digestRange,
+        useLlm: llmEnabled,
+      });
+      const ok = await copyTextToClipboard(md);
+      const label =
+        digestRange === "today"
+          ? "今日日报"
+          : digestRange === "yesterday"
+            ? "昨日日报"
+            : "近 7 天周报";
+      setFeedback(ok ? `已复制${label} Markdown` : "复制剪贴板失败");
+      setTimeout(() => setFeedback(null), 2600);
+    } catch (err) {
+      setFeedback(`导出日报失败: ${String(err)}`);
+      setTimeout(() => setFeedback(null), 2800);
+    } finally {
+      setExportingDigest(false);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col">
       {/* Compact Search & Project Filter Bar */}
@@ -215,13 +250,54 @@ export function HistoryTimelineView({ liveSignal }: { liveSignal: number }) {
         </div>
 
         <div
-          className="font-mono-tabular flex items-center justify-between text-[10.5px]"
+          className="font-mono-tabular flex items-center justify-between gap-2 text-[10.5px]"
           style={{ color: "var(--ink-3)" }}
         >
-          <span>近 30 天 · {records.length} 条</span>
-          {feedback && (
-            <span style={{ color: "var(--st-wait)" }}>{feedback}</span>
-          )}
+          <span className="truncate">
+            {feedback ? (
+              <span style={{ color: "var(--st-done)" }}>{feedback}</span>
+            ) : (
+              `近 30 天 · ${records.length} 条`
+            )}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <select
+              value={digestRange}
+              onChange={(e) =>
+                setDigestRange(e.target.value as "today" | "yesterday" | "7d")
+              }
+              aria-label="选择复盘日报时间范围"
+              className="h-5.5 cursor-pointer rounded px-1.5 text-[10.5px] outline-none"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink-2)",
+              }}
+            >
+              <option value="today">今日</option>
+              <option value="yesterday">昨日</option>
+              <option value="7d">近 7 天</option>
+            </select>
+            <button
+              type="button"
+              disabled={exportingDigest}
+              onClick={() => void handleExportDigest()}
+              title={
+                llmEnabled
+                  ? "导出复盘日报 Markdown 并自动提炼站会要点"
+                  : "导出结构化复盘日报 Markdown 到剪贴板"
+              }
+              className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded px-2 text-[10.5px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink-2)",
+              }}
+            >
+              <CopyIcon size={10} />
+              <span>{exportingDigest ? "生成中..." : "导出日报"}</span>
+            </button>
+          </div>
         </div>
       </div>
 

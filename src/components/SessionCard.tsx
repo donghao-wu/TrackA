@@ -14,6 +14,7 @@ import {
   type CommandRiskLevel,
   type FocusOutcome,
   type GitDiffSnapshot,
+  type MemoryAnchor,
   type SessionRecord,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
@@ -150,6 +151,7 @@ export function SessionCard({
   shortcutNumber = null,
   contextWarnTokens = 120_000,
   contextCriticalTokens = 160_000,
+  llmEnabled = false,
 }: {
   session: SessionRecord;
   nowMs: number;
@@ -161,11 +163,15 @@ export function SessionCard({
   shortcutNumber?: number | null;
   contextWarnTokens?: number;
   contextCriticalTokens?: number;
+  llmEnabled?: boolean;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [compressingHandoff, setCompressingHandoff] = useState(false);
+  const [refreshingAnchor, setRefreshingAnchor] = useState(false);
+  const [localAnchor, setLocalAnchor] = useState<MemoryAnchor | null>(null);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
   const [gitDiff, setGitDiff] = useState<GitDiffSnapshot | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -341,6 +347,51 @@ export function SessionCard({
       setTimeout(() => setJumpFeedback(null), 2500);
     }
   };
+
+  const handleSmartHandoff = async () => {
+    setCompressingHandoff(true);
+    try {
+      const md = await invoke<string>("cmd_generate_smart_handoff", {
+        sessionId: session.session_id,
+      });
+      const ok = await copyTextToClipboard(md);
+      if (ok) {
+        setCopiedSummary(true);
+        setTimeout(() => setCopiedSummary(false), 2000);
+      } else {
+        setJumpFeedback("复制剪贴板失败");
+        setTimeout(() => setJumpFeedback(null), 2500);
+      }
+    } catch (err) {
+      setJumpFeedback(`接力压缩失败: ${String(err)}`);
+      setTimeout(() => setJumpFeedback(null), 2800);
+    } finally {
+      setCompressingHandoff(false);
+    }
+  };
+
+  const handleRefreshAnchor = async () => {
+    if (refreshingAnchor) return;
+    setRefreshingAnchor(true);
+    try {
+      const anchor = await invoke<MemoryAnchor>("cmd_refresh_memory_anchor", {
+        sessionId: session.session_id,
+      });
+      if (anchor) setLocalAnchor(anchor);
+    } catch (err) {
+      setJumpFeedback(`锚点提炼失败: ${String(err)}`);
+      setTimeout(() => setJumpFeedback(null), 3000);
+    } finally {
+      setRefreshingAnchor(false);
+    }
+  };
+
+  const activeAnchor =
+    localAnchor &&
+    (!session.memory_anchor ||
+      localAnchor.updated_at_ms >= session.memory_anchor.updated_at_ms)
+      ? localAnchor
+      : session.memory_anchor ?? null;
 
   const rowStyle: CSSProperties = {
     borderBottom: "1px solid var(--hairline)",
@@ -535,6 +586,62 @@ export function SessionCard({
             border: "1px solid var(--hairline)",
           }}
         >
+          {/* Structured 3-Line LLM Memory Anchor (PRD v0.2 M1 — zero empty box when off) */}
+          {activeAnchor && (
+            <div
+              className="space-y-1 rounded-md px-2.5 py-2 text-[11px]"
+              style={{
+                background: "var(--shell-solid)",
+                border: "1px solid var(--hairline)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 pb-0.5">
+                <span
+                  className="font-mono-tabular text-[10px]"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  记忆锚点 · {activeAnchor.provider_label}
+                </span>
+                {llmEnabled && (
+                  <button
+                    type="button"
+                    disabled={refreshingAnchor}
+                    onClick={() => void handleRefreshAnchor()}
+                    title="重新提炼三行记忆锚点"
+                    aria-label="重新提炼三行记忆锚点"
+                    className="inline-flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+                    style={{ color: "var(--ink-3)" }}
+                  >
+                    <span className={refreshingAnchor ? "animate-spin" : ""}>
+                      <RefreshIcon size={10} />
+                    </span>
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-[36px_1fr] items-baseline gap-x-2 gap-y-1 leading-snug">
+                <span className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                  意图
+                </span>
+                <span style={{ color: "var(--ink)" }}>{activeAnchor.intent}</span>
+                <span className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                  进展
+                </span>
+                <span style={{ color: "var(--ink-2)" }}>{activeAnchor.progress}</span>
+                <span
+                  className="text-[10.5px] font-medium"
+                  style={{
+                    color: isBlocker ? "var(--st-wait)" : "var(--accent)",
+                  }}
+                >
+                  下一步
+                </span>
+                <span style={{ color: "var(--ink)" }}>
+                  {activeAnchor.next_action}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Full Goal if collapsed line showed blocker reason */}
           {isBlocker && session.status_reason && session.context.goal && (
             <div className="leading-relaxed" style={{ color: "var(--ink-2)" }}>
@@ -566,15 +673,22 @@ export function SessionCard({
               </span>
               <button
                 type="button"
-                onClick={() => void handleCopySummary()}
-                className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85"
+                disabled={compressingHandoff}
+                onClick={() => void handleSmartHandoff()}
+                className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
                 style={{
                   background: "var(--shell-solid)",
                   border: "1px solid var(--hairline)",
                   color: "var(--ink)",
                 }}
               >
-                {copiedSummary ? "已复制接力" : "复制新会话接力"}
+                {compressingHandoff
+                  ? "压缩中..."
+                  : copiedSummary
+                    ? "已复制接力"
+                    : llmEnabled
+                      ? "压缩并复制接力"
+                      : "复制新会话接力"}
               </button>
             </div>
           )}
@@ -1103,6 +1217,22 @@ export function SessionCard({
                   aria-label="标记已读"
                 >
                   <CheckIcon size={12} />
+                </button>
+              )}
+
+              {llmEnabled && !activeAnchor && (
+                <button
+                  type="button"
+                  disabled={refreshingAnchor}
+                  onClick={() => void handleRefreshAnchor()}
+                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+                  style={{ color: "var(--ink-2)" }}
+                  title="调用智能摘要引擎提炼三行记忆锚点"
+                >
+                  <span className={refreshingAnchor ? "animate-spin" : ""}>
+                    <RefreshIcon size={10} />
+                  </span>
+                  <span>{refreshingAnchor ? "提炼中" : "提炼锚点"}</span>
                 </button>
               )}
 

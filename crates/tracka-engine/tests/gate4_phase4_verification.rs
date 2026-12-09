@@ -83,6 +83,7 @@ fn make_test_session(
         transcript_offset: 0,
         latest_context_tokens: 0,
         total_session_tokens: 0,
+        memory_anchor: None,
         context: ContextSnapshot::default(),
         flags: SessionFlags::default(),
         nag_sent: false,

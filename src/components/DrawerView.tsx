@@ -692,6 +692,7 @@ export function DrawerView({
                   contextCriticalTokens={
                     settings.context_critical_tokens || 160_000
                   }
+                  llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
                 />
               ) : (
                 filteredSessions.map((s, idx) => (
@@ -716,6 +717,7 @@ export function DrawerView({
                     contextCriticalTokens={
                       settings.context_critical_tokens || 160_000
                     }
+                    llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
                   />
                 ))
               )}
@@ -723,12 +725,16 @@ export function DrawerView({
           </>
         ) : tab === "history" ? (
           <main className="min-h-0 flex-1 overflow-hidden">
-            <HistoryTimelineView liveSignal={sessionsRev} />
+            <HistoryTimelineView
+              liveSignal={sessionsRev}
+              llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+            />
           </main>
         ) : tab === "usage" ? (
           <main className="min-h-0 flex-1 overflow-hidden">
             <UsageAnalyticsView
               liveSignal={sessionsRev}
+              llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
               onReportLoaded={(rep) => setTodayUsage(rep.today_quick)}
             />
           </main>

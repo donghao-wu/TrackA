@@ -79,6 +79,7 @@ export function WorkspaceGroupList({
   indexById,
   contextWarnTokens = 120_000,
   contextCriticalTokens = 160_000,
+  llmEnabled = false,
 }: {
   sessions: SessionRecord[];
   nowMs: number;
@@ -91,6 +92,7 @@ export function WorkspaceGroupList({
   indexById?: Map<string, number>;
   contextWarnTokens?: number;
   contextCriticalTokens?: number;
+  llmEnabled?: boolean;
 }) {
   const groups = useMemo<WorkspaceGroup[]>(
     () => buildWorkspaceGroups(sessions),
@@ -213,6 +215,7 @@ export function WorkspaceGroupList({
                       }
                       contextWarnTokens={contextWarnTokens}
                       contextCriticalTokens={contextCriticalTokens}
+                      llmEnabled={llmEnabled}
                     />
                   );
                 })}

@@ -120,6 +120,7 @@ pub fn apply_normalized_event(
                 transcript_offset: 0,
                 latest_context_tokens: init_ctx,
                 total_session_tokens: init_tot,
+                memory_anchor: None,
                 context: ContextSnapshot {
                     goal: Some(format!("{} 会话进行中", project_name)),
                     goal_source: GoalSource::FallbackWorkspace,

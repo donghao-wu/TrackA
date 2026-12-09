@@ -22,6 +22,28 @@ export interface HostWindowRef {
 
 export type CommandRiskLevel = "low" | "medium" | "high";
 
+export interface MemoryAnchor {
+  intent: string;
+  progress: string;
+  next_action: string;
+  source_hash: string;
+  provider_label: string;
+  updated_at_ms: number;
+}
+
+export interface LlmKeyStatus {
+  configured: boolean;
+  masked_hint: string | null;
+  backend: string;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  model: string | null;
+}
+
 export interface SessionRecord {
   session_id: string;
   parent_session_id: string | null;
@@ -48,6 +70,7 @@ export interface SessionRecord {
   host_window: HostWindowRef;
   latest_context_tokens?: number;
   total_session_tokens?: number;
+  memory_anchor?: MemoryAnchor | null;
   context: {
     goal: string | null;
     goal_source: string;
@@ -99,6 +122,12 @@ export interface AppSettings {
   hotkey_toggle_pill: string;
   context_warn_tokens: number;
   context_critical_tokens: number;
+  llm_mode: string;
+  llm_provider_format: string;
+  llm_base_url: string;
+  llm_model: string;
+  llm_cli_tool: string;
+  llm_auto_summarize: boolean;
 }
 
 export interface UsageTotals {

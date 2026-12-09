@@ -1,3 +1,4 @@
+use crate::digest::build_daily_digest;
 use crate::fsm::{apply_normalized_event, FsmApplyOutcome};
 use crate::git_diff::{
     build_ide_file_deep_link, collect_file_diff_preview, collect_workspace_git_diff,
@@ -5,6 +6,10 @@ use crate::git_diff::{
 };
 use crate::handoff::export_session_handoff_markdown;
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
+use crate::llm::{
+    build_session_sampling_context, generate_memory_anchor, generate_smart_handoff_prompt,
+    should_auto_summarize_status, test_llm_connection,
+};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
 use crate::telemetry::{
     current_local_tz_offset_ms, default_telemetry_roots, scan_recent_local_transcripts,
@@ -14,13 +19,13 @@ use crate::watchdog::{
     reconcile_active_sessions, OsProcessInspector, ProcessInspector, ReconcileOutcome,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracka_adapters::{
@@ -29,11 +34,14 @@ use tracka_adapters::{
     CodexAdapter, CursorAdapter, CustomAdapterSpec, DeclarativeCustomAdapter, DetectReport,
     GeminiCliAdapter,
 };
-use tracka_platform::{foreground_matches_session, ForegroundInfo};
+use tracka_platform::{
+    create_credential_vault, foreground_matches_session, mask_api_key, CredentialVault,
+    ForegroundInfo, LLM_API_KEY_SLOT,
+};
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
-    EnvContext, GitDiffSnapshot, RawHookEnvelope, SessionRecord, SessionStatus,
-    SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
+    EnvContext, GitDiffSnapshot, LlmKeyStatus, LlmTestResult, MemoryAnchor, RawHookEnvelope,
+    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
 };
 
 pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
@@ -81,6 +89,36 @@ pub struct AppSettings {
     /// Per-session context window crimson bloat alert threshold (default `160_000` tokens).
     #[serde(default = "default_context_critical_tokens")]
     pub context_critical_tokens: u64,
+    /// Optional 3-source LLM summary mode: `"off"` (default, 0 outbound traffic) | `"cloud_api"` | `"local_ollama"` | `"local_cli"`.
+    #[serde(default = "default_llm_mode")]
+    pub llm_mode: String,
+    /// Provider wire format for `"cloud_api"`: `"openai"` | `"anthropic"` | `"gemini"`.
+    #[serde(default = "default_llm_provider_format")]
+    pub llm_provider_format: String,
+    /// Optional custom endpoint URL (API key is NEVER stored here — strictly stored in OS Credential Vault!).
+    #[serde(default)]
+    pub llm_base_url: String,
+    /// Model name override (e.g. `gpt-4.1-mini`, `claude-haiku-4-5`, `gemini-2.5-flash`, `qwen2.5:7b`).
+    #[serde(default)]
+    pub llm_model: String,
+    /// Local CLI reuse binary when `llm_mode == "local_cli"`: `"claude"` | `"gemini"`.
+    #[serde(default = "default_llm_cli_tool")]
+    pub llm_cli_tool: String,
+    /// Whether to automatically distill 3-line Memory Anchors in background on key transitions when LLM is enabled.
+    #[serde(default = "default_true")]
+    pub llm_auto_summarize: bool,
+}
+
+fn default_llm_mode() -> String {
+    "off".to_string()
+}
+
+fn default_llm_provider_format() -> String {
+    "openai".to_string()
+}
+
+fn default_llm_cli_tool() -> String {
+    "claude".to_string()
 }
 
 fn default_true() -> bool {
@@ -265,6 +303,23 @@ impl AppSettings {
                 .context_critical_tokens
                 .clamp(self.context_warn_tokens, 2_000_000);
         }
+        self.llm_mode = match self.llm_mode.trim().to_ascii_lowercase().as_str() {
+            "cloud_api" => "cloud_api".to_string(),
+            "local_ollama" => "local_ollama".to_string(),
+            "local_cli" => "local_cli".to_string(),
+            _ => default_llm_mode(),
+        };
+        self.llm_provider_format = match self.llm_provider_format.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => "anthropic".to_string(),
+            "gemini" => "gemini".to_string(),
+            _ => default_llm_provider_format(),
+        };
+        self.llm_cli_tool = match self.llm_cli_tool.trim().to_ascii_lowercase().as_str() {
+            "gemini" => "gemini".to_string(),
+            _ => default_llm_cli_tool(),
+        };
+        self.llm_base_url = self.llm_base_url.trim().chars().take(512).collect();
+        self.llm_model = self.llm_model.trim().chars().take(128).collect();
     }
 
     /// Strict hotkey validation & canonicalization used on `update_settings` (returns human-readable error on invalid/duplicate bindings).
@@ -326,6 +381,12 @@ impl Default for AppSettings {
             hotkey_toggle_pill: default_hotkey_toggle_pill(),
             context_warn_tokens: default_context_warn_tokens(),
             context_critical_tokens: default_context_critical_tokens(),
+            llm_mode: default_llm_mode(),
+            llm_provider_format: default_llm_provider_format(),
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            llm_cli_tool: default_llm_cli_tool(),
+            llm_auto_summarize: true,
         }
     }
 }
@@ -539,17 +600,22 @@ impl Default for EngineConfig {
     }
 }
 
+const LLM_QUEUE_CAPACITY: usize = 16;
+
 struct CoreShared {
     data_dir: PathBuf,
     custom_home_override: RwLock<Option<PathBuf>>,
     store: SessionStore,
     adapters: RwLock<HashMap<AgentKind, Box<dyn AgentAdapter>>>,
     inspector: Box<dyn ProcessInspector>,
+    vault: Arc<dyn CredentialVault>,
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
     transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
     telemetry_scan_running: AtomicBool,
     git_diff_cache: Mutex<GitDiffCache>,
+    llm_queue: (Mutex<VecDeque<String>>, Condvar),
+    llm_stop: AtomicBool,
 }
 
 struct AtomicFlagGuard<'a>(&'a AtomicBool);
@@ -560,6 +626,69 @@ impl Drop for AtomicFlagGuard<'_> {
 }
 
 impl CoreShared {
+    fn load_settings_sanitized(&self) -> AppSettings {
+        let mut settings = self
+            .store
+            .get_setting("app_settings")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .unwrap_or_default();
+        settings.sanitize_appearance();
+        settings.sanitize_hotkeys_fallback();
+        settings
+    }
+
+    fn enqueue_auto_summarize(&self, session: &SessionRecord) {
+        if session.flags.archived || !should_auto_summarize_status(session.status) {
+            return;
+        }
+        let settings = self.load_settings_sanitized();
+        if !settings.llm_auto_summarize || settings.llm_mode == "off" {
+            return;
+        }
+        let (_ctx, new_hash) = build_session_sampling_context(session);
+        if let Ok(Some(existing)) = self.store.get_ai_summary(&session.session_id) {
+            if existing.source_hash == new_hash {
+                return;
+            }
+        }
+        let (lock, cvar) = &self.llm_queue;
+        if let Ok(mut q) = lock.lock() {
+            if !q.iter().any(|id| id == &session.session_id) {
+                if q.len() >= LLM_QUEUE_CAPACITY {
+                    let _ = q.pop_front();
+                }
+                q.push_back(session.session_id.clone());
+                cvar.notify_one();
+            }
+        }
+    }
+
+    fn run_llm_summary_job(&self, session_id: &str, force: bool) -> Result<Option<MemoryAnchor>, String> {
+        let settings = self.load_settings_sanitized();
+        if settings.llm_mode == "off" {
+            return Err("智能摘要引擎当前已关闭，请先在「接入与设置」中开启".to_string());
+        }
+        let Some(session) = self.store.get_session(session_id).map_err(|e| e.to_string())? else {
+            return Err("未找到该会话".to_string());
+        };
+        if !force {
+            let (_ctx, new_hash) = build_session_sampling_context(&session);
+            if let Ok(Some(existing)) = self.store.get_ai_summary(session_id) {
+                if existing.source_hash == new_hash {
+                    return Ok(None);
+                }
+            }
+        }
+        let anchor = generate_memory_anchor(&settings, self.vault.as_ref(), &session)?;
+        self.store
+            .upsert_ai_summary(session_id, &anchor)
+            .map_err(|e| e.to_string())?;
+        self.notify_listeners();
+        Ok(Some(anchor))
+    }
+
     fn run_telemetry_scan_exclusive(
         &self,
         roots: &[(EnvContext, PathBuf)],
@@ -703,6 +832,9 @@ impl CoreShared {
             self.notify_listeners();
         }
         if !transitions.is_empty() {
+            for tr in &transitions {
+                self.enqueue_auto_summarize(&tr.session);
+            }
             let cbs: Vec<StatusTransitionCallback> = self
                 .transition_listeners
                 .lock()
@@ -732,6 +864,9 @@ impl CoreShared {
             self.notify_listeners();
         }
         if !outcome.status_transitions.is_empty() {
+            for (s, _) in &outcome.status_transitions {
+                self.enqueue_auto_summarize(s);
+            }
             let notifiable: Vec<StatusTransitionEvent> = outcome
                 .status_transitions
                 .iter()
@@ -775,17 +910,32 @@ pub struct TrackaEngine {
     ingest: IngestServer,
     watchdog_stop: Arc<AtomicBool>,
     watchdog_thread: Option<JoinHandle<()>>,
+    llm_worker_thread: Option<JoinHandle<()>>,
 }
 
 impl TrackaEngine {
     pub fn start(config: EngineConfig) -> io::Result<Self> {
-        Self::start_with_custom(config, default_adapters(), Box::new(OsProcessInspector))
+        Self::start_with_vault(
+            config,
+            default_adapters(),
+            Box::new(OsProcessInspector),
+            create_credential_vault(),
+        )
     }
 
     pub fn start_with_custom(
         config: EngineConfig,
         adapters: HashMap<AgentKind, Box<dyn AgentAdapter>>,
         inspector: Box<dyn ProcessInspector>,
+    ) -> io::Result<Self> {
+        Self::start_with_vault(config, adapters, inspector, create_credential_vault())
+    }
+
+    pub fn start_with_vault(
+        config: EngineConfig,
+        adapters: HashMap<AgentKind, Box<dyn AgentAdapter>>,
+        inspector: Box<dyn ProcessInspector>,
+        vault: Arc<dyn CredentialVault>,
     ) -> io::Result<Self> {
         let store = match config.db_path {
             Some(ref p) => SessionStore::open(p)
@@ -803,11 +953,14 @@ impl TrackaEngine {
             store,
             adapters: RwLock::new(adapters),
             inspector,
+            vault,
             change_listeners: Mutex::new(Vec::new()),
             nag_listeners: Mutex::new(Vec::new()),
             transition_listeners: Mutex::new(Vec::new()),
             telemetry_scan_running: AtomicBool::new(false),
             git_diff_cache: Mutex::new(GitDiffCache::default()),
+            llm_queue: (Mutex::new(VecDeque::with_capacity(LLM_QUEUE_CAPACITY)), Condvar::new()),
+            llm_stop: AtomicBool::new(false),
         });
         // Load any declarative community adapters already present in `<data_dir>/adapters/*.json`
         let existing_custom_dir = core.custom_adapters_dir();
@@ -865,11 +1018,44 @@ impl TrackaEngine {
             None
         };
 
+        // Single bounded background worker for optional LLM Memory Anchors (capacity 16, deduplicated)
+        let llm_core = Arc::clone(&core);
+        let llm_worker_thread = Some(
+            thread::Builder::new()
+                .name("tracka-llm-worker".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &llm_core.llm_queue;
+                    loop {
+                        let next_sid = {
+                            let Ok(mut q) = lock.lock() else {
+                                break;
+                            };
+                            while q.is_empty() && !llm_core.llm_stop.load(Ordering::Acquire) {
+                                q = match cvar.wait(q) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            if llm_core.llm_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            q.pop_front()
+                        };
+                        if let Some(sid) = next_sid {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                let _ = llm_core.run_llm_summary_job(&sid, false);
+                            }));
+                        }
+                    }
+                })?,
+        );
+
         Ok(Self {
             core,
             ingest,
             watchdog_stop,
             watchdog_thread: wd_thread,
+            llm_worker_thread,
         })
     }
 
@@ -1151,6 +1337,94 @@ impl TrackaEngine {
         .ok_or_else(|| "无法为该路径构造安全的 IDE 深链".to_string())
     }
 
+    pub fn get_llm_key_status(&self) -> LlmKeyStatus {
+        let backend = self.core.vault.backend_name().to_string();
+        match self.core.vault.get_api_key(LLM_API_KEY_SLOT) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => LlmKeyStatus {
+                configured: true,
+                masked_hint: Some(mask_api_key(&secret)),
+                backend,
+            },
+            _ => LlmKeyStatus {
+                configured: false,
+                masked_hint: None,
+                backend,
+            },
+        }
+    }
+
+    pub fn set_llm_api_key(&self, api_key: &str) -> Result<LlmKeyStatus, String> {
+        self.core
+            .vault
+            .set_api_key(LLM_API_KEY_SLOT, api_key)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_llm_key_status())
+    }
+
+    pub fn clear_llm_api_key(&self) -> Result<LlmKeyStatus, String> {
+        self.core
+            .vault
+            .delete_api_key(LLM_API_KEY_SLOT)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_llm_key_status())
+    }
+
+    pub fn test_llm_connection(&self) -> LlmTestResult {
+        let settings = self.get_settings();
+        test_llm_connection(&settings, self.core.vault.as_ref())
+    }
+
+    /// Forces regeneration of a session's 3-line Memory Anchor and persists it to SQLite.
+    pub fn refresh_memory_anchor(&self, session_id: &str) -> Result<MemoryAnchor, String> {
+        self.core
+            .run_llm_summary_job(session_id, true)?
+            .ok_or_else(|| "未能生成记忆锚点".to_string())
+    }
+
+    /// Generates a session's 3-line Memory Anchor ONLY if `source_hash` changed since last summary.
+    pub fn summarize_session_if_stale(&self, session_id: &str) -> Result<Option<MemoryAnchor>, String> {
+        self.core.run_llm_summary_job(session_id, false)
+    }
+
+    pub fn generate_smart_handoff(&self, session_id: &str) -> Result<String, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let settings = self.get_settings();
+        let git_diff = self.get_workspace_git_diff(session_id, false).ok();
+        Ok(generate_smart_handoff_prompt(
+            &settings,
+            self.core.vault.as_ref(),
+            &session,
+            git_diff.as_ref(),
+        ))
+    }
+
+    pub fn export_daily_digest(&self, range: &str, use_llm: bool) -> Result<String, String> {
+        self.export_daily_digest_at(range, use_llm, now_epoch_ms(), current_local_tz_offset_ms())
+    }
+
+    pub fn export_daily_digest_at(
+        &self,
+        range: &str,
+        use_llm: bool,
+        now_ms: i64,
+        tz_offset_ms: i64,
+    ) -> Result<String, String> {
+        let pricing = PricingCatalog::load_from_data_dir(&self.core.data_dir);
+        let settings = self.get_settings();
+        build_daily_digest(
+            &self.core.store,
+            &pricing,
+            &settings,
+            self.core.vault.as_ref(),
+            range,
+            use_llm,
+            now_ms,
+            tz_offset_ms,
+        )
+    }
+
     pub fn adapters_dir(&self) -> PathBuf {
         self.core.custom_adapters_dir()
     }
@@ -1370,8 +1644,16 @@ impl TrackaEngine {
 
     pub fn shutdown(&mut self) {
         self.watchdog_stop.store(true, Ordering::SeqCst);
+        self.core.llm_stop.store(true, Ordering::Release);
+        {
+            let (_lock, cvar) = &self.core.llm_queue;
+            cvar.notify_all();
+        }
         self.ingest.shutdown();
         if let Some(h) = self.watchdog_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.llm_worker_thread.take() {
             let _ = h.join();
         }
     }

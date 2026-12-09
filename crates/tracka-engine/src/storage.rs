@@ -11,9 +11,9 @@ use thiserror::Error;
 use tracka_adapters::cleaner::scrub_secrets;
 use tracka_protocol::{
     now_epoch_ms, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, EnvContext,
-    GoalSource, HostWindowRef, SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts,
-    StepItem, TokenTurnUsage, UsageAgentRow, UsageDailyBucket, UsageProjectRow, UsageReportPayload,
-    UsageTotals,
+    GoalSource, HostWindowRef, MemoryAnchor, SessionFlags, SessionRecord, SessionStatus,
+    SessionSummaryCounts, StepItem, TokenTurnUsage, UsageAgentRow, UsageDailyBucket,
+    UsageProjectRow, UsageReportPayload, UsageTotals,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +163,16 @@ impl SessionStore {
                 last_size_bytes         INTEGER NOT NULL DEFAULT 0,
                 last_mtime_ms           INTEGER NOT NULL DEFAULT 0,
                 last_offset             INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS session_ai_summaries (
+                session_id              TEXT PRIMARY KEY,
+                intent                  TEXT NOT NULL,
+                progress                TEXT NOT NULL,
+                next_action             TEXT NOT NULL,
+                source_hash             TEXT NOT NULL,
+                provider_label          TEXT NOT NULL,
+                updated_at_ms           INTEGER NOT NULL
             );
             ",
         )?;
@@ -370,9 +380,21 @@ impl SessionStore {
         Ok(())
     }
 
+    const SESSION_WITH_ANCHOR_SELECT: &'static str =
+        "SELECT s.*,
+                a.intent AS ai_intent,
+                a.progress AS ai_progress,
+                a.next_action AS ai_next_action,
+                a.source_hash AS ai_source_hash,
+                a.provider_label AS ai_provider_label,
+                a.updated_at_ms AS ai_updated_at_ms
+         FROM sessions s
+         LEFT JOIN session_ai_summaries a ON s.session_id = a.session_id";
+
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
-        let mut stmt = conn.prepare("SELECT * FROM sessions WHERE session_id = ?1")?;
+        let sql = format!("{} WHERE s.session_id = ?1", Self::SESSION_WITH_ANCHOR_SELECT);
+        let mut stmt = conn.prepare(&sql)?;
         let rec = stmt
             .query_row(params![session_id], Self::map_row)
             .optional()?;
@@ -382,11 +404,11 @@ impl SessionStore {
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<SessionRecord>, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
         let sql = if include_archived {
-            "SELECT * FROM sessions"
+            Self::SESSION_WITH_ANCHOR_SELECT.to_string()
         } else {
-            "SELECT * FROM sessions WHERE archived = 0"
+            format!("{} WHERE s.archived = 0", Self::SESSION_WITH_ANCHOR_SELECT)
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let mut list: Vec<SessionRecord> = stmt
             .query_map([], Self::map_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -399,6 +421,87 @@ impl SessionStore {
                 .then_with(|| b.status_changed_at_ms.cmp(&a.status_changed_at_ms))
         });
         Ok(list)
+    }
+
+    pub fn get_ai_summary(&self, session_id: &str) -> Result<Option<MemoryAnchor>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let row = conn
+            .query_row(
+                "SELECT intent, progress, next_action, source_hash, provider_label, updated_at_ms
+                 FROM session_ai_summaries WHERE session_id = ?1",
+                params![session_id],
+                |r| {
+                    Ok(MemoryAnchor {
+                        intent: r.get(0)?,
+                        progress: r.get(1)?,
+                        next_action: r.get(2)?,
+                        source_hash: r.get(3)?,
+                        provider_label: r.get(4)?,
+                        updated_at_ms: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_ai_summary(
+        &self,
+        session_id: &str,
+        anchor: &MemoryAnchor,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "INSERT INTO session_ai_summaries (
+                session_id, intent, progress, next_action, source_hash, provider_label, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(session_id) DO UPDATE SET
+                intent = excluded.intent,
+                progress = excluded.progress,
+                next_action = excluded.next_action,
+                source_hash = excluded.source_hash,
+                provider_label = excluded.provider_label,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                session_id,
+                anchor.intent,
+                anchor.progress,
+                anchor.next_action,
+                anchor.source_hash,
+                anchor.provider_label,
+                anchor.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_ai_summary(&self, session_id: &str) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "DELETE FROM session_ai_summaries WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Queries all sessions (active + archived) whose activity overlapped `[start_ms, end_ms)`.
+    pub fn list_sessions_in_time_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let sql = format!(
+            "{} WHERE (s.status_changed_at_ms >= ?1 AND s.status_changed_at_ms < ?2)
+                  OR (s.last_heartbeat_at_ms >= ?1 AND s.last_heartbeat_at_ms < ?2)
+             ORDER BY s.status_changed_at_ms DESC",
+            Self::SESSION_WITH_ANCHOR_SELECT
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![start_ms, end_ms], Self::map_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn update_user_note(
@@ -564,6 +667,10 @@ impl SessionStore {
             "DELETE FROM sessions WHERE session_id = ?1",
             params![session_id],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM session_ai_summaries WHERE session_id = ?1",
+            params![session_id],
+        );
         if let Some(ref w) = wp {
             Self::recompute_disambiguation_locked(&conn, w)?;
         }
@@ -583,11 +690,11 @@ impl SessionStore {
         let cutoff = now_ms.saturating_sub(window_ms);
 
         let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
-        let mut stmt = conn.prepare(
-            "SELECT * FROM sessions
-             WHERE status_changed_at_ms >= ?1
-             ORDER BY status_changed_at_ms DESC",
-        )?;
+        let sql = format!(
+            "{} WHERE s.status_changed_at_ms >= ?1 ORDER BY s.status_changed_at_ms DESC",
+            Self::SESSION_WITH_ANCHOR_SELECT
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows: Vec<SessionRecord> = stmt
             .query_map(params![cutoff], Self::map_row)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -648,6 +755,10 @@ impl SessionStore {
             "DELETE FROM sessions WHERE archived = 1 AND status_changed_at_ms < ?1",
             params![cutoff],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM session_ai_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions)",
+            [],
+        );
         // Keep usage_ledger pruned to a generous 45-day rolling window so DB size stays tiny
         let ledger_cutoff = now_ms.saturating_sub(45 * 86_400_000);
         let _ = conn.execute(
@@ -1218,6 +1329,15 @@ impl SessionStore {
         let offset_i64: i64 = row.get("transcript_offset")?;
         let latest_ctx_i64: i64 = row.get("latest_context_tokens").unwrap_or(0);
         let total_tok_i64: i64 = row.get("total_session_tokens").unwrap_or(0);
+        let ai_intent: Option<String> = row.get("ai_intent").ok().flatten();
+        let memory_anchor = ai_intent.map(|intent| MemoryAnchor {
+            intent,
+            progress: row.get::<_, Option<String>>("ai_progress").ok().flatten().unwrap_or_default(),
+            next_action: row.get::<_, Option<String>>("ai_next_action").ok().flatten().unwrap_or_default(),
+            source_hash: row.get::<_, Option<String>>("ai_source_hash").ok().flatten().unwrap_or_default(),
+            provider_label: row.get::<_, Option<String>>("ai_provider_label").ok().flatten().unwrap_or_default(),
+            updated_at_ms: row.get::<_, Option<i64>>("ai_updated_at_ms").ok().flatten().unwrap_or(0),
+        });
 
         let steps: Vec<StepItem> = serde_json::from_str(&steps_raw).unwrap_or_default();
         let modified_files: Vec<String> = serde_json::from_str(&files_raw).unwrap_or_default();
@@ -1243,6 +1363,7 @@ impl SessionStore {
             transcript_offset: offset_i64.max(0) as u64,
             latest_context_tokens: latest_ctx_i64.max(0) as u64,
             total_session_tokens: total_tok_i64.max(0) as u64,
+            memory_anchor,
             context: ContextSnapshot {
                 goal: row.get("goal")?,
                 goal_source: GoalSource::from_db_str(&goal_src_str),

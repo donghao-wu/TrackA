@@ -7,20 +7,24 @@ import {
   formatUsdCompact,
   type UsageReportPayload,
 } from "../types";
-import { AgentLogo, RefreshIcon } from "./Icons";
+import { AgentLogo, CopyIcon, RefreshIcon } from "./Icons";
+import { copyTextToClipboard } from "../utils/clipboard";
 
 type WindowDays = 1 | 7 | 30;
 
 export function UsageAnalyticsView({
   liveSignal,
+  llmEnabled = false,
   onReportLoaded,
 }: {
   liveSignal: number;
+  llmEnabled?: boolean;
   onReportLoaded?: (report: UsageReportPayload) => void;
 }) {
   const [days, setDays] = useState<WindowDays>(1);
   const [report, setReport] = useState<UsageReportPayload | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [exportingDigest, setExportingDigest] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const daysRef = useRef<WindowDays>(1);
@@ -75,6 +79,30 @@ export function UsageAnalyticsView({
       if (mountedRef.current) setSyncNotice(`扫描异常: ${String(err)}`);
     } finally {
       if (mountedRef.current) setSyncing(false);
+    }
+  };
+
+  const handleExportDigest = async () => {
+    if (exportingDigest) return;
+    setExportingDigest(true);
+    setSyncNotice(null);
+    try {
+      const range = days === 1 ? "today" : "7d";
+      const md = await invoke<string>("cmd_export_daily_digest", {
+        range,
+        useLlm: llmEnabled,
+      });
+      const ok = await copyTextToClipboard(md);
+      if (mountedRef.current) {
+        setSyncNotice(ok ? "已复制复盘日报 Markdown" : "复制剪贴板失败");
+        window.setTimeout(() => {
+          if (mountedRef.current) setSyncNotice(null);
+        }, 2400);
+      }
+    } catch (err) {
+      if (mountedRef.current) setSyncNotice(`导出异常: ${String(err)}`);
+    } finally {
+      if (mountedRef.current) setExportingDigest(false);
     }
   };
 
@@ -139,15 +167,30 @@ export function UsageAnalyticsView({
           })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {syncNotice && (
             <span
-              className="truncate text-[10.5px]"
+              className="max-w-[120px] truncate text-[10.5px]"
               style={{ color: "var(--st-done)" }}
             >
               {syncNotice}
             </span>
           )}
+          <button
+            type="button"
+            disabled={exportingDigest}
+            onClick={() => void handleExportDigest()}
+            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+            style={{
+              background: "var(--well)",
+              border: "1px solid var(--hairline)",
+              color: "var(--ink-2)",
+            }}
+            title="汇总会话进展与 Token 算力并复制复盘日报 Markdown"
+          >
+            <CopyIcon size={10} />
+            <span>{exportingDigest ? "生成中" : "导出日报"}</span>
+          </button>
           <button
             type="button"
             disabled={syncing}

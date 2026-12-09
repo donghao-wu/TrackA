@@ -618,8 +618,36 @@ fn emit_contract_stdout(contract: &[u8]) {
     }
 }
 
+fn emit_contract_from_raw_args() {
+    let raw_args: Vec<String> = env::args().collect();
+    let mut agent = AgentKind::Custom("unknown".to_string());
+    let mut event = String::new();
+    let stdout_empty_json = raw_args.iter().any(|a| a == "--stdout-empty-json");
+    for pair in raw_args.windows(2) {
+        if pair[0] == "--agent" || pair[0] == "-a" {
+            agent = AgentKind::from_cli_str(&pair[1]);
+        } else if pair[0] == "--event" || pair[0] == "-e" {
+            event = pair[1].clone();
+        }
+    }
+    if stdout_empty_json {
+        emit_contract_stdout(b"{}");
+    } else {
+        emit_contract_stdout(hook_stdout_contract(&agent, &event));
+    }
+}
+
 fn main() -> ExitCode {
     panic::set_hook(Box::new(|_| {}));
+
+    // Recursion guard (PRD v0.2 M1 / Phase 10):
+    // When TrackA invokes local CLI (`claude` / `gemini`) with `TRACKA_INTERNAL=1`,
+    // emit ONLY the zero-side-effect stdout contract and exit immediately — no stdin read,
+    // no HTTP ingest, no spool write, and no desktop auto-wake!
+    if env::var_os("TRACKA_INTERNAL").is_some() {
+        let _ = panic::catch_unwind(emit_contract_from_raw_args);
+        return ExitCode::SUCCESS;
+    }
 
     let outcome = panic::catch_unwind(|| {
         let Some(cli) = parse_args() else {

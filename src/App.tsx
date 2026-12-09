@@ -40,6 +40,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   hotkey_toggle_pill: "Alt+Shift+P",
   context_warn_tokens: 120000,
   context_critical_tokens: 160000,
+  llm_mode: "off",
+  llm_provider_format: "openai",
+  llm_base_url: "",
+  llm_model: "",
+  llm_cli_tool: "claude",
+  llm_auto_summarize: true,
 };
 
 export default function App() {

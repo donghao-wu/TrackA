@@ -63,13 +63,19 @@ pub fn export_session_handoff_markdown(s: &SessionRecord) -> String {
     }
 
     md.push_str("## 1. 任务目标\n\n");
-    md.push_str(&scrub_secrets(
-        s.context
-            .goal
-            .as_deref()
-            .unwrap_or("（未记录显式目标）"),
-    ));
-    md.push_str("\n\n");
+    if let Some(ref anchor) = s.memory_anchor {
+        md.push_str(&format!("- **意图**: {}\n", scrub_secrets(&anchor.intent)));
+        md.push_str(&format!("- **进展**: {}\n", scrub_secrets(&anchor.progress)));
+        md.push_str(&format!("- **下一步**: {}\n\n", scrub_secrets(&anchor.next_action)));
+    } else {
+        md.push_str(&scrub_secrets(
+            s.context
+                .goal
+                .as_deref()
+                .unwrap_or("（未记录显式目标）"),
+        ));
+        md.push_str("\n\n");
+    }
 
     if let Some(ref note) = s.context.user_note {
         if !note.trim().is_empty() {

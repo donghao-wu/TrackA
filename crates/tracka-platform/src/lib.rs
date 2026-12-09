@@ -2,6 +2,11 @@
 mod windows_impl;
 #[cfg(target_os = "macos")]
 mod macos_impl;
+pub mod vault;
+
+pub use vault::{
+    create_credential_vault, mask_api_key, CredentialVault, MemoryVault, LLM_API_KEY_SLOT,
+};
 
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

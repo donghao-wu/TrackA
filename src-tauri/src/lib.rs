@@ -28,8 +28,8 @@ use tracka_platform::{
 use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
     write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, GitDiffSnapshot,
-    LauncherConfig, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts,
-    StaleNagEvent, UsageReportPayload,
+    LauncherConfig, LlmKeyStatus, LlmTestResult, MemoryAnchor, RawHookEnvelope, SessionRecord,
+    SessionStatus, SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -493,6 +493,67 @@ fn cmd_open_workspace_file(
         .platform
         .open_deep_link(&uri)
         .map_err(|e| format!("打开 IDE 深链失败: {}", e))
+}
+
+#[tauri::command]
+fn cmd_get_llm_key_status(state: State<'_, AppState>) -> LlmKeyStatus {
+    state.engine.get_llm_key_status()
+}
+
+#[tauri::command]
+fn cmd_set_llm_api_key(
+    state: State<'_, AppState>,
+    api_key: String,
+) -> Result<LlmKeyStatus, String> {
+    state.engine.set_llm_api_key(&api_key)
+}
+
+#[tauri::command]
+fn cmd_clear_llm_api_key(state: State<'_, AppState>) -> Result<LlmKeyStatus, String> {
+    state.engine.clear_llm_api_key()
+}
+
+#[tauri::command]
+async fn cmd_test_llm_connection(state: State<'_, AppState>) -> Result<LlmTestResult, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.test_llm_connection())
+        .await
+        .map_err(|e| format!("模型连通性测试任务异常: {}", e))
+}
+
+#[tauri::command]
+async fn cmd_refresh_memory_anchor(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<MemoryAnchor, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.refresh_memory_anchor(&session_id))
+        .await
+        .map_err(|e| format!("记忆锚点提炼任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn cmd_generate_smart_handoff(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.generate_smart_handoff(&session_id))
+        .await
+        .map_err(|e| format!("智能接力压缩任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn cmd_export_daily_digest(
+    state: State<'_, AppState>,
+    range: String,
+    use_llm: Option<bool>,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    let enable_llm = use_llm.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || engine.export_daily_digest(&range, enable_llm))
+        .await
+        .map_err(|e| format!("复盘日报导出任务异常: {}", e))?
 }
 
 #[tauri::command]
@@ -1822,6 +1883,13 @@ pub fn run() {
             cmd_get_workspace_git_diff,
             cmd_get_file_diff_preview,
             cmd_open_workspace_file,
+            cmd_get_llm_key_status,
+            cmd_set_llm_api_key,
+            cmd_clear_llm_api_key,
+            cmd_test_llm_connection,
+            cmd_refresh_memory_anchor,
+            cmd_generate_smart_handoff,
+            cmd_export_daily_digest,
             cmd_set_hotkey_recording,
             cmd_jump_to_session,
             cmd_get_settings,

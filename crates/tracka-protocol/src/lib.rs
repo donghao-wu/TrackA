@@ -359,6 +359,8 @@ pub struct SessionRecord {
     pub latest_context_tokens: u64,
     #[serde(default)]
     pub total_session_tokens: u64,
+    #[serde(default)]
+    pub memory_anchor: Option<MemoryAnchor>,
     pub context: ContextSnapshot,
     pub flags: SessionFlags,
     pub nag_sent: bool,
@@ -489,6 +491,34 @@ pub struct GitDiffSnapshot {
     pub total_deletions: u64,
     pub truncated: bool,
     pub captured_at_ms: i64,
+}
+
+/// Structured 3-line Memory Anchor produced by optional LLM summary engine (PRD v0.2 M1 / Phase 10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryAnchor {
+    pub intent: String,
+    pub progress: String,
+    pub next_action: String,
+    pub source_hash: String,
+    pub provider_label: String,
+    pub updated_at_ms: i64,
+}
+
+/// Write-only OS credential vault key status exposed to UI (NEVER returns plaintext secret!).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmKeyStatus {
+    pub configured: bool,
+    pub masked_hint: Option<String>,
+    pub backend: String,
+}
+
+/// Connectivity test outcome for Cloud BYOK / Local Ollama / Local CLI summary engines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub model: Option<String>,
 }
 
 /// Local daemon discovery metadata persisted at `~/.tracka/runtime.json`.
