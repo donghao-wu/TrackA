@@ -275,65 +275,152 @@ fn classify_shell_at_depth(cmd: &str, depth: usize) -> CommandRiskLevel {
 }
 
 fn has_obfuscated_or_pipe_to_shell_execution(lower_whole: &str, raw: &str) -> bool {
-    // PowerShell encoded commands (`-enc`, `-encodedcommand`, `FromBase64String`)
+    // Base64 / PowerShell encoded obfuscation helpers
     if lower_whole.contains("-encodedcommand")
-        || lower_whole.contains(" -enc ")
-        || lower_whole.contains(" -e ")
-            && (lower_whole.contains("powershell") || lower_whole.contains("pwsh"))
-            && !lower_whole.contains("wsl")
         || lower_whole.contains("frombase64string")
     {
         return true;
     }
 
-    // Check pipelines where a network fetcher or base64 decoder feeds a shell/interpreter
-    let pipe_stages = split_top_level_pipes(raw);
-    if pipe_stages.len() >= 2 {
-        let mut saw_fetcher_or_decoder = false;
-        for stage in pipe_stages {
-            let toks = tokenize_shell_words(&stage);
-            let Some(prog) = leading_program_name(&toks) else {
-                continue;
-            };
-            if saw_fetcher_or_decoder
-                && matches!(
+    // Evaluate pipelines per `; / && / || / & / newline` clause so `echo hi && curl ... | bash`
+    // is ALWAYS caught instead of having `echo` mask `curl` as the leading program (AUD-01)!
+    for clause in split_clauses_preserving_pipes(raw) {
+        let pipe_stages = split_top_level_pipes(&clause);
+        if pipe_stages.len() >= 2 {
+            let mut saw_fetcher_or_decoder = false;
+            for stage in pipe_stages {
+                let toks = tokenize_shell_words(&stage);
+                let Some(prog) = leading_program_name(&toks) else {
+                    continue;
+                };
+                if saw_fetcher_or_decoder
+                    && matches!(
+                        prog.as_str(),
+                        "sh"
+                            | "bash"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "pwsh"
+                            | "powershell"
+                            | "cmd"
+                            | "iex"
+                            | "invoke-expression"
+                            | "python"
+                            | "python3"
+                            | "node"
+                            | "perl"
+                            | "ruby"
+                    )
+                {
+                    return true;
+                }
+                if matches!(
                     prog.as_str(),
-                    "sh"
-                        | "bash"
-                        | "zsh"
-                        | "dash"
-                        | "ksh"
-                        | "pwsh"
-                        | "powershell"
-                        | "cmd"
-                        | "iex"
-                        | "invoke-expression"
-                        | "python"
-                        | "python3"
-                        | "node"
-                        | "perl"
-                        | "ruby"
-                )
-            {
-                return true;
+                    "curl"
+                        | "wget"
+                        | "iwr"
+                        | "invoke-webrequest"
+                        | "irm"
+                        | "invoke-restmethod"
+                        | "base64"
+                        | "certutil"
+                ) {
+                    saw_fetcher_or_decoder = true;
+                }
             }
-            if matches!(
-                prog.as_str(),
-                "curl"
-                    | "wget"
-                    | "iwr"
-                    | "invoke-webrequest"
-                    | "irm"
-                    | "invoke-restmethod"
-                    | "base64"
-                    | "certutil"
-            ) {
-                saw_fetcher_or_decoder = true;
+        }
+
+        // Process substitution to shell/interpreter: `bash <(curl -s ...)` / `source <(wget ...)`
+        let clause_lower = clause.to_ascii_lowercase();
+        if clause_lower.contains("<(") {
+            let toks = tokenize_shell_words(&clause);
+            if let Some(prog) = leading_program_name(&toks) {
+                if matches!(
+                    prog.as_str(),
+                    "sh" | "bash" | "zsh" | "dash" | "ksh" | "source" | "." | "python" | "python3" | "node"
+                ) && (clause_lower.contains("curl")
+                    || clause_lower.contains("wget")
+                    || clause_lower.contains("base64"))
+                {
+                    return true;
+                }
             }
         }
     }
 
     false
+}
+
+/// Splits on unquoted `;`, `&&`, `||`, `&`, `\n`, `\r` while keeping single `|` pipes intact inside each clause.
+fn split_clauses_preserving_pipes(cmd: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && !in_single && i + 1 < chars.len() {
+            cur.push(c);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if c == ';' || c == '\n' || c == '\r' {
+                if !cur.trim().is_empty() {
+                    clauses.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                i += 1;
+                continue;
+            }
+            if (c == '&' || c == '|') && i + 1 < chars.len() && chars[i + 1] == c {
+                if !cur.trim().is_empty() {
+                    clauses.push(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+                i += 2;
+                continue;
+            }
+            if c == '&' {
+                let prev_is_redirect = cur.ends_with('>');
+                let next_is_redirect = i + 1 < chars.len() && chars[i + 1] == '>';
+                if !prev_is_redirect && !next_is_redirect {
+                    if !cur.trim().is_empty() {
+                        clauses.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        cur.push(c);
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        clauses.push(cur);
+    }
+    clauses
 }
 
 fn has_secret_exfiltration_pattern(lower_whole: &str) -> bool {
@@ -438,22 +525,53 @@ pub fn split_compound_shell_commands(cmd: &str) -> Vec<String> {
             continue;
         }
 
-        // Extract `$(...)` command substitution (active both outside quotes and inside double quotes!)
-        if !in_single && c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+        // Extract quote-aware `$(...)` command substitution and `<(...)` / `>(...)` process substitution (AUD-01)
+        let is_cmd_sub = !in_single && c == '$' && i + 1 < chars.len() && chars[i + 1] == '(';
+        let is_proc_sub = !in_single
+            && !in_double
+            && (c == '<' || c == '>')
+            && i + 1 < chars.len()
+            && chars[i + 1] == '(';
+        if is_cmd_sub || is_proc_sub {
             let mut paren_depth = 1usize;
             let mut j = i + 2;
             let mut sub = String::new();
+            let mut sub_in_single = false;
+            let mut sub_in_double = false;
             while j < chars.len() && paren_depth > 0 {
-                if chars[j] == '(' {
-                    paren_depth += 1;
-                    sub.push(chars[j]);
-                } else if chars[j] == ')' {
-                    paren_depth -= 1;
-                    if paren_depth > 0 {
-                        sub.push(chars[j]);
+                let sc = chars[j];
+                if sc == '\\' && !sub_in_single && j + 1 < chars.len() {
+                    sub.push(sc);
+                    sub.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                if sc == '\'' && !sub_in_double {
+                    sub_in_single = !sub_in_single;
+                    sub.push(sc);
+                    j += 1;
+                    continue;
+                }
+                if sc == '"' && !sub_in_single {
+                    sub_in_double = !sub_in_double;
+                    sub.push(sc);
+                    j += 1;
+                    continue;
+                }
+                if !sub_in_single && !sub_in_double {
+                    if sc == '(' {
+                        paren_depth += 1;
+                        sub.push(sc);
+                    } else if sc == ')' {
+                        paren_depth -= 1;
+                        if paren_depth > 0 {
+                            sub.push(sc);
+                        }
+                    } else {
+                        sub.push(sc);
                     }
                 } else {
-                    sub.push(chars[j]);
+                    sub.push(sc);
                 }
                 j += 1;
             }
@@ -711,12 +829,28 @@ fn classify_single_segment(seg: &str, depth: usize) -> CommandRiskLevel {
             }
         }
         if matches!(prog.as_str(), "powershell" | "pwsh") {
+            // Token-level check for PowerShell `-e`, `-ec`, `-en`, `-enc`, ..., `-encodedcommand`
+            // (immune to `# wsl` comment bypass! AUD-01)
+            for a in &args_lower {
+                if let Some(flag) = a.strip_prefix('-').or_else(|| a.strip_prefix('/')) {
+                    if flag == "e"
+                        || flag == "ec"
+                        || (flag.len() >= 2 && "encodedcommand".starts_with(flag))
+                    {
+                        return CommandRiskLevel::High;
+                    }
+                }
+            }
             for (i, a) in args_lower.iter().enumerate() {
                 if matches!(a.as_str(), "-c" | "-command") && i + 1 < args.len() {
                     let inner = args[i + 1..].join(" ");
                     return classify_shell_at_depth(&inner, depth + 1);
                 }
             }
+        }
+        if prog == "eval" && !args.is_empty() {
+            let inner = args.join(" ");
+            return classify_shell_at_depth(&inner, depth + 1).max(CommandRiskLevel::Medium);
         }
         if prog == "cmd" {
             for (i, a) in args_lower.iter().enumerate() {
@@ -826,10 +960,28 @@ fn is_high_risk_command(
         // Irreversible Git working-tree & remote history mutations
         "git" => is_high_risk_git(raw_args, args_lower),
 
-        // Permissions / Disk / System / Registry destruction
-        "chmod" => args_lower.iter().any(|a| {
-            a == "777" || a == "666" || a == "0777" || a.contains("+s") || a == "-r" || a == "--recursive"
-        }) && raw_args.iter().any(|a| a == "/" || a.starts_with("/etc") || a == "777" || a == "0777"),
+        // Permissions / Disk / System / Registry destruction (AUD-01: fix dead AND branch for 666/+s/-R)
+        "chmod" => {
+            let dangerous_mode = args_lower.iter().any(|a| {
+                matches!(a.as_str(), "777" | "0777" | "666" | "0666" | "000" | "0000")
+                    || a.contains("+s")
+                    || a.contains("a+rwx")
+                    || a.contains("o+w")
+            });
+            let recursive_sensitive = raw_args
+                .iter()
+                .any(|a| has_short_flag_char(a, 'R') || a.eq_ignore_ascii_case("--recursive"))
+                && raw_args.iter().any(|a| {
+                    !a.starts_with('-')
+                        && (a == "/"
+                            || a == "."
+                            || a == "~"
+                            || a.starts_with("/etc")
+                            || a.contains('*')
+                            || is_sensitive_file_target(a))
+                });
+            dangerous_mode || recursive_sensitive
+        }
         "chown" => raw_args
             .iter()
             .any(|a| has_short_flag_char(a, 'R') || a.eq_ignore_ascii_case("--recursive")),

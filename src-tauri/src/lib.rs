@@ -29,6 +29,7 @@ use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
     write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, LauncherConfig,
     RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
+    UsageReportPayload,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -72,6 +73,12 @@ struct InstantJumpResult {
     project_name: Option<String>,
 }
 
+struct TrayHotkeyItems {
+    toggle_drawer: MenuItem<tauri::Wry>,
+    instant_jump: MenuItem<tauri::Wry>,
+    toggle_pill: MenuItem<tauri::Wry>,
+}
+
 struct AppState {
     engine: Arc<TrackaEngine>,
     platform: Arc<dyn PlatformBridge>,
@@ -79,8 +86,56 @@ struct AppState {
     user_hid_pill: Arc<AtomicBool>,
     idle_stealth_until_active: Arc<AtomicBool>,
     hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>>,
+    hotkey_recording: Arc<AtomicBool>,
+    tray_hotkey_items: Mutex<Option<TrayHotkeyItems>>,
     jump_tracker: Arc<Mutex<PingPongJumpTracker>>,
     last_external_fg: Arc<Mutex<Option<ForegroundInfo>>>,
+}
+
+fn format_tray_hotkey_label(base: &str, hotkey: &str) -> String {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        base.to_string()
+    } else {
+        format!("{} ({})", base, trimmed)
+    }
+}
+
+fn refresh_tray_hotkey_labels(
+    items: &Mutex<Option<TrayHotkeyItems>>,
+    settings: &AppSettings,
+) {
+    if let Ok(guard) = items.lock() {
+        if let Some(ref tray_items) = *guard {
+            let _ = tray_items.toggle_drawer.set_text(format_tray_hotkey_label(
+                "打开 / 收起会话抽屉",
+                &settings.hotkey_toggle_drawer,
+            ));
+            let _ = tray_items.instant_jump.set_text(format_tray_hotkey_label(
+                "秒跳最紧急窗口",
+                &settings.hotkey_instant_jump,
+            ));
+            let _ = tray_items.toggle_pill.set_text(format_tray_hotkey_label(
+                "显示 / 隐藏悬浮胶囊",
+                &settings.hotkey_toggle_pill,
+            ));
+        }
+    }
+}
+
+fn restore_registered_hotkeys(
+    app: &AppHandle,
+    registry: &RwLock<Vec<(Shortcut, HotkeyAction)>>,
+) {
+    let current: Vec<(Shortcut, HotkeyAction)> = registry
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let mgr = app.global_shortcut();
+    let _ = mgr.unregister_all();
+    for (sc, _) in &current {
+        let _ = mgr.register(*sc);
+    }
 }
 
 fn parse_desired_hotkeys(settings: &AppSettings) -> Result<Vec<(Shortcut, HotkeyAction, String)>, String> {
@@ -99,6 +154,53 @@ fn parse_desired_hotkeys(settings: &AppSettings) -> Result<Vec<(Shortcut, Hotkey
         out.push((sc, action, trimmed.to_string()));
     }
     Ok(out)
+}
+
+/// Best-effort per-key registration at application startup (AUD-04):
+/// if one default hotkey conflicts with another OS app, the remaining hotkeys still register cleanly.
+fn apply_global_hotkeys_startup(
+    app: &AppHandle,
+    registry: &RwLock<Vec<(Shortcut, HotkeyAction)>>,
+    settings: &AppSettings,
+) -> Vec<String> {
+    let mgr = app.global_shortcut();
+    let _ = mgr.unregister_all();
+
+    let mut active = Vec::with_capacity(3);
+    let mut warnings = Vec::new();
+    for (raw, action) in [
+        (&settings.hotkey_toggle_drawer, HotkeyAction::ToggleDrawer),
+        (&settings.hotkey_instant_jump, HotkeyAction::InstantJump),
+        (&settings.hotkey_toggle_pill, HotkeyAction::TogglePill),
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sc = match Shortcut::from_str(trimmed) {
+            Ok(sc) => sc,
+            Err(e) => {
+                warnings.push(format!("无法解析快捷键 {} ({})", trimmed, e));
+                continue;
+            }
+        };
+        if active.iter().any(|(existing, _)| existing == &sc) {
+            warnings.push(format!("重复快捷键 {} 已跳过", trimmed));
+            continue;
+        }
+        match mgr.register(sc) {
+            Ok(()) => active.push((sc, action)),
+            Err(err) => warnings.push(format!(
+                "快捷键 {} 注册失败（可能已被其他软件占用: {}）",
+                trimmed, err
+            )),
+        }
+    }
+
+    if let Ok(mut guard) = registry.write() {
+        *guard = active;
+    }
+    warnings
 }
 
 fn apply_global_hotkeys(
@@ -339,6 +441,30 @@ fn cmd_export_handoff_markdown(
 }
 
 #[tauri::command]
+fn cmd_get_usage_report(state: State<'_, AppState>, days: Option<u32>) -> UsageReportPayload {
+    state.engine.get_usage_report(days.unwrap_or(1))
+}
+
+#[tauri::command]
+async fn cmd_rescan_usage_logs(state: State<'_, AppState>) -> Result<usize, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.rescan_local_usage_logs())
+        .await
+        .map_err(|e| format!("Token 日志重扫任务异常: {}", e))
+}
+
+#[tauri::command]
+fn cmd_set_hotkey_recording(app: AppHandle, state: State<'_, AppState>, recording: bool) {
+    if recording {
+        if !state.hotkey_recording.swap(true, Ordering::SeqCst) {
+            let _ = app.global_shortcut().unregister_all();
+        }
+    } else if state.hotkey_recording.swap(false, Ordering::SeqCst) {
+        restore_registered_hotkeys(&app, &state.hotkey_bindings);
+    }
+}
+
+#[tauri::command]
 fn cmd_jump_to_session(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -381,14 +507,21 @@ fn cmd_update_settings(
         ..settings
     };
     merged.sanitize_appearance();
-    merged.validate_and_normalize_hotkeys()?;
+    if let Err(err) = merged.validate_and_normalize_hotkeys() {
+        if state.hotkey_recording.swap(false, Ordering::SeqCst) {
+            restore_registered_hotkeys(&app, &state.hotkey_bindings);
+        }
+        return Err(err);
+    }
 
     let hotkeys_changed = prev.hotkey_toggle_drawer != merged.hotkey_toggle_drawer
         || prev.hotkey_instant_jump != merged.hotkey_instant_jump
         || prev.hotkey_toggle_pill != merged.hotkey_toggle_pill;
 
     if hotkeys_changed {
-        apply_global_hotkeys(&app, &state.hotkey_bindings, &merged)?;
+        let res = apply_global_hotkeys(&app, &state.hotkey_bindings, &merged);
+        state.hotkey_recording.store(false, Ordering::SeqCst);
+        res?;
     }
     if let Err(e) = state.engine.update_settings(&merged) {
         if hotkeys_changed {
@@ -397,6 +530,9 @@ fn cmd_update_settings(
         return Err(e);
     }
     let saved = state.engine.get_settings();
+    if hotkeys_changed {
+        refresh_tray_hotkey_labels(&state.tray_hotkey_items, &saved);
+    }
 
     // Restore pill visibility ONLY when `hide_pill_in_fullscreen` transitions true -> false while hidden
     let pill_currently_hidden = app
@@ -1085,42 +1221,27 @@ fn setup_system_tray(
     platform: Arc<dyn PlatformBridge>,
     user_hid_pill: Arc<AtomicBool>,
     idle_stealth_until_active: Arc<AtomicBool>,
-) -> tauri::Result<()> {
+) -> tauri::Result<TrayHotkeyItems> {
     let init_hotkeys = engine.get_settings();
-    let drawer_hk_hint = if init_hotkeys.hotkey_toggle_drawer.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", init_hotkeys.hotkey_toggle_drawer)
-    };
-    let jump_hk_hint = if init_hotkeys.hotkey_instant_jump.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", init_hotkeys.hotkey_instant_jump)
-    };
-    let pill_hk_hint = if init_hotkeys.hotkey_toggle_pill.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", init_hotkeys.hotkey_toggle_pill)
-    };
 
     let toggle_drawer_item = MenuItem::with_id(
         app,
         "toggle_drawer",
-        format!("打开 / 收起会话抽屉{}", drawer_hk_hint),
+        format_tray_hotkey_label("打开 / 收起会话抽屉", &init_hotkeys.hotkey_toggle_drawer),
         true,
         None::<&str>,
     )?;
     let instant_jump_item = MenuItem::with_id(
         app,
         "instant_jump",
-        format!("秒跳最紧急窗口{}", jump_hk_hint),
+        format_tray_hotkey_label("秒跳最紧急窗口", &init_hotkeys.hotkey_instant_jump),
         true,
         None::<&str>,
     )?;
     let toggle_pill_item = MenuItem::with_id(
         app,
         "toggle_pill",
-        format!("显示 / 隐藏悬浮胶囊{}", pill_hk_hint),
+        format_tray_hotkey_label("显示 / 隐藏悬浮胶囊", &init_hotkeys.hotkey_toggle_pill),
         true,
         None::<&str>,
     )?;
@@ -1215,7 +1336,11 @@ fn setup_system_tray(
 
     let _ = builder.build(app)?;
     refresh_tray_appearance(app, &engine);
-    Ok(())
+    Ok(TrayHotkeyItems {
+        toggle_drawer: toggle_drawer_item,
+        instant_jump: instant_jump_item,
+        toggle_pill: toggle_pill_item,
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1291,7 +1416,7 @@ pub fn run() {
                 }
             }
 
-            setup_system_tray(
+            let tray_hotkey_items = setup_system_tray(
                 &handle,
                 Arc::clone(&engine),
                 Arc::clone(&platform),
@@ -1379,25 +1504,13 @@ pub fn run() {
                 }
             }));
 
-            // Auto-hide drawer when clicking outside (unless pinned)
-            if let Some(drawer) = app.get_webview_window("drawer") {
-                let drawer_win = drawer.clone();
-                let pin_flag = Arc::clone(&drawer_pinned);
-                drawer.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        if !pin_flag.load(Ordering::Relaxed) {
-                            let _ = drawer_win.hide();
-                        }
-                    }
-                });
-            }
-
             // Register Customizable 3 Global Shortcuts:
             // - Toggle Drawer (default Alt+Shift+A)
             // - Batch Ping-Pong Instant Jump (default Alt+Shift+J)
             // - Toggle Floating Pill without visiting system tray (default Alt+Shift+P)
             let hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>> =
                 Arc::new(RwLock::new(Vec::new()));
+            let hotkey_recording = Arc::new(AtomicBool::new(false));
             let jump_tracker = Arc::new(Mutex::new(PingPongJumpTracker::default()));
             let last_external_fg: Arc<Mutex<Option<ForegroundInfo>>> = Arc::new(Mutex::new(None));
             if let Some(init_fg) = platform.get_foreground_window_info() {
@@ -1408,11 +1521,35 @@ pub fn run() {
                 }
             }
 
+            // Auto-hide drawer when clicking outside (unless pinned), and restore hotkeys if
+            // the user clicked away while recording a shortcut (AUD-07).
+            if let Some(drawer) = app.get_webview_window("drawer") {
+                let drawer_win = drawer.clone();
+                let pin_flag = Arc::clone(&drawer_pinned);
+                let blur_handle = handle.clone();
+                let blur_bindings = Arc::clone(&hotkey_bindings);
+                let blur_recording = Arc::clone(&hotkey_recording);
+                drawer.on_window_event(move |event| {
+                    if let WindowEvent::Focused(false) = event {
+                        if blur_recording.swap(false, Ordering::SeqCst) {
+                            restore_registered_hotkeys(&blur_handle, &blur_bindings);
+                        }
+                        if !pin_flag.load(Ordering::Relaxed) {
+                            let _ = drawer_win.hide();
+                        }
+                    }
+                });
+            }
+
             let handler_bindings = Arc::clone(&hotkey_bindings);
+            let handler_recording = Arc::clone(&hotkey_recording);
             let _ = app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
                         if event.state() != ShortcutState::Pressed {
+                            return;
+                        }
+                        if handler_recording.load(Ordering::SeqCst) {
                             return;
                         }
                         let matched_action = handler_bindings
@@ -1450,8 +1587,8 @@ pub fn run() {
                     .build(),
             );
             let initial_settings = engine.get_settings();
-            if let Err(err) = apply_global_hotkeys(&handle, &hotkey_bindings, &initial_settings) {
-                eprintln!("[TrackA] Global shortcut registration notice: {err}");
+            for warning in apply_global_hotkeys_startup(&handle, &hotkey_bindings, &initial_settings) {
+                eprintln!("[TrackA] Global shortcut startup notice: {warning}");
             }
 
             // Push live session snapshots + dynamically morph pill & recolor tray icon on changes
@@ -1618,6 +1755,8 @@ pub fn run() {
                 user_hid_pill,
                 idle_stealth_until_active,
                 hotkey_bindings,
+                hotkey_recording,
+                tray_hotkey_items: Mutex::new(Some(tray_hotkey_items)),
                 jump_tracker,
                 last_external_fg,
             });
@@ -1636,6 +1775,9 @@ pub fn run() {
             cmd_delete_session,
             cmd_search_history,
             cmd_export_handoff_markdown,
+            cmd_get_usage_report,
+            cmd_rescan_usage_logs,
+            cmd_set_hotkey_recording,
             cmd_jump_to_session,
             cmd_get_settings,
             cmd_update_settings,

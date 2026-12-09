@@ -2,6 +2,10 @@ use crate::fsm::{apply_normalized_event, FsmApplyOutcome};
 use crate::handoff::export_session_handoff_markdown;
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
+use crate::telemetry::{
+    current_local_tz_offset_ms, default_telemetry_roots, scan_recent_local_transcripts,
+    PricingCatalog,
+};
 use crate::watchdog::{
     reconcile_active_sessions, OsProcessInspector, ProcessInspector, ReconcileOutcome,
 };
@@ -25,11 +29,14 @@ use tracka_platform::{foreground_matches_session, ForegroundInfo};
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
     EnvContext, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
+    UsageReportPayload,
 };
 
 pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
 pub const DEFAULT_HOTKEY_INSTANT_JUMP: &str = "Alt+Shift+J";
 pub const DEFAULT_HOTKEY_TOGGLE_PILL: &str = "Alt+Shift+P";
+pub const DEFAULT_CONTEXT_WARN_TOKENS: u64 = 120_000;
+pub const DEFAULT_CONTEXT_CRITICAL_TOKENS: u64 = 160_000;
 const PING_PONG_EXPIRY_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +71,12 @@ pub struct AppSettings {
     /// Global shortcut to recall or hide the floating pill without visiting the system tray (`""` disables).
     #[serde(default = "default_hotkey_toggle_pill")]
     pub hotkey_toggle_pill: String,
+    /// Per-session context window amber warning threshold (default `120_000` tokens).
+    #[serde(default = "default_context_warn_tokens")]
+    pub context_warn_tokens: u64,
+    /// Per-session context window crimson bloat alert threshold (default `160_000` tokens).
+    #[serde(default = "default_context_critical_tokens")]
+    pub context_critical_tokens: u64,
 }
 
 fn default_true() -> bool {
@@ -88,6 +101,14 @@ fn default_hotkey_instant_jump() -> String {
 
 fn default_hotkey_toggle_pill() -> String {
     DEFAULT_HOTKEY_TOGGLE_PILL.to_string()
+}
+
+fn default_context_warn_tokens() -> u64 {
+    DEFAULT_CONTEXT_WARN_TOKENS
+}
+
+fn default_context_critical_tokens() -> u64 {
+    DEFAULT_CONTEXT_CRITICAL_TOKENS
 }
 
 /// Validates and normalizes a global shortcut string into canonical `"Ctrl+Alt+Shift+Super+<Key>"` form.
@@ -228,6 +249,18 @@ impl AppSettings {
             }
             _ => default_font_preset(),
         };
+        if self.context_warn_tokens == 0 {
+            self.context_warn_tokens = DEFAULT_CONTEXT_WARN_TOKENS;
+        } else {
+            self.context_warn_tokens = self.context_warn_tokens.clamp(20_000, 2_000_000);
+        }
+        if self.context_critical_tokens == 0 {
+            self.context_critical_tokens = DEFAULT_CONTEXT_CRITICAL_TOKENS;
+        } else {
+            self.context_critical_tokens = self
+                .context_critical_tokens
+                .clamp(self.context_warn_tokens, 2_000_000);
+        }
     }
 
     /// Strict hotkey validation & canonicalization used on `update_settings` (returns human-readable error on invalid/duplicate bindings).
@@ -287,6 +320,8 @@ impl Default for AppSettings {
             hotkey_toggle_drawer: default_hotkey_toggle_drawer(),
             hotkey_instant_jump: default_hotkey_instant_jump(),
             hotkey_toggle_pill: default_hotkey_toggle_pill(),
+            context_warn_tokens: default_context_warn_tokens(),
+            context_critical_tokens: default_context_critical_tokens(),
         }
     }
 }
@@ -509,9 +544,40 @@ struct CoreShared {
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
     transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
+    telemetry_scan_running: AtomicBool,
+}
+
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl CoreShared {
+    fn run_telemetry_scan_exclusive(
+        &self,
+        roots: &[(EnvContext, PathBuf)],
+        now_ms: i64,
+    ) -> usize {
+        if self
+            .telemetry_scan_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        let _guard = AtomicFlagGuard(&self.telemetry_scan_running);
+        let count = if let Ok(adapters_guard) = self.adapters.read() {
+            scan_recent_local_transcripts(&self.store, &adapters_guard, roots, now_ms)
+        } else {
+            0
+        };
+        if count > 0 {
+            self.notify_listeners();
+        }
+        count
+    }
     fn custom_adapters_dir(&self) -> PathBuf {
         self.data_dir.join("adapters")
     }
@@ -735,6 +801,7 @@ impl TrackaEngine {
             change_listeners: Mutex::new(Vec::new()),
             nag_listeners: Mutex::new(Vec::new()),
             transition_listeners: Mutex::new(Vec::new()),
+            telemetry_scan_running: AtomicBool::new(false),
         });
         // Load any declarative community adapters already present in `<data_dir>/adapters/*.json`
         let existing_custom_dir = core.custom_adapters_dir();
@@ -758,6 +825,17 @@ impl TrackaEngine {
         }
 
         let watchdog_stop = Arc::new(AtomicBool::new(false));
+        if config.watchdog_interval_ms > 0 {
+            let backfill_core = Arc::clone(&core);
+            let _ = thread::Builder::new()
+                .name("tracka-telemetry-backfill".to_string())
+                .spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let roots = default_telemetry_roots();
+                        let _ = backfill_core.run_telemetry_scan_exclusive(&roots, now_epoch_ms());
+                    }));
+                });
+        }
         let wd_thread = if config.watchdog_interval_ms > 0 {
             let wd_core = Arc::clone(&core);
             let wd_flag = Arc::clone(&watchdog_stop);
@@ -935,6 +1013,41 @@ impl TrackaEngine {
             .get_session(session_id)
             .ok_or_else(|| "未找到该会话".to_string())?;
         Ok(export_session_handoff_markdown(&session))
+    }
+
+    pub fn get_usage_report(&self, days: u32) -> UsageReportPayload {
+        let pricing = PricingCatalog::load_from_data_dir(&self.core.data_dir);
+        let tz_offset = current_local_tz_offset_ms();
+        self.core
+            .store
+            .query_usage_report(days, now_epoch_ms(), tz_offset, &pricing)
+            .unwrap_or_default()
+    }
+
+    pub fn get_usage_report_at(
+        &self,
+        days: u32,
+        now_ms: i64,
+        tz_offset_ms: i64,
+    ) -> UsageReportPayload {
+        let pricing = PricingCatalog::load_from_data_dir(&self.core.data_dir);
+        self.core
+            .store
+            .query_usage_report(days, now_ms, tz_offset_ms, &pricing)
+            .unwrap_or_default()
+    }
+
+    pub fn rescan_local_usage_logs(&self) -> usize {
+        let roots = default_telemetry_roots();
+        self.rescan_usage_logs_in_roots(&roots, now_epoch_ms())
+    }
+
+    pub fn rescan_usage_logs_in_roots(
+        &self,
+        roots: &[(EnvContext, PathBuf)],
+        now_ms: i64,
+    ) -> usize {
+        self.core.run_telemetry_scan_exclusive(roots, now_ms)
     }
 
     pub fn adapters_dir(&self) -> PathBuf {

@@ -46,6 +46,8 @@ export interface SessionRecord {
   risk_level?: CommandRiskLevel | null;
   status_reason: string | null;
   host_window: HostWindowRef;
+  latest_context_tokens?: number;
+  total_session_tokens?: number;
   context: {
     goal: string | null;
     goal_source: string;
@@ -95,6 +97,62 @@ export interface AppSettings {
   hotkey_toggle_drawer: string;
   hotkey_instant_jump: string;
   hotkey_toggle_pill: string;
+  context_warn_tokens: number;
+  context_critical_tokens: number;
+}
+
+export interface UsageTotals {
+  uncached_input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  estimated_cost_usd: number;
+  turn_count: number;
+  has_estimated: boolean;
+}
+
+export interface UsageDailyBucket {
+  day_label: string;
+  day_start_ms: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface UsageAgentRow {
+  agent: string | { custom: string };
+  uncached_input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  estimated_cost_usd: number;
+  turn_count: number;
+  is_estimated: boolean;
+}
+
+export interface UsageProjectRow {
+  project_name: string;
+  workspace_path: string | null;
+  total_tokens: number;
+  cache_hit_pct: number;
+  estimated_cost_usd: number;
+  turn_count: number;
+  is_estimated: boolean;
+}
+
+export interface UsageReportPayload {
+  days: number;
+  totals: UsageTotals;
+  today_quick: UsageTotals;
+  daily_trend: UsageDailyBucket[];
+  by_agent: UsageAgentRow[];
+  by_project: UsageProjectRow[];
 }
 
 export interface InstantJumpResult {
@@ -190,4 +248,27 @@ export function formatElapsed(sinceMs: number, nowMs: number): string {
 
 export function toViewTransitionName(sessionId: string): string {
   return `vt-s-${sessionId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+}
+
+export function formatTokenCompact(tokens: number, estimated = false): string {
+  const prefix = estimated && tokens > 0 ? "~" : "";
+  if (tokens >= 1_000_000_000) {
+    return `${prefix}${(tokens / 1_000_000_000).toFixed(2)}B`;
+  }
+  if (tokens >= 1_000_000) {
+    const val = tokens / 1_000_000;
+    return `${prefix}${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)}M`;
+  }
+  if (tokens >= 1_000) {
+    const val = tokens / 1_000;
+    return `${prefix}${val >= 100 ? Math.round(val) : val.toFixed(1)}K`;
+  }
+  return `${prefix}${Math.round(tokens)}`;
+}
+
+export function formatUsdCompact(usd: number): string {
+  if (usd <= 0) return "$0.00";
+  if (usd < 0.01) return "<$0.01";
+  if (usd >= 100) return `$${usd.toFixed(1)}`;
+  return `$${usd.toFixed(2)}`;
 }

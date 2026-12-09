@@ -508,6 +508,127 @@ pub fn read_git_branch(workspace_path: &str) -> Option<String> {
     }
 }
 
+/// Parses an ISO-8601 / RFC3339 timestamp string (`"2026-12-09T22:01:26.123+08:00"`, `"2026-12-09T14:01:26Z"`)
+/// or numeric JSON epoch value (seconds or milliseconds) into epoch milliseconds using pure `std` (Howard Hinnant algorithm).
+pub fn parse_log_timestamp_ms(val: Option<&serde_json::Value>) -> Option<i64> {
+    let v = val?;
+    if let Some(n) = v.as_i64() {
+        return if n > 100_000_000_000 {
+            Some(n)
+        } else if n > 1_000_000_000 {
+            Some(n * 1000)
+        } else {
+            None
+        };
+    }
+    if let Some(f) = v.as_f64() {
+        if f > 100_000_000_000.0 {
+            return Some(f as i64);
+        } else if f > 1_000_000_000.0 {
+            return Some((f * 1000.0) as i64);
+        }
+    }
+    let s = v.as_str()?.trim();
+    parse_iso8601_to_epoch_ms(s)
+}
+
+pub fn parse_iso8601_to_epoch_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        if let Ok(n) = s.parse::<i64>() {
+            return if n > 100_000_000_000 {
+                Some(n)
+            } else if n > 1_000_000_000 {
+                Some(n * 1000)
+            } else {
+                None
+            };
+        }
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ' && bytes[10] != b't')
+    {
+        return None;
+    }
+    let year: i32 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let min: u32 = s[14..16].parse().ok()?;
+    let sec: u32 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len > 0 {
+            let frac = &after_dot[..digits_len];
+            let mut m = 0i64;
+            for idx in 0..3 {
+                m *= 10;
+                if idx < frac.len() {
+                    m += (frac.as_bytes()[idx] - b'0') as i64;
+                }
+            }
+            millis = m;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let tz_offset_sec: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 5 {
+        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+        let tz_body = &rest[1..];
+        let (th, tm) = if tz_body.len() >= 5 && tz_body.as_bytes()[2] == b':' {
+            (
+                tz_body[0..2].parse::<i64>().ok()?,
+                tz_body[3..5].parse::<i64>().ok()?,
+            )
+        } else if tz_body.len() >= 4 {
+            (
+                tz_body[0..2].parse::<i64>().ok()?,
+                tz_body[2..4].parse::<i64>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        sign * (th * 3600 + tm * 60)
+    } else {
+        0
+    };
+
+    // Howard Hinnant civil-from-days inverse (`days_from_civil`)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era as i64) * 146_097 + (doe as i64) - 719_468;
+
+    let utc_secs = days * 86_400
+        + (hour as i64) * 3600
+        + (min as i64) * 60
+        + (sec as i64)
+        - tz_offset_sec;
+    Some(utc_secs * 1000 + millis)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +694,14 @@ The current local time is: 2026-12-08T21:00:00+08:00.
         let prompt = "at startup the authentication middleware throws 500";
         let goal = sanitize_prompt_for_goal(prompt).expect("must preserve real English prompt");
         assert_eq!(goal, prompt);
+    }
+
+    #[test]
+    fn iso8601_utc_and_offset_timestamps_parse_to_exact_epoch_ms() {
+        assert_eq!(parse_iso8601_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
+        let utc = parse_iso8601_to_epoch_ms("2026-12-09T14:01:26.250Z").unwrap();
+        let cst = parse_iso8601_to_epoch_ms("2026-12-09T22:01:26.250+08:00").unwrap();
+        assert_eq!(utc, cst);
+        assert_eq!(utc % 1000, 250);
     }
 }

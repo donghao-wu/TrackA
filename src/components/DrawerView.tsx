@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  formatTokenCompact,
   isActionableSession,
   isRunningSession,
   type AppSettings,
@@ -9,6 +10,8 @@ import {
   type IngestStatsSnapshot,
   type SessionRecord,
   type SessionSummaryCounts,
+  type UsageReportPayload,
+  type UsageTotals,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { AgentsSettingsPanel } from "./AgentsSettingsPanel";
@@ -22,7 +25,11 @@ import {
   TrackaRadarIcon,
 } from "./Icons";
 import { SessionCard } from "./SessionCard";
-import { WorkspaceGroupList } from "./WorkspaceGroupList";
+import { UsageAnalyticsView } from "./UsageAnalyticsView";
+import {
+  buildWorkspaceGroups,
+  WorkspaceGroupList,
+} from "./WorkspaceGroupList";
 
 type FilterMode = "all" | "action" | "running" | "done" | "archived";
 type ViewMode = "flat" | "grouped";
@@ -42,7 +49,9 @@ export function DrawerView({
   settings: AppSettings;
   onSettingsChange: (next: AppSettings) => void;
 }) {
-  const [tab, setTab] = useState<"sessions" | "history" | "settings">("sessions");
+  const [tab, setTab] = useState<"sessions" | "history" | "usage" | "settings">(
+    "sessions",
+  );
   const [filter, setFilter] = useState<FilterMode>("all");
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     try {
@@ -61,7 +70,11 @@ export function DrawerView({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [keyboardNavActive, setKeyboardNavActive] = useState(false);
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<
+    Record<string, boolean>
+  >({});
   const [kbdFeedback, setKbdFeedback] = useState<string | null>(null);
+  const [todayUsage, setTodayUsage] = useState<UsageTotals | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const changeViewMode = (next: ViewMode) => {
@@ -89,7 +102,8 @@ export function DrawerView({
       if (
         event.payload === "settings" ||
         event.payload === "sessions" ||
-        event.payload === "history"
+        event.payload === "history" ||
+        event.payload === "usage"
       ) {
         setTab(event.payload);
       }
@@ -99,6 +113,18 @@ export function DrawerView({
       void unlistenTab.then((u) => u());
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<UsageReportPayload>("cmd_get_usage_report", { days: 1 })
+      .then((rep) => {
+        if (!cancelled && rep?.today_quick) setTodayUsage(rep.today_quick);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionsRev]);
 
   useEffect(() => {
     if (filter !== "archived") return;
@@ -140,19 +166,35 @@ export function DrawerView({
     });
   }, [sessions, archivedSessions, filter, query]);
 
+  // Visible & keyboard-navigable sessions in exact rendered order (excludes collapsed groups in grouped mode, AUD-06)
+  const navigableSessions = useMemo(() => {
+    if (viewMode !== "grouped") return filteredSessions;
+    const groups = buildWorkspaceGroups(filteredSessions);
+    const out: SessionRecord[] = [];
+    for (const grp of groups) {
+      if (!collapsedGroups[grp.key]) {
+        out.push(...grp.sessions);
+      }
+    }
+    return out;
+  }, [filteredSessions, viewMode, collapsedGroups]);
+
   const effectiveSelectedId = useMemo(() => {
-    if (filteredSessions.length === 0) return null;
-    if (selectedId && filteredSessions.some((s) => s.session_id === selectedId)) {
+    if (navigableSessions.length === 0) return null;
+    if (
+      selectedId &&
+      navigableSessions.some((s) => s.session_id === selectedId)
+    ) {
       return selectedId;
     }
-    return filteredSessions[0].session_id;
-  }, [filteredSessions, selectedId]);
+    return navigableSessions[0].session_id;
+  }, [navigableSessions, selectedId]);
 
   const indexById = useMemo(() => {
     const map = new Map<string, number>();
-    filteredSessions.forEach((s, idx) => map.set(s.session_id, idx));
+    navigableSessions.forEach((s, idx) => map.set(s.session_id, idx));
     return map;
-  }, [filteredSessions]);
+  }, [navigableSessions]);
 
   const flashKbdNotice = (msg: string) => {
     setKbdFeedback(msg);
@@ -193,7 +235,12 @@ export function DrawerView({
           setTab("history");
           return;
         }
-        if (e.key === "3" || e.key === "4") {
+        if (e.key === "3") {
+          e.preventDefault();
+          setTab("usage");
+          return;
+        }
+        if (e.key === "4") {
           e.preventDefault();
           setTab("settings");
           return;
@@ -210,36 +257,43 @@ export function DrawerView({
         return;
       }
 
-      if (filteredSessions.length === 0) return;
+      if (navigableSessions.length === 0) return;
       const curIdx = Math.max(
         0,
-        filteredSessions.findIndex((s) => s.session_id === effectiveSelectedId),
+        navigableSessions.findIndex((s) => s.session_id === effectiveSelectedId),
       );
 
       if (e.key === "ArrowDown" || e.key === "j") {
         e.preventDefault();
+        // Release focus from any previously clicked filter/tab button so subsequent Enter/Space acts on the highlighted card (AUD-06)
+        if (document.activeElement instanceof HTMLButtonElement) {
+          document.activeElement.blur();
+        }
         if (!keyboardNavActive) {
           setKeyboardNavActive(true);
-          setSelectedId(filteredSessions[curIdx].session_id);
+          setSelectedId(navigableSessions[curIdx].session_id);
         } else {
-          const nextIdx = Math.min(filteredSessions.length - 1, curIdx + 1);
-          setSelectedId(filteredSessions[nextIdx].session_id);
+          const nextIdx = Math.min(navigableSessions.length - 1, curIdx + 1);
+          setSelectedId(navigableSessions[nextIdx].session_id);
         }
         return;
       }
 
       if (e.key === "ArrowUp" || e.key === "k") {
         e.preventDefault();
+        if (document.activeElement instanceof HTMLButtonElement) {
+          document.activeElement.blur();
+        }
         setKeyboardNavActive(true);
         const prevIdx = Math.max(0, curIdx - 1);
-        setSelectedId(filteredSessions[prevIdx].session_id);
+        setSelectedId(navigableSessions[prevIdx].session_id);
         return;
       }
 
-      // 1..9 instant jump by row index
+      // 1..9 instant jump by visible row index
       if (e.key >= "1" && e.key <= "9") {
         const targetIdx = Number(e.key) - 1;
-        const target = filteredSessions[targetIdx];
+        const target = navigableSessions[targetIdx];
         if (target) {
           e.preventDefault();
           setSelectedId(target.session_id);
@@ -255,7 +309,7 @@ export function DrawerView({
       }
 
       const isButtonFocused = e.target instanceof HTMLButtonElement;
-      const activeSession = filteredSessions[curIdx];
+      const activeSession = navigableSessions[curIdx];
       if (!activeSession) return;
 
       if (e.key === "Enter" && !isButtonFocused) {
@@ -304,7 +358,7 @@ export function DrawerView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     tab,
-    filteredSessions,
+    navigableSessions,
     effectiveSelectedId,
     keyboardNavActive,
   ]);
@@ -436,7 +490,7 @@ export function DrawerView({
           </div>
         </header>
 
-        {/* Segmented 3-Tab Navigation */}
+        {/* Segmented 4-Tab Navigation */}
         <nav
           className="flex h-9 shrink-0 items-center justify-between px-3.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
@@ -447,6 +501,7 @@ export function DrawerView({
               [
                 ["sessions", "活跃"],
                 ["history", "历史"],
+                ["usage", "用量"],
                 ["settings", "接入"],
               ] as const
             ).map(([id, label]) => {
@@ -477,7 +532,9 @@ export function DrawerView({
               ? `${sessions.length} 会话`
               : tab === "history"
                 ? "近 30 天"
-                : "配置"}
+                : tab === "usage"
+                  ? "本地账本"
+                  : "配置"}
           </span>
         </nav>
 
@@ -618,12 +675,23 @@ export function DrawerView({
                     keyboardNavActive ? effectiveSelectedId : null
                   }
                   expandedMap={expandedMap}
+                  collapsedMap={collapsedGroups}
+                  onToggleGroup={(groupKey) =>
+                    setCollapsedGroups((prev) => ({
+                      ...prev,
+                      [groupKey]: !prev[groupKey],
+                    }))
+                  }
                   onToggleExpand={handleToggleSessionExpand}
                   onSelectSession={(sid) => {
                     setSelectedId(sid);
                     setKeyboardNavActive(false);
                   }}
                   indexById={indexById}
+                  contextWarnTokens={settings.context_warn_tokens || 120_000}
+                  contextCriticalTokens={
+                    settings.context_critical_tokens || 160_000
+                  }
                 />
               ) : (
                 filteredSessions.map((s, idx) => (
@@ -644,6 +712,10 @@ export function DrawerView({
                       setKeyboardNavActive(false);
                     }}
                     shortcutNumber={idx < 9 ? idx + 1 : null}
+                    contextWarnTokens={settings.context_warn_tokens || 120_000}
+                    contextCriticalTokens={
+                      settings.context_critical_tokens || 160_000
+                    }
                   />
                 ))
               )}
@@ -652,6 +724,13 @@ export function DrawerView({
         ) : tab === "history" ? (
           <main className="min-h-0 flex-1 overflow-hidden">
             <HistoryTimelineView liveSignal={sessionsRev} />
+          </main>
+        ) : tab === "usage" ? (
+          <main className="min-h-0 flex-1 overflow-hidden">
+            <UsageAnalyticsView
+              liveSignal={sessionsRev}
+              onReportLoaded={(rep) => setTodayUsage(rep.today_quick)}
+            />
           </main>
         ) : (
           <main className="hud-scroller min-h-0 flex-1">
@@ -687,7 +766,16 @@ export function DrawerView({
               </>
             )}
           </span>
-          <span className="shrink-0">↑↓ Enter Space</span>
+          <button
+            type="button"
+            onClick={() => setTab("usage")}
+            className="shrink-0 cursor-pointer transition-colors hover:text-[var(--ink)]"
+            title="点击查看跨平台 Token 消耗与缓存效率"
+          >
+            {todayUsage && todayUsage.total_tokens > 0
+              ? `今日 ${formatTokenCompact(todayUsage.total_tokens, todayUsage.has_estimated)} tok · 缓 ${Math.round(todayUsage.cache_hit_pct)}%`
+              : "今日 0 tok · 用量"}
+          </button>
         </footer>
       </div>
     </div>

@@ -32,6 +32,12 @@ pub fn export_session_handoff_markdown(s: &SessionRecord) -> String {
     if let Some(ref model) = s.model_name {
         md.push_str(&format!("- **模型**: `{}`\n", model));
     }
+    if s.latest_context_tokens > 0 || s.total_session_tokens > 0 {
+        md.push_str(&format!(
+            "- **上下文水位**: 当前窗口 `{} tok` · 会话累计 `{} tok`\n",
+            s.latest_context_tokens, s.total_session_tokens
+        ));
+    }
 
     let status_cn = match s.status {
         SessionStatus::WaitingApproval => "待审批",

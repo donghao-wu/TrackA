@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
-    truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path,
+    parse_log_timestamp_ms, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
     codex_config_path, install_codex_hooks_for_env, is_codex_hooks_installed, uninstall_codex_hooks,
@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus,
-    StepItem,
+    StepItem, TokenTurnUsage,
 };
 
 pub struct CodexAdapter {
@@ -389,9 +389,12 @@ impl AgentAdapter for CodexAdapter {
         let mut cur_offset = start;
         let mut line = String::new();
         let mut delta = TranscriptDelta::default();
+        let mut stream_model: Option<String> = None;
+        let mut prev_cum: Option<(u64, u64, u64)> = None;
 
         loop {
             line.clear();
+            let line_offset = cur_offset;
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 break;
@@ -415,16 +418,111 @@ impl AgentAdapter for CodexAdapter {
             let payload = v.get("payload").unwrap_or(&Value::Null);
             match v.get("type").and_then(Value::as_str) {
                 // Empirically verified on `~/.codex/sessions/2026/.../rollout-*.jsonl`:
-                // `session_meta` carries `payload.git.branch`
-                Some("session_meta") => {
+                // `session_meta` / `turn_context` carry `payload.cwd`, `payload.model`, `payload.git.branch`
+                Some("session_meta" | "turn_context") => {
+                    if let Some(sid) = payload.get("id").and_then(Value::as_str) {
+                        if !sid.trim().is_empty() && delta.detected_session_id.is_none() {
+                            delta.detected_session_id = Some(format!("codex:{}", sid.trim()));
+                        }
+                    }
+                    if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                        if !cwd.trim().is_empty() && delta.detected_workspace.is_none() {
+                            delta.detected_workspace = Some(normalize_workspace_path(cwd));
+                        }
+                    }
+                    if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                        if !m.trim().is_empty() {
+                            stream_model = Some(m.trim().to_string());
+                            delta.latest_model = stream_model.clone();
+                        }
+                    }
                     if let Some(br) = payload.pointer("/git/branch").and_then(Value::as_str) {
                         if !br.trim().is_empty() {
                             delta.git_branch = Some(br.trim().to_string());
                         }
                     }
                 }
-                // `event_msg`: `task_complete`, `item_completed` (`AgentMessage`, `todo_list`)
+                // `event_msg`: `token_count`, `task_complete`, `item_completed` (`AgentMessage`, `todo_list`)
                 Some("event_msg") => match payload.get("type").and_then(Value::as_str) {
+                    Some("token_count") => {
+                        if let Some(info) = payload.get("info") {
+                            let total_obj = info.get("total_token_usage");
+                            let last_obj = info.get("last_token_usage");
+                            let cum_in = total_obj
+                                .and_then(|t| t.get("input_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let cum_cached = total_obj
+                                .and_then(|t| t.get("cached_input_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                .min(cum_in);
+                            let cum_out = total_obj
+                                .and_then(|t| t.get("output_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let cum_tot = total_obj
+                                .and_then(|t| t.get("total_tokens"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(cum_in + cum_out);
+
+                            // Skip duplicate heartbeat snapshots with identical cumulative total
+                            if let Some((pi, pc, po)) = prev_cum {
+                                if (cum_in, cum_cached, cum_out) == (pi, pc, po) && cum_tot > 0 {
+                                    continue;
+                                }
+                            }
+
+                            let (turn_in, turn_cached, turn_out, is_cum_snapshot) =
+                                if let Some(last) = last_obj {
+                                    let li = last
+                                        .get("input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    let lc = last
+                                        .get("cached_input_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                                        .min(li);
+                                    let lo = last
+                                        .get("output_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    (li, lc, lo, false)
+                                } else {
+                                    // Legacy Codex build without `last_token_usage`: emit exact cumulative totals
+                                    // with `is_cumulative_total: true` so SQLite computes restart/chunk-safe deltas
+                                    // against prior ledger sum (AUD-03)!
+                                    (cum_in, cum_cached, cum_out, true)
+                                };
+
+                            if cum_tot > 0 {
+                                prev_cum = Some((cum_in, cum_cached, cum_out));
+                            }
+
+                            let uncached = turn_in.saturating_sub(turn_cached);
+                            if uncached + turn_cached + turn_out > 0 {
+                                let turn_uid = if cum_tot > 0 {
+                                    format!("codex:tot:{}", cum_tot)
+                                } else {
+                                    format!("codex:off:{}", line_offset)
+                                };
+                                delta.token_turns.push(TokenTurnUsage {
+                                    turn_uid,
+                                    model_name: stream_model.clone(),
+                                    uncached_input_tokens: uncached,
+                                    cache_write_tokens: 0,
+                                    cache_read_tokens: turn_cached,
+                                    output_tokens: turn_out,
+                                    context_window_tokens: if is_cum_snapshot { 0 } else { turn_in },
+                                    is_estimated: false,
+                                    updates_main_context: !is_cum_snapshot,
+                                    is_cumulative_total: is_cum_snapshot,
+                                    recorded_at_ms: parse_log_timestamp_ms(v.get("timestamp")),
+                                });
+                            }
+                        }
+                    }
                     Some("task_complete") => {
                         if let Some(msg) = payload
                             .get("last_agent_message")

@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
   formatElapsed,
+  formatTokenCompact,
   toViewTransitionName,
   type CommandRiskLevel,
   type FocusOutcome,
@@ -144,6 +145,8 @@ export function SessionCard({
   onToggleExpand,
   onSelect,
   shortcutNumber = null,
+  contextWarnTokens = 120_000,
+  contextCriticalTokens = 160_000,
 }: {
   session: SessionRecord;
   nowMs: number;
@@ -153,6 +156,8 @@ export function SessionCard({
   onToggleExpand?: (open: boolean) => void;
   onSelect?: () => void;
   shortcutNumber?: number | null;
+  contextWarnTokens?: number;
+  contextCriticalTokens?: number;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
@@ -173,6 +178,10 @@ export function SessionCard({
     session.approval_confidence === "confirmed"
       ? getRiskBadgeMeta(session.risk_level)
       : null;
+  const ctxTokens = session.latest_context_tokens ?? 0;
+  const totalTokens = session.total_session_tokens ?? 0;
+  const isCtxCritical = ctxTokens >= contextCriticalTokens;
+  const isCtxWarn = !isCtxCritical && ctxTokens >= contextWarnTokens;
   const elapsed = formatElapsed(session.status_changed_at_ms, nowMs);
   const doneSteps = session.context.steps.filter(
     (st) => st.status === "done",
@@ -339,6 +348,31 @@ export function SessionCard({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {(isCtxCritical || isCtxWarn) && (
+              <span
+                className="font-mono-tabular rounded px-1 py-px text-[9.5px] font-medium"
+                style={
+                  isCtxCritical
+                    ? {
+                        background: "var(--st-error-soft)",
+                        border: "1px solid var(--st-error-border)",
+                        color: "var(--st-error)",
+                      }
+                    : {
+                        background: "var(--st-wait-soft)",
+                        border: "1px solid var(--st-wait-border)",
+                        color: "var(--st-wait)",
+                      }
+                }
+                title={
+                  isCtxCritical
+                    ? `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok（高膨胀衰减区），建议展开复制接力摘要新开会话`
+                    : `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok，接近长上下文预警线`
+                }
+              >
+                {formatTokenCompact(ctxTokens)} ctx
+              </span>
+            )}
             {session.environment.type === "wsl" && (
               <span
                 className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
@@ -406,6 +440,43 @@ export function SessionCard({
           {isBlocker && session.status_reason && session.context.goal && (
             <div className="leading-relaxed" style={{ color: "var(--ink-2)" }}>
               {session.context.goal}
+            </div>
+          )}
+
+          {/* Context Bloat Warning Banner (>= 120K / >= 160K ctx) */}
+          {(isCtxCritical || isCtxWarn) && (
+            <div
+              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[11px]"
+              style={
+                isCtxCritical
+                  ? {
+                      background: "var(--st-error-soft)",
+                      border: "1px solid var(--st-error-border)",
+                      color: "var(--st-error)",
+                    }
+                  : {
+                      background: "var(--st-wait-soft)",
+                      border: "1px solid var(--st-wait-border)",
+                      color: "var(--st-wait)",
+                    }
+              }
+            >
+              <span className="min-w-0 truncate">
+                上下文窗口 {formatTokenCompact(ctxTokens)} ·{" "}
+                {isCtxCritical ? "建议新开清爽会话降本提速" : "上下文水位偏高"}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopySummary()}
+                className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85"
+                style={{
+                  background: "var(--shell-solid)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink)",
+                }}
+              >
+                {copiedSummary ? "已复制接力" : "复制新会话接力"}
+              </button>
             </div>
           )}
 
@@ -480,6 +551,11 @@ export function SessionCard({
               <span className="truncate">
                 {session.context.tool_call_count} tools ·{" "}
                 {session.context.modified_files.length} files
+                {ctxTokens > 0
+                  ? ` · ${formatTokenCompact(ctxTokens)} ctx`
+                  : totalTokens > 0
+                    ? ` · ${formatTokenCompact(totalTokens)} tok`
+                    : ""}
                 {session.context.last_tool_call
                   ? ` · ${session.context.last_tool_call}`
                   : ""}

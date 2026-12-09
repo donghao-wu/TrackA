@@ -355,6 +355,10 @@ pub struct SessionRecord {
     pub host_window: HostWindowRef,
     pub transcript_path: Option<String>,
     pub transcript_offset: u64,
+    #[serde(default)]
+    pub latest_context_tokens: u64,
+    #[serde(default)]
+    pub total_session_tokens: u64,
     pub context: ContextSnapshot,
     pub flags: SessionFlags,
     pub nag_sent: bool,
@@ -371,6 +375,83 @@ pub struct SessionSummaryCounts {
     pub completed_unread: u32,
     pub error: u32,
     pub total_active: u32,
+}
+
+/// Canonical disjoint per-turn token usage record extracted from local agent transcripts (PRD v0.2 M2).
+/// Across ALL agents: `context_window_tokens = uncached_input_tokens + cache_write_tokens + cache_read_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenTurnUsage {
+    pub turn_uid: String,
+    pub model_name: Option<String>,
+    pub uncached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub context_window_tokens: u64,
+    pub is_estimated: bool,
+    pub updates_main_context: bool,
+    #[serde(default)]
+    pub is_cumulative_total: bool,
+    pub recorded_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub uncached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_hit_pct: f64,
+    pub estimated_cost_usd: f64,
+    pub turn_count: u64,
+    pub has_estimated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageDailyBucket {
+    pub day_label: String,
+    pub day_start_ms: i64,
+    pub uncached_input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageAgentRow {
+    pub agent: AgentKind,
+    pub uncached_input_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cache_hit_pct: f64,
+    pub estimated_cost_usd: f64,
+    pub turn_count: u64,
+    pub is_estimated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageProjectRow {
+    pub project_name: String,
+    pub workspace_path: Option<String>,
+    pub total_tokens: u64,
+    pub cache_hit_pct: f64,
+    pub estimated_cost_usd: f64,
+    pub turn_count: u64,
+    pub is_estimated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageReportPayload {
+    pub days: u32,
+    pub totals: UsageTotals,
+    pub today_quick: UsageTotals,
+    pub daily_trend: Vec<UsageDailyBucket>,
+    pub by_agent: Vec<UsageAgentRow>,
+    pub by_project: Vec<UsageProjectRow>,
 }
 
 /// Emitted by Watchdog when an actionable or unread session exceeds its stale reminder threshold.

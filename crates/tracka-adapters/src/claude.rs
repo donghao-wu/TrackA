@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
-    truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path,
+    parse_log_timestamp_ms, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
     claude_settings_path, install_claude_hooks_for_env, is_claude_hooks_installed,
@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope, SessionStatus,
-    StepItem,
+    StepItem, TokenTurnUsage,
 };
 
 pub struct ClaudeCodeAdapter {
@@ -390,6 +390,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
         loop {
             line.clear();
+            let line_offset = cur_offset;
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 break;
@@ -413,14 +414,83 @@ impl AgentAdapter for ClaudeCodeAdapter {
 
             // Verified real `~/.claude/projects/*/*.jsonl` fields:
             // `type`: "user" | "assistant" | "summary" | "last-prompt" | "system"
-            // `isSidechain`: true for subagent entries (must not overwrite main conclusion)
-            // `gitBranch`: top-level string
+            // `isSidechain`: true for subagent entries (must not overwrite main conclusion / main context watermark)
+            // `gitBranch`: top-level string, `cwd`: top-level string
+            if let Some(sid) = v.get("sessionId").and_then(Value::as_str) {
+                if !sid.trim().is_empty() && delta.detected_session_id.is_none() {
+                    delta.detected_session_id = Some(format!("claude:{}", sid.trim()));
+                }
+            }
+            if let Some(cwd) = v.get("cwd").and_then(Value::as_str) {
+                if !cwd.trim().is_empty() && delta.detected_workspace.is_none() {
+                    delta.detected_workspace = Some(normalize_workspace_path(cwd));
+                }
+            }
             if let Some(gb) = v.get("gitBranch").and_then(Value::as_str) {
                 if !gb.trim().is_empty() {
                     delta.git_branch = Some(gb.trim().to_string());
                 }
             }
-            if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            let is_sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+
+            // Extract exact Anthropic `message.usage` tokens (both main chain and sidechain count toward real daily billing;
+            // only `!is_sidechain` updates the parent session's context window watermark).
+            if v.get("type").and_then(Value::as_str) == Some("assistant") {
+                let model_opt = v
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::to_string);
+                if !is_sidechain {
+                    if let Some(ref m) = model_opt {
+                        delta.latest_model = Some(m.clone());
+                    }
+                }
+                if let Some(usage) = v.pointer("/message/usage") {
+                    let uncached = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_write = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if uncached + cache_write + cache_read + output > 0 {
+                        let turn_uid = v
+                            .pointer("/message/id")
+                            .and_then(Value::as_str)
+                            .or_else(|| v.get("uuid").and_then(Value::as_str))
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| format!("claude:{}", s.trim()))
+                            .unwrap_or_else(|| format!("claude:off:{}", line_offset));
+                        delta.token_turns.push(TokenTurnUsage {
+                            turn_uid,
+                            model_name: model_opt,
+                            uncached_input_tokens: uncached,
+                            cache_write_tokens: cache_write,
+                            cache_read_tokens: cache_read,
+                            output_tokens: output,
+                            context_window_tokens: uncached
+                                .saturating_add(cache_write)
+                                .saturating_add(cache_read),
+                            is_estimated: false,
+                            updates_main_context: !is_sidechain,
+                            is_cumulative_total: false,
+                            recorded_at_ms: parse_log_timestamp_ms(v.get("timestamp")),
+                        });
+                    }
+                }
+            }
+
+            if is_sidechain {
                 continue;
             }
 

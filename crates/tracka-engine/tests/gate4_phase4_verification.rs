@@ -81,6 +81,8 @@ fn make_test_session(
         host_window: HostWindowRef::default(),
         transcript_path: None,
         transcript_offset: 0,
+        latest_context_tokens: 0,
+        total_session_tokens: 0,
         context: ContextSnapshot::default(),
         flags: SessionFlags::default(),
         nag_sent: false,

@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
-    truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path,
+    parse_log_timestamp_ms, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
     cursor_hooks_path, install_cursor_hooks, is_cursor_hooks_installed, uninstall_cursor_hooks,
@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
+    TokenTurnUsage,
 };
 
 pub struct CursorAdapter {
@@ -289,6 +290,7 @@ impl AgentAdapter for CursorAdapter {
         // `{"role": "assistant"|"user", "message": {"content": [{"type": "text", "text": "..."}, {"type": "tool_use", "name": "...", "input": {...}}]}}`
         loop {
             line.clear();
+            let line_offset = cur_offset;
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 break;
@@ -310,6 +312,52 @@ impl AgentAdapter for CursorAdapter {
             };
 
             if v.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(usage) = v.pointer("/message/usage") {
+                    let uncached = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_write = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let out = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    if uncached + cache_write + cache_read + out > 0 {
+                        delta.token_turns.push(TokenTurnUsage {
+                            turn_uid: format!("cursor:off:{}", line_offset),
+                            model_name: v
+                                .pointer("/message/model")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            uncached_input_tokens: uncached,
+                            cache_write_tokens: cache_write,
+                            cache_read_tokens: cache_read,
+                            output_tokens: out,
+                            context_window_tokens: uncached + cache_write + cache_read,
+                            is_estimated: false,
+                            updates_main_context: true,
+                            is_cumulative_total: false,
+                            recorded_at_ms: parse_log_timestamp_ms(v.get("timestamp")),
+                        });
+                    }
+                } else {
+                    // Heuristic byte-based fallback when Cursor transcript omits raw `usage` object
+                    let approx_out = ((trimmed.len() as u64) / 4).max(16);
+                    delta.token_turns.push(TokenTurnUsage {
+                        turn_uid: format!("cursor:est:{}", line_offset),
+                        model_name: None,
+                        uncached_input_tokens: approx_out / 2,
+                        cache_write_tokens: 0,
+                        cache_read_tokens: 0,
+                        output_tokens: approx_out,
+                        context_window_tokens: 0,
+                        is_estimated: true,
+                        updates_main_context: false,
+                        is_cumulative_total: false,
+                        recorded_at_ms: parse_log_timestamp_ms(v.get("timestamp")),
+                    });
+                }
                 if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str) {

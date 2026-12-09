@@ -6,7 +6,7 @@ use tracka_adapters::cleaner::{
 use tracka_adapters::{resolve_host_readable_path, AgentAdapter, NormalizedEvent};
 use tracka_protocol::{
     AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, GoalSource, HostWindowRef,
-    SessionFlags, SessionRecord, SessionStatus, StepItem,
+    SessionFlags, SessionRecord, SessionStatus, StepItem, TokenTurnUsage,
 };
 
 fn build_cursor_deep_link(workspace_path: &str) -> String {
@@ -91,6 +91,10 @@ pub fn apply_normalized_event(
                 _ => None,
             };
 
+            let (init_ctx, init_tot) = store
+                .session_token_watermarks(&ev.session_key)
+                .unwrap_or((0, 0));
+
             SessionRecord {
                 session_id: ev.session_key.clone(),
                 parent_session_id: ev.parent_session_key.clone(),
@@ -114,6 +118,8 @@ pub fn apply_normalized_event(
                 },
                 transcript_path: ev.transcript_path.clone(),
                 transcript_offset: 0,
+                latest_context_tokens: init_ctx,
+                total_session_tokens: init_tot,
                 context: ContextSnapshot {
                     goal: Some(format!("{} 会话进行中", project_name)),
                     goal_source: GoalSource::FallbackWorkspace,
@@ -245,6 +251,11 @@ pub fn apply_normalized_event(
             if is_safe_local_file_path(&host_tp, &rec.environment) {
                 if let Ok(delta) = adapter.parse_transcript_delta(&host_tp, rec.transcript_offset) {
                     rec.transcript_offset = delta.new_offset;
+                    if let Some(m) = delta.latest_model {
+                        if rec.model_name.is_none() {
+                            rec.model_name = Some(m);
+                        }
+                    }
                     if let Some(sum) = delta.summary_title {
                         if rec.context.goal_source != GoalSource::UserNote {
                             rec.context.goal = Some(sum);
@@ -267,6 +278,66 @@ pub fn apply_normalized_event(
                             rec.context.last_agent_conclusion = Some(conc);
                         }
                     }
+                    if !delta.token_turns.is_empty() {
+                        if let Ok((ctx_w, tot_w)) = store.record_token_turns(
+                            &rec.session_id,
+                            &rec.agent,
+                            &rec.environment,
+                            &rec.project_name,
+                            rec.workspace_path.as_deref(),
+                            rec.model_name.as_deref(),
+                            &delta.token_turns,
+                            ev.timestamp_ms,
+                        ) {
+                            rec.latest_context_tokens = ctx_w;
+                            rec.total_session_tokens = tot_w;
+                        }
+                    }
+                }
+            }
+        } else if ev.status_transition == Some(SessionStatus::Completed)
+            && matches!(rec.agent, AgentKind::Cursor | AgentKind::Custom(_))
+        {
+            // Hook-only agent without a local transcript file: record heuristic `~` estimated turn
+            let prompt_bytes = rec.context.goal.as_ref().map(|g| g.len()).unwrap_or(0);
+            let conc_bytes = rec
+                .context
+                .last_agent_conclusion
+                .as_ref()
+                .map(|c| c.len())
+                .unwrap_or(0);
+            if prompt_bytes + conc_bytes > 0 {
+                let est_in = ((prompt_bytes as u64) / 4).max(24);
+                let est_out = ((conc_bytes as u64) / 4).max(24);
+                let turn_key = format!(
+                    "hook-est:{}",
+                    rec.turn_started_at_ms.unwrap_or(ev.timestamp_ms)
+                );
+                let est_turn = TokenTurnUsage {
+                    turn_uid: turn_key,
+                    model_name: rec.model_name.clone(),
+                    uncached_input_tokens: est_in,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                    output_tokens: est_out,
+                    context_window_tokens: 0,
+                    is_estimated: true,
+                    updates_main_context: false,
+                    is_cumulative_total: false,
+                    recorded_at_ms: Some(ev.timestamp_ms),
+                };
+                if let Ok((ctx_w, tot_w)) = store.record_token_turns(
+                    &rec.session_id,
+                    &rec.agent,
+                    &rec.environment,
+                    &rec.project_name,
+                    rec.workspace_path.as_deref(),
+                    rec.model_name.as_deref(),
+                    &[est_turn],
+                    ev.timestamp_ms,
+                ) {
+                    rec.latest_context_tokens = ctx_w;
+                    rec.total_session_tokens = tot_w;
                 }
             }
         }

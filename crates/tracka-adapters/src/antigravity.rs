@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
-    truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path,
+    parse_log_timestamp_ms, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
     antigravity_hooks_path, install_antigravity_hooks, is_antigravity_hooks_installed,
@@ -13,6 +13,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionStatus, StepItem,
+    TokenTurnUsage,
 };
 
 pub struct AntigravityAdapter {
@@ -346,6 +347,7 @@ impl AgentAdapter for AntigravityAdapter {
 
         loop {
             line.clear();
+            let line_offset = cur_offset;
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 break;
@@ -368,12 +370,46 @@ impl AgentAdapter for AntigravityAdapter {
 
             // Empirically verified Antigravity `transcript.jsonl` schema:
             // - `type == "PLANNER_RESPONSE"`:
+            //     - `step_index`, `created_at`, `model`, `input_tokens` (uncached!), `cache_read_tokens`, `output_tokens`
             //     - `content` (string): assistant final/intermediate text reply
             //     - `tool_calls`: array of `{ "name": "...", "args": { ... } }`
-            //       (`update_steps`, `update_focus`, `ask_question`, etc.)
             // - `type == "GENERIC"` / `"USER_INPUT"`: tool completion or user reply clears pending question
             match v.get("type").and_then(Value::as_str) {
                 Some("PLANNER_RESPONSE") => {
+                    let model_opt = v
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .filter(|m| !m.trim().is_empty())
+                        .map(str::to_string);
+                    if let Some(ref m) = model_opt {
+                        delta.latest_model = Some(m.clone());
+                    }
+                    let uncached = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cache_read = v
+                        .get("cache_read_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    if uncached + cache_read + output > 0 {
+                        let turn_uid = v
+                            .get("step_index")
+                            .and_then(Value::as_u64)
+                            .map(|idx| format!("agy:step:{}", idx))
+                            .unwrap_or_else(|| format!("agy:off:{}", line_offset));
+                        delta.token_turns.push(TokenTurnUsage {
+                            turn_uid,
+                            model_name: model_opt,
+                            uncached_input_tokens: uncached,
+                            cache_write_tokens: 0,
+                            cache_read_tokens: cache_read,
+                            output_tokens: output,
+                            context_window_tokens: uncached.saturating_add(cache_read),
+                            is_estimated: false,
+                            updates_main_context: true,
+                            is_cumulative_total: false,
+                            recorded_at_ms: parse_log_timestamp_ms(v.get("created_at")),
+                        });
+                    }
                     if let Some(content) = v.get("content").and_then(Value::as_str) {
                         if let Some(c) = extract_agent_conclusion(content) {
                             delta.last_agent_conclusion = Some(c);

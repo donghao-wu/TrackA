@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import {
   agentKey,
   isActionableSession,
@@ -8,7 +8,7 @@ import {
 import { AgentLogo, ChevronDownIcon } from "./Icons";
 import { SessionCard } from "./SessionCard";
 
-interface WorkspaceGroup {
+export interface WorkspaceGroup {
   key: string;
   projectName: string;
   workspacePath: string | null;
@@ -20,7 +20,7 @@ interface WorkspaceGroup {
   sessions: SessionRecord[];
 }
 
-function normalizeWorkspaceKey(s: SessionRecord): string {
+export function normalizeWorkspaceKey(s: SessionRecord): string {
   if (s.workspace_path && s.workspace_path.trim().length > 0) {
     return s.workspace_path
       .trim()
@@ -31,63 +31,74 @@ function normalizeWorkspaceKey(s: SessionRecord): string {
   return `project:${s.project_name.trim().toLowerCase()}`;
 }
 
+export function buildWorkspaceGroups(sessions: SessionRecord[]): WorkspaceGroup[] {
+  const byKey = new Map<string, WorkspaceGroup>();
+  for (const s of sessions) {
+    const key = normalizeWorkspaceKey(s);
+    let grp = byKey.get(key);
+    if (!grp) {
+      grp = {
+        key,
+        projectName: s.project_name,
+        workspacePath: s.workspace_path,
+        branches: [],
+        uniqueAgents: [],
+        actionCount: 0,
+        runningCount: 0,
+        doneCount: 0,
+        sessions: [],
+      };
+      byKey.set(key, grp);
+    }
+    grp.sessions.push(s);
+
+    if (s.git_branch && !grp.branches.includes(s.git_branch)) {
+      grp.branches.push(s.git_branch);
+    }
+    const agKey = agentKey(s.agent);
+    if (!grp.uniqueAgents.some((a) => agentKey(a) === agKey)) {
+      grp.uniqueAgents.push(s.agent);
+    }
+
+    if (isActionableSession(s)) grp.actionCount += 1;
+    else if (isRunningSession(s)) grp.runningCount += 1;
+    else if (s.status === "COMPLETED") grp.doneCount += 1;
+  }
+  return Array.from(byKey.values());
+}
+
 export function WorkspaceGroupList({
   sessions,
   nowMs,
   selectedSessionId = null,
   expandedMap = {},
+  collapsedMap = {},
+  onToggleGroup,
   onToggleExpand,
   onSelectSession,
   indexById,
+  contextWarnTokens = 120_000,
+  contextCriticalTokens = 160_000,
 }: {
   sessions: SessionRecord[];
   nowMs: number;
   selectedSessionId?: string | null;
   expandedMap?: Record<string, boolean>;
+  collapsedMap?: Record<string, boolean>;
+  onToggleGroup?: (groupKey: string) => void;
   onToggleExpand?: (sessionId: string, open: boolean) => void;
   onSelectSession?: (sessionId: string) => void;
   indexById?: Map<string, number>;
+  contextWarnTokens?: number;
+  contextCriticalTokens?: number;
 }) {
-  const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
-
-  const groups = useMemo<WorkspaceGroup[]>(() => {
-    const byKey = new Map<string, WorkspaceGroup>();
-    for (const s of sessions) {
-      const key = normalizeWorkspaceKey(s);
-      let grp = byKey.get(key);
-      if (!grp) {
-        grp = {
-          key,
-          projectName: s.project_name,
-          workspacePath: s.workspace_path,
-          branches: [],
-          uniqueAgents: [],
-          actionCount: 0,
-          runningCount: 0,
-          doneCount: 0,
-          sessions: [],
-        };
-        byKey.set(key, grp);
-      }
-      grp.sessions.push(s);
-
-      if (s.git_branch && !grp.branches.includes(s.git_branch)) {
-        grp.branches.push(s.git_branch);
-      }
-      const agKey = agentKey(s.agent);
-      if (!grp.uniqueAgents.some((a) => agentKey(a) === agKey)) {
-        grp.uniqueAgents.push(s.agent);
-      }
-
-      if (isActionableSession(s)) grp.actionCount += 1;
-      else if (isRunningSession(s)) grp.runningCount += 1;
-      else if (s.status === "COMPLETED") grp.doneCount += 1;
-    }
-    return Array.from(byKey.values());
-  }, [sessions]);
+  const groups = useMemo<WorkspaceGroup[]>(
+    () => buildWorkspaceGroups(sessions),
+    [sessions],
+  );
 
   const toggleGroup = (key: string) => {
-    setCollapsedMap((prev) => ({ ...prev, [key]: !prev[key] }));
+    onToggleGroup?.(key);
   };
 
   return (
@@ -197,7 +208,11 @@ export function WorkspaceGroupList({
                           ? () => onSelectSession(s.session_id)
                           : undefined
                       }
-                      shortcutNumber={typeof idx === "number" ? idx + 1 : null}
+                      shortcutNumber={
+                        typeof idx === "number" && idx < 9 ? idx + 1 : null
+                      }
+                      contextWarnTokens={contextWarnTokens}
+                      contextCriticalTokens={contextCriticalTokens}
                     />
                   );
                 })}

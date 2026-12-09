@@ -330,6 +330,32 @@ pub fn reconcile_active_sessions(
                             dirty = true;
                         }
                     }
+                    if let Some(m) = delta.latest_model {
+                        if rec.model_name.is_none() {
+                            rec.model_name = Some(m);
+                            dirty = true;
+                        }
+                    }
+                    if !delta.token_turns.is_empty() {
+                        if let Ok((ctx_w, tot_w)) = store.record_token_turns(
+                            &rec.session_id,
+                            &rec.agent,
+                            &rec.environment,
+                            &rec.project_name,
+                            rec.workspace_path.as_deref(),
+                            rec.model_name.as_deref(),
+                            &delta.token_turns,
+                            now_ms,
+                        ) {
+                            if rec.latest_context_tokens != ctx_w
+                                || rec.total_session_tokens != tot_w
+                            {
+                                rec.latest_context_tokens = ctx_w;
+                                rec.total_session_tokens = tot_w;
+                                dirty = true;
+                            }
+                        }
+                    }
                     // Detect pending `ask_question` from Antigravity transcript.jsonl while user hasn't answered yet
                     if let Some(q) = delta.pending_question {
                         if rec.status == SessionStatus::Running {

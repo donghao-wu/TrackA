@@ -1,4 +1,9 @@
-import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   FONT_PRESETS,
@@ -90,6 +95,34 @@ function HotkeyRecorder({
   label: string;
 }) {
   const [recording, setRecording] = useState(false);
+  const sentRecordingRef = useRef(false);
+
+  // Suspend global hotkeys in OS while recording so existing bindings (e.g. Alt+Shift+A/J/P)
+  // are captured cleanly instead of hiding the drawer or jumping windows (AUD-07).
+  useEffect(() => {
+    if (recording && !sentRecordingRef.current) {
+      sentRecordingRef.current = true;
+      void invoke("cmd_set_hotkey_recording", { recording: true }).catch(
+        () => {},
+      );
+    } else if (!recording && sentRecordingRef.current) {
+      sentRecordingRef.current = false;
+      void invoke("cmd_set_hotkey_recording", { recording: false }).catch(
+        () => {},
+      );
+    }
+  }, [recording]);
+
+  useEffect(() => {
+    return () => {
+      if (sentRecordingRef.current) {
+        sentRecordingRef.current = false;
+        void invoke("cmd_set_hotkey_recording", { recording: false }).catch(
+          () => {},
+        );
+      }
+    };
+  }, []);
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (!recording) return;

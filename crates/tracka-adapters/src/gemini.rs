@@ -1,6 +1,6 @@
 use crate::cleaner::{
-    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path, scrub_secrets,
-    truncate_chars,
+    extract_agent_conclusion, is_safe_transcript_path, normalize_workspace_path,
+    parse_log_timestamp_ms, scrub_secrets, truncate_chars,
 };
 use crate::installer::{
     gemini_settings_path, install_gemini_hooks_for_env, is_gemini_hooks_installed,
@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracka_protocol::{
     is_valid_identifier, tracka_data_dir, AgentKind, ApprovalConfidence, EnvContext,
-    RawHookEnvelope, SessionStatus,
+    RawHookEnvelope, SessionStatus, TokenTurnUsage,
 };
 
 pub struct GeminiCliAdapter {
@@ -392,14 +392,68 @@ impl AgentAdapter for GeminiCliAdapter {
                 ..Default::default()
             };
             if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+                if let Some(sid) = root
+                    .get("sessionId")
+                    .or_else(|| root.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    if !sid.trim().is_empty() {
+                        delta.detected_session_id = Some(format!("gemini:{}", sid.trim()));
+                    }
+                }
                 if let Some(msgs) = root.get("messages").and_then(Value::as_array) {
-                    for msg in msgs {
+                    for (idx, msg) in msgs.iter().enumerate() {
                         let role = msg
                             .get("role")
                             .or_else(|| msg.get("type"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if matches!(role, "gemini" | "model" | "assistant") {
+                            let model_opt = msg
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .filter(|m| !m.trim().is_empty())
+                                .map(str::to_string);
+                            if let Some(ref m) = model_opt {
+                                delta.latest_model = Some(m.clone());
+                            }
+                            if let Some(toks) = msg.get("tokens") {
+                                let raw_in = toks.get("input").and_then(Value::as_u64).unwrap_or(0);
+                                let cached = toks
+                                    .get("cached")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .min(raw_in);
+                                let out_base =
+                                    toks.get("output").and_then(Value::as_u64).unwrap_or(0);
+                                let thoughts =
+                                    toks.get("thoughts").and_then(Value::as_u64).unwrap_or(0);
+                                let uncached = raw_in.saturating_sub(cached);
+                                let out = out_base.saturating_add(thoughts);
+                                if uncached + cached + out > 0 {
+                                    let turn_uid = msg
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(|id| format!("gem:id:{}", id))
+                                        .unwrap_or_else(|| format!("gem:idx:{}", idx));
+                                    delta.token_turns.push(TokenTurnUsage {
+                                        turn_uid,
+                                        model_name: model_opt,
+                                        uncached_input_tokens: uncached,
+                                        cache_write_tokens: 0,
+                                        cache_read_tokens: cached,
+                                        output_tokens: out,
+                                        context_window_tokens: raw_in,
+                                        is_estimated: false,
+                                        updates_main_context: true,
+                                        is_cumulative_total: false,
+                                        recorded_at_ms: parse_log_timestamp_ms(
+                                            msg.get("timestamp"),
+                                        ),
+                                    });
+                                }
+                            }
                             if let Some(txt) = msg
                                 .get("content")
                                 .and_then(extract_gemini_message_text)
@@ -427,6 +481,7 @@ impl AgentAdapter for GeminiCliAdapter {
 
         loop {
             line.clear();
+            let line_offset = cur_offset;
             let n = reader.read_line(&mut line)?;
             if n == 0 {
                 break;
@@ -446,6 +501,15 @@ impl AgentAdapter for GeminiCliAdapter {
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            if let Some(sid) = v
+                .get("sessionId")
+                .or_else(|| v.get("session_id"))
+                .and_then(Value::as_str)
+            {
+                if !sid.trim().is_empty() && delta.detected_session_id.is_none() {
+                    delta.detected_session_id = Some(format!("gemini:{}", sid.trim()));
+                }
+            }
 
             let kind = v
                 .get("type")
@@ -453,6 +517,47 @@ impl AgentAdapter for GeminiCliAdapter {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if matches!(kind, "gemini" | "model" | "assistant") {
+                let model_opt = v
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(ref m) = model_opt {
+                    delta.latest_model = Some(m.clone());
+                }
+                if let Some(toks) = v.get("tokens") {
+                    let raw_in = toks.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = toks
+                        .get("cached")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(raw_in);
+                    let out_base = toks.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let thoughts = toks.get("thoughts").and_then(Value::as_u64).unwrap_or(0);
+                    let uncached = raw_in.saturating_sub(cached);
+                    let out = out_base.saturating_add(thoughts);
+                    if uncached + cached + out > 0 {
+                        let turn_uid = v
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|id| format!("gem:id:{}", id))
+                            .unwrap_or_else(|| format!("gem:off:{}", line_offset));
+                        delta.token_turns.push(TokenTurnUsage {
+                            turn_uid,
+                            model_name: model_opt,
+                            uncached_input_tokens: uncached,
+                            cache_write_tokens: 0,
+                            cache_read_tokens: cached,
+                            output_tokens: out,
+                            context_window_tokens: raw_in,
+                            is_estimated: false,
+                            updates_main_context: true,
+                            is_cumulative_total: false,
+                            recorded_at_ms: parse_log_timestamp_ms(v.get("timestamp")),
+                        });
+                    }
+                }
                 if let Some(txt) = v
                     .get("content")
                     .or_else(|| v.get("text"))

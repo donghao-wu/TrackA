@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracka_protocol::{
     AgentKind, ApprovalConfidence, CommandRiskLevel, EnvContext, RawHookEnvelope, SessionStatus,
-    StepItem,
+    StepItem, TokenTurnUsage,
 };
 
 #[derive(Debug, Error)]
@@ -98,6 +98,10 @@ pub struct TranscriptDelta {
     pub last_agent_conclusion: Option<String>,
     pub git_branch: Option<String>,
     pub pending_question: Option<String>,
+    pub latest_model: Option<String>,
+    pub detected_workspace: Option<String>,
+    pub detected_session_id: Option<String>,
+    pub token_turns: Vec<TokenTurnUsage>,
 }
 
 pub trait AgentAdapter: Send + Sync {

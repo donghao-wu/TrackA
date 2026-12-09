@@ -38,6 +38,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   hotkey_toggle_drawer: "Alt+Shift+A",
   hotkey_instant_jump: "Alt+Shift+J",
   hotkey_toggle_pill: "Alt+Shift+P",
+  context_warn_tokens: 120000,
+  context_critical_tokens: 160000,
 };
 
 export default function App() {
