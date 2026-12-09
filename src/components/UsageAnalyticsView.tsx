@@ -87,7 +87,7 @@ export function UsageAnalyticsView({
     setExportingDigest(true);
     setSyncNotice(null);
     try {
-      const range = days === 1 ? "today" : "7d";
+      const range = days === 1 ? "today" : days === 7 ? "7d" : "30d";
       const md = await invoke<string>("cmd_export_daily_digest", {
         range,
         useLlm: llmEnabled,

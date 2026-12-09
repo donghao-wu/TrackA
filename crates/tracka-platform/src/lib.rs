@@ -205,33 +205,63 @@ pub fn compute_drawer_anchor_in_monitors(
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
-/// Strict IDE deep-link scheme allowlist (BH-07 / Phase 9) preventing arbitrary executable/file launch
-/// through `ShellExecuteW` (Windows) or `/usr/bin/open` (macOS).
+/// Strict IDE deep-link scheme & authority allowlist (BH-07 / BH2-05) preventing arbitrary
+/// executable launch or third-party IDE extension URI-handler abuse through `ShellExecuteW` / `open`.
+/// Only `<scheme>://file/<path>` and `<scheme>://vscode-remote/wsl+<distro>/<path>` are permitted.
 pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     if trimmed.is_empty()
         || trimmed.len() > 2048
-        || trimmed
-            .bytes()
-            .any(|b| b < 0x20 || b == b'"' || b == b'\'' || b == b'`' || b == 0x7f)
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b == b'"'
+                || b == b'\''
+                || b == b'`'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b == 0x7f
+        })
         || trimmed.contains("..")
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("%2e%2e") || lower.contains("%2e.") || lower.contains(".%2e") {
+    if lower.contains("%2e%2e")
+        || lower.contains("%2e.")
+        || lower.contains(".%2e")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
         return false;
     }
-    const ALLOWED_PREFIXES: &[&str] = &[
-        "cursor://",
-        "vscode://",
-        "vscode-insiders://",
-        "windsurf://",
-        "antigravity://",
+    const ALLOWED_SCHEMES: &[&str] = &[
+        "cursor",
+        "vscode-insiders",
+        "vscode",
+        "windsurf",
+        "antigravity",
     ];
-    ALLOWED_PREFIXES
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !ALLOWED_SCHEMES
         .iter()
-        .any(|p| lower.starts_with(p) && trimmed.len() > p.len())
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+
+    let rest_lower = rest.to_ascii_lowercase();
+    if let Some(after_file) = rest_lower.strip_prefix("file/") {
+        return !after_file.is_empty() && !after_file.starts_with('/');
+    }
+    if let Some(after_wsl) = rest.strip_prefix("vscode-remote/wsl+") {
+        if let Some((distro, rel)) = after_wsl.split_once('/') {
+            return tracka_protocol::is_valid_identifier(distro) && !rel.is_empty();
+        }
+    }
+    false
 }
 
 fn normalize_app_identity(raw: &str) -> String {

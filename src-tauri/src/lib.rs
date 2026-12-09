@@ -610,7 +610,10 @@ fn cmd_update_settings(
         ..settings
     };
     merged.sanitize_appearance();
-    if let Err(err) = merged.validate_and_normalize_hotkeys() {
+    if let Err(err) = merged
+        .validate_and_normalize_hotkeys()
+        .and_then(|()| merged.validate_llm_settings())
+    {
         if state.hotkey_recording.swap(false, Ordering::SeqCst) {
             restore_registered_hotkeys(&app, &state.hotkey_bindings);
         }

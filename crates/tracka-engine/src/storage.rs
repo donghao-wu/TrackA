@@ -484,7 +484,7 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Queries all sessions (active + archived) whose activity overlapped `[start_ms, end_ms)`.
+    /// Queries all sessions (active + archived) whose activity or `usage_ledger` turns overlapped `[start_ms, end_ms)`.
     pub fn list_sessions_in_time_range(
         &self,
         start_ms: i64,
@@ -494,6 +494,11 @@ impl SessionStore {
         let sql = format!(
             "{} WHERE (s.status_changed_at_ms >= ?1 AND s.status_changed_at_ms < ?2)
                   OR (s.last_heartbeat_at_ms >= ?1 AND s.last_heartbeat_at_ms < ?2)
+                  OR (s.created_at_ms >= ?1 AND s.created_at_ms < ?2)
+                  OR s.session_id IN (
+                        SELECT DISTINCT session_id FROM usage_ledger
+                        WHERE recorded_at_ms >= ?1 AND recorded_at_ms < ?2
+                  )
              ORDER BY s.status_changed_at_ms DESC",
             Self::SESSION_WITH_ANCHOR_SELECT
         );
@@ -502,6 +507,71 @@ impl SessionStore {
             .query_map(params![start_ms, end_ms], Self::map_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Computes exact `UsageTotals` (including `turn_count`, cache hit %, and reference cost)
+    /// over a half-open epoch interval `[start_ms, end_ms)` for daily/weekly/monthly digests (BH2-06).
+    pub fn query_usage_totals_in_range(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        pricing: &PricingCatalog,
+    ) -> Result<UsageTotals, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_kind, model_name,
+                    uncached_input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+                    is_estimated
+             FROM usage_ledger
+             WHERE recorded_at_ms >= ?1 AND recorded_at_ms < ?2",
+        )?;
+        let mut rows = stmt.query(params![start_ms, end_ms])?;
+        let mut totals = UsageTotals::default();
+        while let Some(r) = rows.next()? {
+            let agent_str: String = r.get(0)?;
+            let agent = AgentKind::from_cli_str(&agent_str);
+            let model_name: Option<String> = r.get(1)?;
+            let uncached_in = r.get::<_, i64>(2)?.max(0) as u64;
+            let cache_write = r.get::<_, i64>(3)?.max(0) as u64;
+            let cache_read = r.get::<_, i64>(4)?.max(0) as u64;
+            let out = r.get::<_, i64>(5)?.max(0) as u64;
+            let is_est = r.get::<_, i32>(6)? != 0;
+
+            let row_tot = uncached_in
+                .saturating_add(cache_write)
+                .saturating_add(cache_read)
+                .saturating_add(out);
+            let cost = pricing.estimate_cost_usd(
+                model_name.as_deref(),
+                &agent,
+                uncached_in,
+                cache_write,
+                cache_read,
+                out,
+            );
+
+            totals.uncached_input_tokens =
+                totals.uncached_input_tokens.saturating_add(uncached_in);
+            totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(cache_write);
+            totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(cache_read);
+            totals.output_tokens = totals.output_tokens.saturating_add(out);
+            totals.total_tokens = totals.total_tokens.saturating_add(row_tot);
+            totals.estimated_cost_usd += cost;
+            totals.turn_count += 1;
+            if is_est {
+                totals.has_estimated = true;
+            }
+        }
+        let prompt_denom = totals
+            .uncached_input_tokens
+            .saturating_add(totals.cache_write_tokens)
+            .saturating_add(totals.cache_read_tokens);
+        totals.cache_hit_pct = if prompt_denom == 0 {
+            0.0
+        } else {
+            ((totals.cache_read_tokens as f64) / (prompt_denom as f64) * 100.0).clamp(0.0, 100.0)
+        };
+        Ok(totals)
     }
 
     pub fn update_user_note(

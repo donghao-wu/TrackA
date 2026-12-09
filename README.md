@@ -17,6 +17,14 @@ TrackA acts as your **passive external working memory and attention router**—w
 - **100% Local Deterministic Context Snapshots**: Extracts goal, step checklist progress, modified files, git branch, active blocker, elapsed wait time, and user quick-notes with zero external LLM cost and zero data leaving your machine.
 - **Focus-Aware Notifications & Deep-Link Jump**: Suppresses noisy popups when you are already viewing the target window, alerts on actionable state changes or stale wait timeouts, and jumps straight back to the host window on click.
 
+## What's New in v0.2.0
+
+- **Zero-Mouse Keyboard Flow & Batch Ping-Pong Instant Jump**: Customizable 3 global hotkeys (`Alt+Shift+A` toggle drawer, `Alt+Shift+J` batch urgent jump + Ping-Pong return to origin window, `Alt+Shift+P` tray-free pill recall) and full Raycast-grade drawer navigation (`j/k`, `1-9`, `Enter`, `Space`, `/`, `c`, `Ctrl+1..4`).
+- **Approval Command Risk Radar**: Quote- and subshell-aware lexical risk classifier (`Low / Medium / High`) with crimson alert morphing for destructive or remote-execution commands.
+- **Cross-Platform Exact Local Token Ledger & Context Bloat Alerts**: Normalized disjoint token & cache hit accounting across Claude Code, Antigravity, Codex CLI, and Gemini CLI (native + WSL2 30-day startup backfill), dedicated **Usage** analytics tab, and `120K / 160K ctx` bloat alerts with one-click handoff compression.
+- **On-Demand Live Git Diff & Safe IDE File Deep-Links**: 5s-cached `--numstat` + untracked file stats, 40-line secret-scrubbed inline unified diff preview, and allowlisted `cursor://`, `windsurf://`, `antigravity://`, and `vscode://` file deep-links (including WSL2 remote URIs).
+- **Optional 3-Source LLM Memory Anchors & Daily Engineering Digest**: Factory-off (`0` outbound traffic by default); supports Cloud BYOK (encrypted in Windows Credential Manager / macOS Keychain, zero plaintext on disk, SSRF-hardened), Local Ollama (`127.0.0.1` loopback), and Local CLI reuse (`TRACKA_INTERNAL=1` recursion guard), plus one-click Markdown Daily/Weekly Digest export.
+
 ## Tech Stack
 
 - **Desktop & Core Daemon**: Tauri v2 + Rust
@@ -49,6 +57,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1
 ## Documentation
 
 - [Feasibility & Technical Architecture](./docs/feasibility_and_architecture.md)
-- [Product Requirements Document (PRD v1.1)](./docs/PRD.md)
+- [Product Requirements Document (PRD v0.1)](./docs/PRD.md)
 - [PRD Adversarial Review (Red-Team Audit)](./docs/PRD_adversarial_review.md)
-- [Detailed Technical Construction Blueprint](./docs/technical_blueprint.md)
+- [Detailed Technical Construction Blueprint (v0.1)](./docs/technical_blueprint.md)
+- [Product Requirements Document (PRD v0.2)](./docs/PRD_v0.2.md)
+- [Detailed Technical Construction Blueprint (v0.2)](./docs/TECHNICAL_BLUEPRINT_v0.2.md)

@@ -18,6 +18,7 @@ pub struct ReconcileOutcome {
     pub changed_count: usize,
     pub nag_events: Vec<StaleNagEvent>,
     pub status_transitions: Vec<(SessionRecord, Option<SessionStatus>)>,
+    pub updated_sessions: Vec<SessionRecord>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -490,6 +491,7 @@ pub fn reconcile_active_sessions(
         if dirty {
             store.upsert_session(&rec)?;
             outcome.changed_count += 1;
+            outcome.updated_sessions.push(rec.clone());
             if rec.status != prev_status {
                 outcome
                     .status_transitions

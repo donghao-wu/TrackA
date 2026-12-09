@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
+use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracka_adapters::cleaner::{is_safe_local_file_path, read_git_branch, scrub_secrets};
@@ -179,6 +181,7 @@ pub fn validate_git_rel_path(raw_rel_path: &str, workspace_path: Option<&str>) -
             let prefix = format!("{ws_clean}/");
             if cfg!(windows) {
                 if norm.len() > prefix.len()
+                    && norm.is_char_boundary(prefix.len())
                     && norm[..prefix.len()].eq_ignore_ascii_case(&prefix)
                 {
                     norm = norm[prefix.len()..].to_string();
@@ -222,14 +225,83 @@ pub fn validate_git_rel_path(raw_rel_path: &str, workspace_path: Option<&str>) -
     Some(clean_segments.join("/"))
 }
 
-fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> (Command, u64) {
+/// Resolves `git` strictly from absolute PATH / standard system directories (excluding CWD
+/// to block Windows CWD binary planting CWE-426, BH2-03).
+pub fn resolve_safe_git_executable() -> Option<PathBuf> {
+    static GIT_EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    GIT_EXE
+        .get_or_init(|| {
+            let cwd_canon = env::current_dir()
+                .ok()
+                .and_then(|p| fs::canonicalize(p).ok());
+            let exe_name = if cfg!(windows) { "git.exe" } else { "git" };
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(path_var) = env::var_os("PATH") {
+                for dir in env::split_paths(&path_var) {
+                    if !dir.as_os_str().is_empty() && dir.is_absolute() {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            if cfg!(windows) {
+                dirs.push(PathBuf::from(r"C:\Program Files\Git\cmd"));
+                dirs.push(PathBuf::from(r"C:\Program Files\Git\bin"));
+            } else {
+                dirs.push(PathBuf::from("/opt/homebrew/bin"));
+                dirs.push(PathBuf::from("/usr/local/bin"));
+                dirs.push(PathBuf::from("/usr/bin"));
+            }
+
+            let native_env = EnvContext::current_native();
+            for dir in dirs {
+                if cfg!(windows) {
+                    if let (Some(ref cwd_c), Ok(dir_c)) = (&cwd_canon, fs::canonicalize(&dir)) {
+                        if cwd_c == &dir_c {
+                            continue;
+                        }
+                    }
+                }
+                let cand = dir.join(exe_name);
+                if cand.is_file() && is_safe_local_file_path(&cand, &native_env) {
+                    if let Ok(canon) = fs::canonicalize(&cand) {
+                        let clean = strip_windows_verbatim_prefix(&canon);
+                        if is_safe_local_file_path(&clean, &native_env) {
+                            return Some(clean);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+fn resolve_safe_wsl_executable() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let sys_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let wsl_bin = sys_root.join("System32").join("wsl.exe");
+        if wsl_bin.is_file() {
+            return Some(wsl_bin);
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> Result<(Command, u64), String> {
     // Hardened git flags:
+    // - Absolute resolved binary paths prevent Windows CWD binary planting (`git.exe` / `wsl.exe`)
     // - `--no-optional-locks` + `GIT_OPTIONAL_LOCKS=0`: never contend with agent's `.git/index.lock`
-    // - `-c core.fsmonitor=false -c diff.external= -c core.pager=cat`: prevent untrusted repo hooks/diff RCE
+    // - `-c core.fsmonitor=false -c diff.external= -c protocol.allow=never -c core.pager=cat`: prevent untrusted repo RCE
     // - `-c core.quotepath=false`: emit clean UTF-8 filenames instead of octal escapes
     match target {
         ResolvedGitTarget::Native { git_cwd, .. } => {
-            let mut cmd = Command::new("git");
+            let git_bin = resolve_safe_git_executable()
+                .ok_or_else(|| "未找到系统安全路径下的 Git 可执行文件".to_string())?;
+            let mut cmd = Command::new(git_bin);
             cmd.args([
                 "-c",
                 "core.fsmonitor=false",
@@ -239,6 +311,8 @@ fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> (Command,
                 "core.pager=cat",
                 "-c",
                 "diff.external=",
+                "-c",
+                "protocol.allow=never",
                 "-C",
             ])
             .arg(git_cwd)
@@ -254,10 +328,12 @@ fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> (Command,
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            (cmd, NATIVE_GIT_TIMEOUT_MS)
+            Ok((cmd, NATIVE_GIT_TIMEOUT_MS))
         }
         ResolvedGitTarget::Wsl { distro, linux_path } => {
-            let mut cmd = Command::new("wsl.exe");
+            let wsl_bin = resolve_safe_wsl_executable()
+                .ok_or_else(|| "未找到 Windows System32\\wsl.exe".to_string())?;
+            let mut cmd = Command::new(wsl_bin);
             cmd.args([
                 "-d",
                 distro,
@@ -271,6 +347,8 @@ fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> (Command,
                 "core.pager=cat",
                 "-c",
                 "diff.external=",
+                "-c",
+                "protocol.allow=never",
                 "-C",
                 linux_path,
                 "--no-optional-locks",
@@ -286,7 +364,7 @@ fn build_git_command(target: &ResolvedGitTarget, git_args: &[&str]) -> (Command,
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            (cmd, WSL_GIT_TIMEOUT_MS)
+            Ok((cmd, WSL_GIT_TIMEOUT_MS))
         }
     }
 }
@@ -441,7 +519,7 @@ pub fn collect_workspace_git_diff(
             "--no-textconv",
             "HEAD",
         ],
-    );
+    )?;
     match run_command_bounded(cmd_head, timeout_ms, MAX_NUMSTAT_STDOUT_BYTES) {
         Ok(res) if res.success => {
             is_git_repo = true;
@@ -451,7 +529,7 @@ pub fn collect_workspace_git_diff(
             // Possibly a brand-new repository without an initial commit (`HEAD` does not exist yet)
             // OR a non-git directory. Verify cleanly with `rev-parse --is-inside-work-tree`.
             let (cmd_check, t_check) =
-                build_git_command(&target, &["rev-parse", "--is-inside-work-tree"]);
+                build_git_command(&target, &["rev-parse", "--is-inside-work-tree"])?;
             if let Ok(check_res) = run_command_bounded(cmd_check, t_check, 1024) {
                 let inside = String::from_utf8_lossy(&check_res.stdout)
                     .trim()
@@ -469,7 +547,7 @@ pub fn collect_workspace_git_diff(
                             "--no-ext-diff",
                             "--no-textconv",
                         ],
-                    );
+                    )?;
                     if let Ok(r) = run_command_bounded(cmd_staged, t_s, MAX_NUMSTAT_STDOUT_BYTES) {
                         if r.success {
                             parse_numstat_into(&r.stdout, &mut file_map);
@@ -484,7 +562,7 @@ pub fn collect_workspace_git_diff(
                             "--no-ext-diff",
                             "--no-textconv",
                         ],
-                    );
+                    )?;
                     if let Ok(r) = run_command_bounded(cmd_unstaged, t_u, MAX_NUMSTAT_STDOUT_BYTES)
                     {
                         if r.success {
@@ -510,21 +588,23 @@ pub fn collect_workspace_git_diff(
     }
 
     // 2. Append untracked new files so brand-new agent-created files are immediately visible
+    let mut untracked_truncated = false;
     let (cmd_untracked, t_un) =
-        build_git_command(&target, &["ls-files", "--others", "--exclude-standard"]);
+        build_git_command(&target, &["ls-files", "--others", "--exclude-standard"])?;
     if let Ok(un_res) = run_command_bounded(cmd_untracked, t_un, MAX_NUMSTAT_STDOUT_BYTES) {
         if un_res.success {
             let mut counted = 0usize;
             let mut added_untracked = 0usize;
             for line in String::from_utf8_lossy(&un_res.stdout).lines() {
-                if added_untracked >= MAX_UNTRACKED_FILES_SCAN {
-                    break;
-                }
                 let Some(rel_path) = validate_git_rel_path(line, None) else {
                     continue;
                 };
                 if file_map.contains_key(&rel_path) {
                     continue;
+                }
+                if added_untracked >= MAX_UNTRACKED_FILES_SCAN {
+                    untracked_truncated = true;
+                    break;
                 }
                 let (ins, is_bin) = match &target {
                     ResolvedGitTarget::Native { canonical_root, .. }
@@ -553,13 +633,17 @@ pub fn collect_workspace_git_diff(
     let branch = match &target {
         ResolvedGitTarget::Native { git_cwd, .. } => read_git_branch(&git_cwd.to_string_lossy()),
         ResolvedGitTarget::Wsl { .. } => {
-            let (cmd_br, t_br) =
-                build_git_command(&target, &["rev-parse", "--abbrev-ref", "HEAD"]);
-            run_command_bounded(cmd_br, t_br, 512)
-                .ok()
-                .filter(|r| r.success)
-                .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-                .filter(|s| !s.is_empty() && s != "HEAD")
+            if let Ok((cmd_br, t_br)) =
+                build_git_command(&target, &["rev-parse", "--abbrev-ref", "HEAD"])
+            {
+                run_command_bounded(cmd_br, t_br, 512)
+                    .ok()
+                    .filter(|r| r.success)
+                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "HEAD")
+            } else {
+                None
+            }
         }
     };
 
@@ -578,10 +662,11 @@ pub fn collect_workspace_git_diff(
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
 
-    let truncated = files.len() > MAX_DIFF_FILES;
-    if truncated {
+    let over_max = files.len() > MAX_DIFF_FILES;
+    if over_max {
         files.truncate(MAX_DIFF_FILES);
     }
+    let truncated = over_max || untracked_truncated;
 
     Ok(GitDiffSnapshot {
         is_git_repo: true,
@@ -707,11 +792,11 @@ pub fn collect_file_diff_preview(
             "--",
             &rel_path,
         ],
-    );
+    )?;
     let mut raw_text = match run_command_bounded(cmd_head, t_head, MAX_PREVIEW_STDOUT_BYTES)? {
         res if res.success => String::from_utf8_lossy(&res.stdout).into_owned(),
         _ => {
-            // Repo without HEAD yet -> try staged first, then unstaged
+            // Repo without HEAD yet -> combine BOTH staged (`--cached`) and unstaged working-tree diffs (BH2-08)
             let mut combined = String::new();
             let (cmd_cached, t_c) = build_git_command(
                 &target,
@@ -725,28 +810,32 @@ pub fn collect_file_diff_preview(
                     "--",
                     &rel_path,
                 ],
-            );
+            )?;
             if let Ok(r) = run_command_bounded(cmd_cached, t_c, MAX_PREVIEW_STDOUT_BYTES) {
                 if r.success {
                     combined.push_str(&String::from_utf8_lossy(&r.stdout));
                 }
             }
-            if combined.trim().is_empty() {
-                let (cmd_wt, t_w) = build_git_command(
-                    &target,
-                    &[
-                        "diff",
-                        "-U2",
-                        "--no-renames",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        &rel_path,
-                    ],
-                );
-                if let Ok(r) = run_command_bounded(cmd_wt, t_w, MAX_PREVIEW_STDOUT_BYTES) {
-                    if r.success {
-                        combined.push_str(&String::from_utf8_lossy(&r.stdout));
+            let (cmd_wt, t_w) = build_git_command(
+                &target,
+                &[
+                    "diff",
+                    "-U2",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    &rel_path,
+                ],
+            )?;
+            if let Ok(r) = run_command_bounded(cmd_wt, t_w, MAX_PREVIEW_STDOUT_BYTES) {
+                if r.success {
+                    let wt_text = String::from_utf8_lossy(&r.stdout);
+                    if !wt_text.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&wt_text);
                     }
                 }
             }
@@ -765,7 +854,7 @@ pub fn collect_file_diff_preview(
                 }
             }
             ResolvedGitTarget::Wsl { .. } => {
-                let (cmd_no_idx, t_ni) = build_git_command(
+                if let Ok((cmd_no_idx, t_ni)) = build_git_command(
                     &target,
                     &[
                         "diff",
@@ -777,10 +866,11 @@ pub fn collect_file_diff_preview(
                         "/dev/null",
                         &rel_path,
                     ],
-                );
-                // `git diff --no-index` returns exit code 1 when files differ, which is expected
-                if let Ok(r) = run_command_bounded(cmd_no_idx, t_ni, MAX_PREVIEW_STDOUT_BYTES) {
-                    raw_text = String::from_utf8_lossy(&r.stdout).into_owned();
+                ) {
+                    // `git diff --no-index` returns exit code 1 when files differ, which is expected
+                    if let Ok(r) = run_command_bounded(cmd_no_idx, t_ni, MAX_PREVIEW_STDOUT_BYTES) {
+                        raw_text = String::from_utf8_lossy(&r.stdout).into_owned();
+                    }
                 }
             }
         }

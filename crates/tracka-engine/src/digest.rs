@@ -2,7 +2,7 @@ use crate::engine::AppSettings;
 use crate::llm::{invoke_llm_completion, MAX_SAMPLING_CONTEXT_BYTES};
 use crate::storage::SessionStore;
 use crate::telemetry::{format_local_mm_dd, local_day_start_epoch_ms, PricingCatalog};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tracka_adapters::cleaner::scrub_secrets;
 use tracka_platform::CredentialVault;
 use tracka_protocol::{SessionRecord, SessionStatus};
@@ -45,13 +45,14 @@ pub fn build_daily_digest(
     tz_offset_ms: i64,
 ) -> Result<String, String> {
     let today_start = local_day_start_epoch_ms(now_ms, tz_offset_ms);
-    let (start_ms, end_ms, title_label, usage_days) = match range.trim().to_ascii_lowercase().as_str()
-    {
+    let (start_ms, end_ms, title_label) = match range.trim().to_ascii_lowercase().as_str() {
         "yesterday" => (
             today_start - DAY_MS,
             today_start,
-            format!("昨日 AI 研发复盘日报 ({})", format_local_mm_dd(today_start - DAY_MS, tz_offset_ms)),
-            2u32,
+            format!(
+                "昨日 AI 研发复盘日报 ({})",
+                format_local_mm_dd(today_start - DAY_MS, tz_offset_ms)
+            ),
         ),
         "7d" | "week" => (
             today_start - 6 * DAY_MS,
@@ -61,13 +62,23 @@ pub fn build_daily_digest(
                 format_local_mm_dd(today_start - 6 * DAY_MS, tz_offset_ms),
                 format_local_mm_dd(today_start, tz_offset_ms)
             ),
-            7u32,
+        ),
+        "30d" | "month" => (
+            today_start - 29 * DAY_MS,
+            now_ms + 1,
+            format!(
+                "近 30 天 AI 研发复盘月报 ({} ~ {})",
+                format_local_mm_dd(today_start - 29 * DAY_MS, tz_offset_ms),
+                format_local_mm_dd(today_start, tz_offset_ms)
+            ),
         ),
         _ => (
             today_start,
             now_ms + 1,
-            format!("今日 AI 研发复盘日报 ({})", format_local_mm_dd(today_start, tz_offset_ms)),
-            1u32,
+            format!(
+                "今日 AI 研发复盘日报 ({})",
+                format_local_mm_dd(today_start, tz_offset_ms)
+            ),
         ),
     };
 
@@ -75,42 +86,69 @@ pub fn build_daily_digest(
         .list_sessions_in_time_range(start_ms, end_ms)
         .map_err(|e| e.to_string())?;
 
-    let usage_report = store
-        .query_usage_report(usage_days, now_ms, tz_offset_ms, pricing)
+    let range_totals = store
+        .query_usage_totals_in_range(start_ms, end_ms, pricing)
         .unwrap_or_default();
+    let total_tokens = range_totals.total_tokens;
+    let cache_hit_pct = range_totals.cache_hit_pct;
+    let est_cost_usd = range_totals.estimated_cost_usd;
+    let turn_count = range_totals.turn_count;
 
-    // For `"yesterday"`, isolate the exact yesterday bucket from the 2-day trend
-    let (total_tokens, cache_hit_pct, est_cost_usd, turn_count) =
-        if range.trim().eq_ignore_ascii_case("yesterday") {
-            if let Some(bucket) = usage_report.daily_trend.first() {
-                let prompt_sum = bucket
-                    .uncached_input_tokens
-                    .saturating_add(bucket.cache_read_tokens);
-                let hit = if prompt_sum > 0 {
-                    (bucket.cache_read_tokens as f64 / prompt_sum as f64) * 100.0
-                } else {
-                    0.0
-                };
-                (bucket.total_tokens, hit, bucket.estimated_cost_usd, 0u64)
-            } else {
-                (0, 0.0, 0.0, 0)
-            }
-        } else {
-            (
-                usage_report.totals.total_tokens,
-                usage_report.totals.cache_hit_pct,
-                usage_report.totals.estimated_cost_usd,
-                usage_report.totals.turn_count,
-            )
-        };
-
-    // Group sessions cleanly by project name
-    let mut by_project: BTreeMap<String, Vec<&SessionRecord>> = BTreeMap::new();
+    // Group sessions by normalized workspace_path (when present) and disambiguate colliding basenames (BH2-06 / AUD-10)
+    struct ProjectGroup<'a> {
+        base_name: String,
+        workspace_path: Option<String>,
+        items: Vec<&'a SessionRecord>,
+    }
+    let mut raw_groups: BTreeMap<String, ProjectGroup<'_>> = BTreeMap::new();
     for s in &sessions {
+        let key = match s.workspace_path.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(wp) => format!(
+                "ws:{}",
+                wp.replace('\\', "/").trim_end_matches('/').to_lowercase()
+            ),
+            None => format!("proj:{}", s.project_name.trim().to_lowercase()),
+        };
+        let entry = raw_groups.entry(key).or_insert_with(|| ProjectGroup {
+            base_name: s.project_name.clone(),
+            workspace_path: s.workspace_path.clone(),
+            items: Vec::new(),
+        });
+        entry.items.push(s);
+    }
+
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for grp in raw_groups.values() {
+        *name_counts
+            .entry(grp.base_name.to_lowercase())
+            .or_insert(0) += 1;
+    }
+
+    let mut by_project: BTreeMap<String, Vec<&SessionRecord>> = BTreeMap::new();
+    for grp in raw_groups.into_values() {
+        let mut display_name = grp.base_name.clone();
+        if name_counts
+            .get(&grp.base_name.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            if let Some(ref wp) = grp.workspace_path {
+                let norm = wp.replace('\\', "/");
+                let parts: Vec<&str> = norm
+                    .trim_end_matches('/')
+                    .split('/')
+                    .filter(|seg| !seg.is_empty())
+                    .collect();
+                if parts.len() >= 2 {
+                    display_name = format!("{} ({})", grp.base_name, parts[parts.len() - 2]);
+                }
+            }
+        }
         by_project
-            .entry(s.project_name.clone())
+            .entry(display_name)
             .or_default()
-            .push(s);
+            .extend(grp.items);
     }
 
     let mut md = String::with_capacity(2048);

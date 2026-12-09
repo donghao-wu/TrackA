@@ -10,9 +10,17 @@ use tracka_protocol::{
 };
 
 fn build_cursor_deep_link(workspace_path: &str) -> String {
-    let mut encoded = String::with_capacity(workspace_path.len() + 24);
+    let normalized = workspace_path
+        .trim()
+        .replace('\\', "/");
+    let clean = normalized
+        .strip_prefix("//?/")
+        .unwrap_or(&normalized)
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    let mut encoded = String::with_capacity(clean.len() + 24);
     encoded.push_str("cursor://file/");
-    for b in workspace_path.bytes() {
+    for b in clean.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
                 encoded.push(b as char);

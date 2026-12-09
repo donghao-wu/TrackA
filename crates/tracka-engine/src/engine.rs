@@ -8,7 +8,7 @@ use crate::handoff::export_session_handoff_markdown;
 use crate::ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 use crate::llm::{
     build_session_sampling_context, generate_memory_anchor, generate_smart_handoff_prompt,
-    should_auto_summarize_status, test_llm_connection,
+    is_forbidden_cloud_ip, parse_http_url, should_auto_summarize_status, test_llm_connection,
 };
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
 use crate::telemetry::{
@@ -320,6 +320,48 @@ impl AppSettings {
         };
         self.llm_base_url = self.llm_base_url.trim().chars().take(512).collect();
         self.llm_model = self.llm_model.trim().chars().take(128).collect();
+    }
+
+    /// Validates optional LLM URL configuration immediately when saving settings (BH2-07).
+    pub fn validate_llm_settings(&self) -> Result<(), String> {
+        let url_trimmed = self.llm_base_url.trim();
+        if url_trimmed.is_empty() {
+            return Ok(());
+        }
+        match self.llm_mode.as_str() {
+            "cloud_api" => {
+                let parsed = parse_http_url(url_trimmed)?;
+                if parsed.scheme != "https" {
+                    return Err("云端 API 模式强制要求 https:// 地址".to_string());
+                }
+                let host_lower = parsed.host.to_ascii_lowercase();
+                if host_lower == "localhost"
+                    || host_lower.ends_with(".localhost")
+                    || host_lower.ends_with(".local")
+                    || host_lower.ends_with(".internal")
+                {
+                    return Err("云端 API 模式禁止填写 localhost 或内网域名".to_string());
+                }
+                if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>() {
+                    if is_forbidden_cloud_ip(ip) {
+                        return Err("云端 API 模式禁止填写私有、回环或元数据 IP 地址".to_string());
+                    }
+                }
+                Ok(())
+            }
+            "local_ollama" => {
+                let parsed = parse_http_url(url_trimmed)?;
+                let host_lower = parsed.host.to_ascii_lowercase();
+                if host_lower != "127.0.0.1" && host_lower != "localhost" && host_lower != "::1" {
+                    return Err(
+                        "本地 Ollama 模式仅允许填写 127.0.0.1 / localhost / [::1] 回环地址"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Strict hotkey validation & canonicalization used on `update_settings` (returns human-readable error on invalid/duplicate bindings).
@@ -809,6 +851,9 @@ impl CoreShared {
                         previous_status,
                     } => {
                         any_changed = true;
+                        // Enqueue on every update to a summarizable session (deduplicated O(1) via `source_hash`!)
+                        // so muted sessions and delayed post-transition conclusions are never missed (BH2-07).
+                        self.enqueue_auto_summarize(&session);
                         if status_changed && is_notifiable_session(&session) {
                             transitions.push(StatusTransitionEvent {
                                 session,
@@ -832,9 +877,6 @@ impl CoreShared {
             self.notify_listeners();
         }
         if !transitions.is_empty() {
-            for tr in &transitions {
-                self.enqueue_auto_summarize(&tr.session);
-            }
             let cbs: Vec<StatusTransitionCallback> = self
                 .transition_listeners
                 .lock()
@@ -861,12 +903,12 @@ impl CoreShared {
             )?
         };
         if outcome.changed_count > 0 {
+            for s in &outcome.updated_sessions {
+                self.enqueue_auto_summarize(s);
+            }
             self.notify_listeners();
         }
         if !outcome.status_transitions.is_empty() {
-            for (s, _) in &outcome.status_transitions {
-                self.enqueue_auto_summarize(s);
-            }
             let notifiable: Vec<StatusTransitionEvent> = outcome
                 .status_transitions
                 .iter()
@@ -1113,6 +1155,9 @@ impl TrackaEngine {
             .store
             .update_user_note(session_id, note)
             .map_err(|e| e.to_string())?;
+        if let Ok(Some(fresh)) = self.core.store.get_session(session_id) {
+            self.core.enqueue_auto_summarize(&fresh);
+        }
         self.core.notify_listeners();
         Ok(())
     }
@@ -1153,6 +1198,7 @@ impl TrackaEngine {
         let mut clean = settings.clone();
         clean.sanitize_appearance();
         clean.validate_and_normalize_hotkeys()?;
+        clean.validate_llm_settings()?;
         let raw = serde_json::to_string(&clean).map_err(|e| e.to_string())?;
         self.core
             .store

@@ -209,6 +209,15 @@ export function SessionCard({
   };
 
   useEffect(() => {
+    setGitDiff(null);
+    setLocalAnchor(null);
+    setShowAllGitFiles(false);
+    setActiveDiffFile(null);
+    setDiffPreviewText(null);
+    setDiffPreviewLoading(false);
+  }, [session.session_id, session.workspace_path]);
+
+  useEffect(() => {
     if (!effectiveOpen || !session.workspace_path) return;
     void loadGitDiff(false);
   }, [effectiveOpen, session.session_id, session.workspace_path, session.last_heartbeat_at_ms]);

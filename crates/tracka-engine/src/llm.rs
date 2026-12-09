@@ -41,16 +41,16 @@ pub struct ParsedHttpUrl {
 }
 
 /// Parses an HTTP/HTTPS URL strictly without pulling an external URL crate,
-/// rejecting embedded credentials (`user:pass@`), fragments, whitespace, and control chars.
+/// rejecting embedded credentials (`user:pass@`), backslashes (`\`), fragments, whitespace, and control chars.
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 1024
         || trimmed
             .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'#')
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'#' || b == b'\\')
     {
-        return Err("无效的接口 URL（包含非法字符或为空）".to_string());
+        return Err("无效的接口 URL（包含非法字符、反斜杠或为空）".to_string());
     }
 
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -63,8 +63,8 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
 
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err("接口 URL 不得包含认证凭据或空主机名".to_string());
+    if authority.is_empty() || authority.contains('@') || authority.contains('%') {
+        return Err("接口 URL 主机部分不得包含认证凭据、百分号编码或空主机名".to_string());
     }
 
     let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
@@ -137,11 +137,40 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || o[0] >= 240
 }
 
+fn extract_embedded_ipv4(segs: &[u16; 8]) -> Option<Ipv4Addr> {
+    let from_words = |hi: u16, lo: u16| -> Ipv4Addr {
+        Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    // IPv4-mapped `::ffff:a.b.c.d`, SIIT `::ffff:0:a.b.c.d`, or IPv4-compatible `::a.b.c.d`
+    if segs[0..4] == [0, 0, 0, 0]
+        && ((segs[4] == 0 && segs[5] == 0xffff)
+            || (segs[4] == 0xffff && segs[5] == 0)
+            || (segs[4] == 0 && segs[5] == 0 && (segs[6] != 0 || segs[7] > 1)))
+    {
+        return Some(from_words(segs[6], segs[7]));
+    }
+    // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && ((segs[2..6] == [0, 0, 0, 0]) || segs[2] == 0x0001)
+    {
+        return Some(from_words(segs[6], segs[7]));
+    }
+    // 6to4 `2002::/16` embeds IPv4 in `segs[1..3]`
+    if segs[0] == 0x2002 {
+        return Some(from_words(segs[1], segs[2]));
+    }
+    None
+}
+
 fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return is_forbidden_ipv4(mapped);
     }
     let segs = v6.segments();
+    if let Some(embedded_v4) = extract_embedded_ipv4(&segs) {
+        return is_forbidden_ipv4(embedded_v4);
+    }
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
@@ -151,6 +180,8 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         || (segs[0] & 0xffc0) == 0xfe80
         // Site-local deprecated fec0::/10
         || (segs[0] & 0xffc0) == 0xfec0
+        // Documentation 2001:db8::/32 & Teredo 2001:0000::/32
+        || (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000))
 }
 
 /// Validates URL scheme + DNS resolution against SSRF & DNS Rebinding attacks,
@@ -317,10 +348,21 @@ fn resolve_cli_executable(tool: &str) -> Result<PathBuf, String> {
         vec![tool_norm.clone()]
     };
 
+    let cwd_canon = env::current_dir()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             if dir.as_os_str().is_empty() || !dir.is_absolute() {
                 continue;
+            }
+            if cfg!(windows) {
+                if let (Some(ref cwd_c), Ok(dir_c)) = (&cwd_canon, std::fs::canonicalize(&dir)) {
+                    if cwd_c == &dir_c {
+                        continue;
+                    }
+                }
             }
             for name in &names {
                 candidates.push(dir.join(name));
@@ -369,9 +411,18 @@ fn strip_windows_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn ensure_llm_sandbox_dir() -> PathBuf {
+    let base = tracka_protocol::tracka_data_dir()
+        .unwrap_or_else(env::temp_dir)
+        .join("llm_sandbox");
+    let _ = std::fs::create_dir_all(&base);
+    base
+}
+
 fn invoke_local_cli(tool: &str, full_prompt: &str) -> Result<String, String> {
     let exe = resolve_cli_executable(tool)?;
     let tool_norm = tool.trim().to_ascii_lowercase();
+    let sandbox_dir = ensure_llm_sandbox_dir();
 
     let mut cmd = if cfg!(windows)
         && exe
@@ -380,7 +431,11 @@ fn invoke_local_cli(tool: &str, full_prompt: &str) -> Result<String, String> {
             .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
             .unwrap_or(false)
     {
-        let mut c = Command::new("cmd.exe");
+        let sys_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd_exe = sys_root.join("System32").join("cmd.exe");
+        let mut c = Command::new(cmd_exe);
         c.arg("/C").arg(&exe);
         if tool_norm == "claude" {
             c.args(["-p", "--output-format", "text"]);
@@ -398,8 +453,11 @@ fn invoke_local_cli(tool: &str, full_prompt: &str) -> Result<String, String> {
         c
     };
 
-    // Critical recursion guard: child hooks see `TRACKA_INTERNAL=1` and short-circuit with zero side effects!
-    cmd.env("TRACKA_INTERNAL", "1")
+    // Critical recursion & sandbox isolation (BH2-03):
+    // - `current_dir(&sandbox_dir)`: isolated empty folder so CLI never loads untrusted repo `.claude/` or `.mcp.json`
+    // - `TRACKA_INTERNAL=1`: child hooks short-circuit with zero side effects!
+    cmd.current_dir(&sandbox_dir)
+        .env("TRACKA_INTERNAL", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -531,12 +589,19 @@ pub fn invoke_llm_completion(
         settings.llm_model.trim().to_string()
     };
 
-    let api_key = vault
-        .get_api_key(LLM_API_KEY_SLOT)
-        .map_err(|e| e.to_string())?;
-    if endpoint_mode == EndpointMode::CloudHttps && api_key.as_deref().unwrap_or("").is_empty() {
-        return Err("云端 API 模式尚未配置 API Key（请先存入系统凭据库）".to_string());
-    }
+    // Strictly isolate OS Credential Vault reads to CloudHttps ONLY (BH2-01):
+    // NEVER read or attach cloud API keys over plaintext HTTP `local_ollama`!
+    let api_key = if endpoint_mode == EndpointMode::CloudHttps {
+        let key = vault
+            .get_api_key(LLM_API_KEY_SLOT)
+            .map_err(|e| e.to_string())?;
+        if key.as_deref().unwrap_or("").trim().is_empty() {
+            return Err("云端 API 模式尚未配置 API Key（请先存入系统凭据库）".to_string());
+        }
+        key
+    } else {
+        None
+    };
 
     let label = if mode == "local_ollama" {
         format!("Ollama:{model}")

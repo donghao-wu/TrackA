@@ -754,6 +754,9 @@ pub fn scan_recent_local_transcripts(
             continue;
         };
         let file_key = item.path.to_string_lossy().replace('\\', "/");
+        if file_key.to_ascii_lowercase().contains("llm_sandbox") {
+            continue;
+        }
 
         let cursor_opt = store.get_scan_cursor(&file_key).ok().flatten();
         if let Some(ref cur) = cursor_opt {
@@ -804,6 +807,18 @@ pub fn scan_recent_local_transcripts(
                     .as_ref()
                     .and_then(|s| s.workspace_path.clone())
                     .or_else(|| detected_wp.clone());
+                if workspace_path
+                    .as_deref()
+                    .map(|w| w.to_ascii_lowercase().contains("llm_sandbox"))
+                    .unwrap_or(false)
+                {
+                    cur_offset = delta.new_offset;
+                    if !item.append_only || delta.new_offset >= item.size_bytes {
+                        cur_offset = item.size_bytes;
+                        break;
+                    }
+                    continue;
+                }
                 let project_name = known_session
                     .as_ref()
                     .map(|s| s.project_name.clone())
