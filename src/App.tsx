@@ -34,6 +34,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   pill_y: null,
   theme: DEFAULT_THEME,
   font_preset: DEFAULT_FONT_PRESET,
+  auto_wake_on_hook: true,
 };
 
 export default function App() {

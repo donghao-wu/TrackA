@@ -3,14 +3,15 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use tracka_protocol::{
-    hook_stdout_contract, is_valid_identifier, now_epoch_ms, read_runtime, AgentKind, EnvContext,
-    RawHookEnvelope, INGEST_EVENTS_PATH,
+    enqueue_spool_envelope_in, hook_stdout_contract, is_safe_desktop_executable_path,
+    is_valid_identifier, now_epoch_ms, read_launcher_config_from, read_runtime, tracka_data_dir,
+    try_acquire_wake_slot_in, AgentKind, EnvContext, RawHookEnvelope, INGEST_EVENTS_PATH,
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
@@ -18,6 +19,7 @@ const STDIN_READ_TIMEOUT_MS: u64 = 15;
 const CONNECT_TIMEOUT_MS: u64 = 8;
 const WRITE_TIMEOUT_MS: u64 = 8;
 const READ_TIMEOUT_MS: u64 = 8;
+const AUTO_WAKE_LOCK_WINDOW_MS: i64 = 4_000;
 
 struct CliArgs {
     agent: AgentKind,
@@ -521,19 +523,19 @@ fn spawn_chained_command(
     let _ = cmd.spawn();
 }
 
-fn best_effort_send(envelope: &RawHookEnvelope) {
+fn best_effort_send(envelope: &RawHookEnvelope) -> bool {
     let Ok(runtime) = read_runtime() else {
-        return;
+        return false;
     };
     let Ok(body) = serde_json::to_vec(envelope) else {
-        return;
+        return false;
     };
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), runtime.port);
     let Ok(mut stream) =
         TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS))
     else {
-        return;
+        return false;
     };
 
     let _ = stream.set_nodelay(true);
@@ -555,9 +557,57 @@ fn best_effort_send(envelope: &RawHookEnvelope) {
     if stream.write_all(&packet).is_ok() {
         let _ = stream.flush();
         let _ = stream.shutdown(Shutdown::Write);
-        let mut ack = [0u8; 32];
-        let _ = stream.read(&mut ack);
+        let mut ack = [0u8; 64];
+        if let Ok(n) = stream.read(&mut ack) {
+            if n > 0 {
+                let head = String::from_utf8_lossy(&ack[..n]);
+                return head.contains(" 200 ") || head.contains(" 202 ");
+            }
+        }
     }
+    false
+}
+
+/// When TrackA Desktop is not running, buffers the envelope into `~/.tracka/spool/` and
+/// spawns `TrackA.exe --woken-by-hook` detached in the background (if auto-wake is enabled
+/// and outside any manual-quit cooldown), with stampede protection via `wake.lock`.
+fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
+    let Some(data_dir) = tracka_data_dir() else {
+        return;
+    };
+    let Ok(cfg) = read_launcher_config_from(&data_dir) else {
+        return;
+    };
+    let now_ms = now_epoch_ms();
+    if !cfg.auto_wake || now_ms < cfg.quit_cooldown_until_ms {
+        return;
+    }
+
+    let exe_path = Path::new(&cfg.desktop_exe);
+    if !is_safe_desktop_executable_path(exe_path) {
+        return;
+    }
+
+    // Always spool the envelope before waking so even the very first prompt/approval is captured
+    let _ = enqueue_spool_envelope_in(&data_dir, envelope);
+
+    if !try_acquire_wake_slot_in(&data_dir, now_ms, AUTO_WAKE_LOCK_WINDOW_MS) {
+        return;
+    }
+
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("--woken-by-hook")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _ = cmd.spawn();
 }
 
 fn emit_contract_stdout(contract: &[u8]) {
@@ -621,7 +671,9 @@ fn main() -> ExitCode {
             stdin_json,
         };
 
-        best_effort_send(&envelope);
+        if !best_effort_send(&envelope) {
+            try_spool_and_auto_wake(&envelope);
+        }
         if let Some(ref chain) = cli.chain_file {
             spawn_chained_command(chain, &envelope.environment, cli.payload_arg.as_deref());
         }

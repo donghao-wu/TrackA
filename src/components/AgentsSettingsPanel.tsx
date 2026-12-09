@@ -74,6 +74,7 @@ export function AgentsSettingsPanel({
   const [backups, setBackups] = useState<HookBackupRecord[]>([]);
   const [presets, setPresets] = useState<CommunityPresetStatus[]>([]);
   const [adaptersDir, setAdaptersDir] = useState<string>("");
+  const [autostart, setAutostart] = useState<boolean>(false);
   const [busyRow, setBusyRow] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -82,16 +83,18 @@ export function AgentsSettingsPanel({
 
   const refresh = async () => {
     try {
-      const [detected, bks, prs, dirPath] = await Promise.all([
+      const [detected, bks, prs, dirPath, autoOn] = await Promise.all([
         invoke<DetectReport[]>("cmd_detect_agents"),
         invoke<HookBackupRecord[]>("cmd_list_hook_backups"),
         invoke<CommunityPresetStatus[]>("cmd_list_community_presets"),
         invoke<string>("cmd_get_custom_adapters_dir"),
+        invoke<boolean>("cmd_get_autostart").catch(() => false),
       ]);
       setAgents(detected);
       setBackups(bks);
       setPresets(prs);
       setAdaptersDir(dirPath);
+      setAutostart(Boolean(autoOn));
     } catch (err) {
       setNotice(`扫描失败: ${String(err)}`);
     }
@@ -139,6 +142,19 @@ export function AgentsSettingsPanel({
       onSettingsChange(saved);
     } catch (err) {
       setNotice(`保存设置失败: ${String(err)}`);
+    }
+  };
+
+  const handleToggleAutostart = async (next: boolean) => {
+    setAutostart(next);
+    try {
+      const saved = await invoke<boolean>("cmd_set_autostart", {
+        enabled: next,
+      });
+      setAutostart(saved);
+    } catch (err) {
+      setAutostart(!next);
+      setNotice(`开机自启设置失败: ${String(err)}`);
     }
   };
 
@@ -468,8 +484,34 @@ export function AgentsSettingsPanel({
           className="mb-1 text-[11px] font-medium tracking-wide"
           style={{ color: "var(--ink-3)" }}
         >
-          偏好设置
+          启动与偏好
         </h2>
+
+        <div
+          className="flex items-center justify-between py-2"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+          title="随系统登录静默进托盘，无活跃 AI 会话时不露胶囊"
+        >
+          <span style={{ color: "var(--ink)" }}>开机静默自启</span>
+          <ToggleSwitch
+            checked={autostart}
+            onChange={(v) => void handleToggleAutostart(v)}
+            label="开机静默自启"
+          />
+        </div>
+
+        <div
+          className="flex items-center justify-between py-2"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+          title="未运行时由 Claude / Cursor / Antigravity 等自动拉起并补吃首条事件"
+        >
+          <span style={{ color: "var(--ink)" }}>Agent 唤醒自启</span>
+          <ToggleSwitch
+            checked={settings.auto_wake_on_hook}
+            onChange={(v) => void updateSetting({ auto_wake_on_hook: v })}
+            label="Agent 唤醒自启"
+          />
+        </div>
 
         <div
           className="flex items-center justify-between py-2"

@@ -88,6 +88,7 @@ export interface AppSettings {
   pill_y: number | null;
   theme: string;
   font_preset: string;
+  auto_wake_on_hook: boolean;
 }
 
 export interface DetectReport {

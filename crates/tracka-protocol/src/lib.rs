@@ -356,6 +356,23 @@ pub struct RuntimeDiscovery {
     pub started_at_ms: i64,
 }
 
+fn default_true_proto() -> bool {
+    true
+}
+
+/// On-demand desktop auto-wake configuration persisted at `~/.tracka/launcher.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LauncherConfig {
+    pub desktop_exe: String,
+    #[serde(default = "default_true_proto")]
+    pub auto_wake: bool,
+    #[serde(default)]
+    pub quit_cooldown_until_ms: i64,
+}
+
+pub const MAX_SPOOL_FILES: usize = 32;
+pub const MAX_SPOOL_FILE_BYTES: u64 = 512 * 1024;
+
 /// Returns whether a given `(agent, event)` pair is safe to mount in read-only observer mode.
 pub fn is_event_safe_to_mount(agent: &AgentKind, raw_event: &str) -> bool {
     let ev = raw_event.trim();
@@ -528,6 +545,245 @@ pub fn read_runtime() -> io::Result<RuntimeDiscovery> {
     read_runtime_from(&dir)
 }
 
+pub fn launcher_file_path_in(base_dir: &Path) -> PathBuf {
+    base_dir.join("launcher.json")
+}
+
+pub fn spool_dir_in(base_dir: &Path) -> PathBuf {
+    base_dir.join("spool")
+}
+
+pub fn wake_lock_path_in(base_dir: &Path) -> PathBuf {
+    base_dir.join("wake.lock")
+}
+
+/// Validates that `path` points to an existing local TrackA desktop executable
+/// (`TrackA` / `tracka-desktop`), blocking relative paths, SMB/UNC coercion, and arbitrary binaries.
+pub fn is_safe_desktop_executable_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let raw = path.to_string_lossy();
+    let lower = raw.to_ascii_lowercase();
+    // Block SMB/UNC paths (`\\server\share` or `\\?\UNC\...` or `//server/...`), while permitting `\\?\C:\...`
+    if lower.starts_with("\\\\?\\unc\\")
+        || lower.starts_with("//")
+        || (lower.starts_with("\\\\") && !lower.starts_with("\\\\?\\"))
+    {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !ext_ok {
+            return false;
+        }
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "tracka" | "tracka-desktop"
+    )
+}
+
+fn write_json_atomic_private(base_dir: &Path, final_path: &Path, payload: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(base_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(base_dir, fs::Permissions::from_mode(0o700));
+    }
+    let fname = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let tmp_path = base_dir.join(format!(
+        ".{}.{}.{}.tmp",
+        fname,
+        std::process::id(),
+        now_epoch_ms()
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, payload)?;
+    }
+
+    let res = atomic_replace_file(&tmp_path, final_path);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub fn write_launcher_config_in(base_dir: &Path, cfg: &LauncherConfig) -> io::Result<PathBuf> {
+    let final_path = launcher_file_path_in(base_dir);
+    let payload =
+        serde_json::to_vec_pretty(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_json_atomic_private(base_dir, &final_path, &payload)?;
+    Ok(final_path)
+}
+
+pub fn read_launcher_config_from(base_dir: &Path) -> io::Result<LauncherConfig> {
+    let bytes = fs::read(launcher_file_path_in(base_dir))?;
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Atomically acquires a short-lived wake slot (`wake.lock`) so concurrent hooks firing within
+/// `window_ms` while TrackA Desktop is booting only spawn ONE desktop process (zero stampede).
+pub fn try_acquire_wake_slot_in(base_dir: &Path, now_ms: i64, window_ms: i64) -> bool {
+    let _ = fs::create_dir_all(base_dir);
+    let lock_path = wake_lock_path_in(base_dir);
+
+    let try_create = || -> bool {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&lock_path) {
+            let _ = f.write_all(now_ms.to_string().as_bytes());
+            true
+        } else {
+            false
+        }
+    };
+
+    if try_create() {
+        return true;
+    }
+
+    // Check whether existing lock has expired
+    let expired = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|ts| now_ms.saturating_sub(ts) >= window_ms || ts > now_ms + window_ms)
+        .unwrap_or(true);
+
+    if expired {
+        let _ = fs::remove_file(&lock_path);
+        return try_create();
+    }
+    false
+}
+
+pub fn clear_wake_slot_in(base_dir: &Path) {
+    let _ = fs::remove_file(wake_lock_path_in(base_dir));
+}
+
+/// Enqueues a single missed `RawHookEnvelope` into `<base_dir>/spool/` while TrackA Desktop
+/// is waking up, bounded strictly to `MAX_SPOOL_FILES` and `MAX_SPOOL_FILE_BYTES`.
+pub fn enqueue_spool_envelope_in(
+    base_dir: &Path,
+    envelope: &RawHookEnvelope,
+) -> io::Result<Option<PathBuf>> {
+    let payload =
+        serde_json::to_vec(envelope).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if payload.len() as u64 > MAX_SPOOL_FILE_BYTES {
+        return Ok(None);
+    }
+
+    let spool_dir = spool_dir_in(base_dir);
+    fs::create_dir_all(&spool_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&spool_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut existing: Vec<PathBuf> = fs::read_dir(&spool_dir)?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    existing.sort();
+
+    while existing.len() >= MAX_SPOOL_FILES {
+        let oldest = existing.remove(0);
+        let _ = fs::remove_file(oldest);
+    }
+
+    let ts = envelope.captured_at_ms.max(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let file_name = format!(
+        "{:015}-{:08}-{:09}.json",
+        ts, envelope.client_pid, nanos
+    );
+    let final_path = spool_dir.join(file_name);
+    write_json_atomic_private(&spool_dir, &final_path, &payload)?;
+    Ok(Some(final_path))
+}
+
+/// Drains and deletes all spooled `RawHookEnvelope` files in chronological order.
+pub fn drain_spool_envelopes_in(base_dir: &Path) -> Vec<RawHookEnvelope> {
+    let spool_dir = spool_dir_in(base_dir);
+    let Ok(rd) = fs::read_dir(&spool_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+
+    let mut out = Vec::with_capacity(files.len());
+    for path in files {
+        let valid_meta = fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_SPOOL_FILE_BYTES);
+        if valid_meta.is_some() {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(env) = serde_json::from_slice::<RawHookEnvelope>(&bytes) {
+                    out.push(env);
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,5 +845,70 @@ mod tests {
                 distro: "Ubuntu".to_string()
             }
         );
+    }
+
+    #[test]
+    fn launcher_exe_guard_blocks_unc_and_untrusted_binaries() {
+        let dir = env::temp_dir().join(format!("tracka_proto_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_name = if cfg!(windows) {
+            "tracka-desktop.exe"
+        } else {
+            "tracka-desktop"
+        };
+        let valid_bin = dir.join(valid_name);
+        fs::write(&valid_bin, b"stub").unwrap();
+        assert!(is_safe_desktop_executable_path(&valid_bin));
+
+        let rogue_name = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let rogue_bin = dir.join(rogue_name);
+        fs::write(&rogue_bin, b"stub").unwrap();
+        assert!(!is_safe_desktop_executable_path(&rogue_bin));
+        assert!(!is_safe_desktop_executable_path(Path::new(
+            r"\\evil.example.com\share\TrackA.exe"
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_queue_preserves_order_caps_at_32_and_wake_lock_prevents_stampede() {
+        let dir = env::temp_dir().join(format!("tracka_spool_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for i in 0..36 {
+            let env = RawHookEnvelope {
+                agent: AgentKind::ClaudeCode,
+                raw_event_name: format!("ev-{i}"),
+                environment: EnvContext::WindowsNative,
+                cwd: None,
+                client_pid: 100 + i,
+                parent_pid: None,
+                agent_pid: None,
+                host_app: None,
+                captured_at_ms: 1_000 + (i as i64),
+                stdin_truncated: false,
+                stdin_json: serde_json::Value::Null,
+            };
+            enqueue_spool_envelope_in(&dir, &env).unwrap();
+        }
+
+        let drained = drain_spool_envelopes_in(&dir);
+        assert_eq!(drained.len(), MAX_SPOOL_FILES);
+        assert_eq!(drained.first().unwrap().raw_event_name, "ev-4");
+        assert_eq!(drained.last().unwrap().raw_event_name, "ev-35");
+        assert!(drain_spool_envelopes_in(&dir).is_empty());
+
+        // Wake lock stampede protection + window expiry
+        assert!(try_acquire_wake_slot_in(&dir, 10_000, 4_000));
+        assert!(!try_acquire_wake_slot_in(&dir, 11_500, 4_000));
+        assert!(try_acquire_wake_slot_in(&dir, 14_001, 4_000));
+        clear_wake_slot_in(&dir);
+        assert!(try_acquire_wake_slot_in(&dir, 14_100, 4_000));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
 };
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{
@@ -23,11 +24,13 @@ use tracka_platform::{
     PlatformBridge,
 };
 use tracka_protocol::{
-    tracka_data_dir, AgentKind, EnvContext, RawHookEnvelope, SessionRecord, SessionStatus,
-    SessionSummaryCounts, StaleNagEvent,
+    clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
+    write_launcher_config_in, AgentKind, EnvContext, LauncherConfig, RawHookEnvelope,
+    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
+const MANUAL_QUIT_COOLDOWN_MS: i64 = 60_000;
 const PILL_CALM_LOGICAL_W: f64 = 96.0;
 const PILL_CALM_LOGICAL_H: f64 = 38.0;
 const PILL_ALERT_LOGICAL_W: f64 = 296.0;
@@ -58,6 +61,37 @@ struct AppState {
     platform: Arc<dyn PlatformBridge>,
     drawer_pinned: Arc<AtomicBool>,
     user_hid_pill: Arc<AtomicBool>,
+    idle_stealth_until_active: Arc<AtomicBool>,
+}
+
+fn sync_launcher_config(engine: &TrackaEngine, quit_cooldown_until_ms: i64) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+    // Strip `\\?\` verbatim prefix on Windows for clean `CreateProcessW` display while staying local-drive safe
+    let clean_str = {
+        let s = canonical.to_string_lossy().into_owned();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.to_ascii_lowercase().starts_with("unc\\") {
+                stripped.to_string()
+            } else {
+                s
+            }
+        } else {
+            s
+        }
+    };
+    let clean_path = PathBuf::from(&clean_str);
+    if !is_safe_desktop_executable_path(&clean_path) {
+        return;
+    }
+    let cfg = LauncherConfig {
+        desktop_exe: clean_str,
+        auto_wake: engine.get_settings().auto_wake_on_hook,
+        quit_cooldown_until_ms,
+    };
+    let _ = write_launcher_config_in(engine.data_dir(), &cfg);
 }
 
 #[derive(Clone, Serialize)]
@@ -214,9 +248,26 @@ fn cmd_update_settings(
     } else {
         sync_pill_window_bounds(&app, &state.engine, state.platform.as_ref());
     }
+    sync_launcher_config(&state.engine, 0);
     let _ = app.emit("settings:updated", &saved);
     refresh_tray_appearance(&app, &state.engine);
     Ok(saved)
+}
+
+#[tauri::command]
+fn cmd_get_autostart(app: AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command]
+fn cmd_set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    Ok(mgr.is_enabled().unwrap_or(enabled))
 }
 
 #[tauri::command]
@@ -558,14 +609,17 @@ fn toggle_pill_window(
     app: &AppHandle,
     engine: &TrackaEngine,
     user_hid: &AtomicBool,
+    idle_stealth: &AtomicBool,
     platform: &dyn PlatformBridge,
 ) {
     if let Some(pill) = app.get_webview_window("pill") {
         if pill_is_visible(&pill, platform) {
             user_hid.store(true, Ordering::Relaxed);
+            idle_stealth.store(false, Ordering::Relaxed);
             hide_pill_silently(app, platform);
         } else {
             user_hid.store(false, Ordering::Relaxed);
+            idle_stealth.store(false, Ordering::Relaxed);
             show_pill_silently(app, engine, platform);
         }
     }
@@ -820,6 +874,7 @@ fn setup_system_tray(
     engine: Arc<TrackaEngine>,
     platform: Arc<dyn PlatformBridge>,
     user_hid_pill: Arc<AtomicBool>,
+    idle_stealth_until_active: Arc<AtomicBool>,
 ) -> tauri::Result<()> {
     let toggle_drawer_item = MenuItem::with_id(
         app,
@@ -866,6 +921,7 @@ fn setup_system_tray(
     let click_platform = Arc::clone(&platform);
     let menu_engine = Arc::clone(&engine);
     let menu_hid = Arc::clone(&user_hid_pill);
+    let menu_stealth = Arc::clone(&idle_stealth_until_active);
 
     let builder = TrayIconBuilder::with_id("main-tray")
         .icon(generate_tray_status_icon((100, 116, 139)))
@@ -873,9 +929,13 @@ fn setup_system_tray(
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle_drawer" => toggle_drawer_window(app, menu_platform.as_ref()),
-            "toggle_pill" => {
-                toggle_pill_window(app, &menu_engine, menu_hid.as_ref(), menu_platform.as_ref())
-            }
+            "toggle_pill" => toggle_pill_window(
+                app,
+                &menu_engine,
+                menu_hid.as_ref(),
+                menu_stealth.as_ref(),
+                menu_platform.as_ref(),
+            ),
             "toggle_dnd" => {
                 let mut s = menu_engine.get_settings();
                 s.dnd = !s.dnd;
@@ -895,7 +955,11 @@ fn setup_system_tray(
                     let _ = app.emit("drawer:switch_tab", "settings");
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                // Record 60s manual-quit cooldown so ongoing agent tool calls do not immediately respawn TrackA
+                sync_launcher_config(&menu_engine, now_epoch_ms() + MANUAL_QUIT_COOLDOWN_MS);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(move |tray, event| {
@@ -917,6 +981,42 @@ fn setup_system_tray(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let is_background_wake = argv
+                .iter()
+                .any(|a| a == "--woken-by-hook" || a == "--autostart");
+            if let Some(st) = app.try_state::<AppState>() {
+                let _ = st.engine.drain_spooled_events();
+                if is_background_wake {
+                    if st.engine.summary_counts().total_active > 0
+                        && !st.user_hid_pill.load(Ordering::Relaxed)
+                    {
+                        st.idle_stealth_until_active.store(false, Ordering::Relaxed);
+                        show_pill_silently(app, &st.engine, st.platform.as_ref());
+                    }
+                    return;
+                }
+                // User manually clicked the TrackA shortcut/app icon while already running -> open drawer!
+                st.user_hid_pill.store(false, Ordering::Relaxed);
+                st.idle_stealth_until_active.store(false, Ordering::Relaxed);
+                if let Some(pill) = app.get_webview_window("pill") {
+                    if !pill_is_visible(&pill, st.platform.as_ref()) {
+                        show_pill_silently(app, &st.engine, st.platform.as_ref());
+                    }
+                }
+                if let Some(drawer) = app.get_webview_window("drawer") {
+                    if drawer.is_visible().unwrap_or(false) {
+                        let _ = drawer.set_focus();
+                    } else {
+                        toggle_drawer_window(app, st.platform.as_ref());
+                    }
+                }
+            }
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -924,11 +1024,22 @@ pub fn run() {
             let drawer_pinned = Arc::new(AtomicBool::new(false));
             let user_hid_pill = Arc::new(AtomicBool::new(false));
             let auto_hidden_fullscreen = Arc::new(AtomicBool::new(false));
+            let started_via_autostart = env::args().any(|a| a == "--autostart");
 
             let engine = Arc::new(
                 TrackaEngine::start(EngineConfig::default())
                     .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?,
             );
+
+            // Clear any wake lock and publish authoritative launcher path + auto-wake preference;
+            // also silently keep `~/.tracka/bin/tracka-hook` updated to match this desktop build.
+            clear_wake_slot_in(engine.data_dir());
+            sync_launcher_config(&engine, 0);
+            let _ = stage_stable_hook_binary(&handle);
+
+            let initial_idle_stealth =
+                started_via_autostart && engine.summary_counts().total_active == 0;
+            let idle_stealth_until_active = Arc::new(AtomicBool::new(initial_idle_stealth));
 
             if let Some(desk) = platform.current_desktop_name() {
                 if !desk.eq_ignore_ascii_case("Default") {
@@ -945,6 +1056,7 @@ pub fn run() {
                 Arc::clone(&engine),
                 Arc::clone(&platform),
                 Arc::clone(&user_hid_pill),
+                Arc::clone(&idle_stealth_until_active),
             )?;
 
             // Configure Win32 non-activating pill & clamped screen position WHILE HIDDEN,
@@ -960,7 +1072,7 @@ pub fn run() {
                         .unwrap_or(false);
                 if hide_for_fs {
                     auto_hidden_fullscreen.store(true, Ordering::Relaxed);
-                } else {
+                } else if !initial_idle_stealth {
                     show_pill_silently(&handle, &engine, platform.as_ref());
                 }
 
@@ -1059,9 +1171,30 @@ pub fn run() {
             let emit_handle = handle.clone();
             let weak_engine = Arc::downgrade(&engine);
             let emit_platform = Arc::clone(&platform);
+            let emit_stealth = Arc::clone(&idle_stealth_until_active);
+            let emit_user_hid = Arc::clone(&user_hid_pill);
+            let emit_fs_hid = Arc::clone(&auto_hidden_fullscreen);
             engine.on_sessions_changed(Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
                     let counts = eng.summary_counts();
+                    // If booted silently via `--autostart` with 0 sessions, reveal pill non-actively
+                    // as soon as the first AI session becomes active!
+                    if counts.total_active > 0
+                        && emit_stealth.swap(false, Ordering::Relaxed)
+                        && !emit_user_hid.load(Ordering::Relaxed)
+                        && !emit_fs_hid.load(Ordering::Relaxed)
+                    {
+                        let hide_for_fs = eng.get_settings().hide_pill_in_fullscreen
+                            && emit_platform
+                                .get_foreground_window_info()
+                                .map(|fg| fg.is_fullscreen)
+                                .unwrap_or(false);
+                        if hide_for_fs {
+                            emit_fs_hid.store(true, Ordering::Relaxed);
+                        } else {
+                            show_pill_silently(&emit_handle, &eng, emit_platform.as_ref());
+                        }
+                    }
                     let payload = SessionsPayload {
                         sessions: eng.list_sessions(false),
                         counts,
@@ -1071,6 +1204,11 @@ pub fn run() {
                     refresh_tray_appearance(&emit_handle, &eng);
                 }
             }));
+
+            // Drain any residual spooled events that landed during window setup after listeners attached
+            if engine.drain_spooled_events() > 0 {
+                refresh_tray_appearance(&handle, &engine);
+            }
 
             // Focus-Aware Native Toast Router on status transitions
             let toast_handle = handle.clone();
@@ -1185,6 +1323,7 @@ pub fn run() {
                 platform,
                 drawer_pinned,
                 user_hid_pill,
+                idle_stealth_until_active,
             });
             Ok(())
         })
@@ -1204,6 +1343,8 @@ pub fn run() {
             cmd_jump_to_session,
             cmd_get_settings,
             cmd_update_settings,
+            cmd_get_autostart,
+            cmd_set_autostart,
             cmd_set_drawer_pinned,
             cmd_detect_agents,
             cmd_list_hook_backups,

@@ -22,8 +22,8 @@ use tracka_adapters::{
     GeminiCliAdapter,
 };
 use tracka_protocol::{
-    is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence, EnvContext, RawHookEnvelope,
-    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
+    drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
+    EnvContext, RawHookEnvelope, SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +46,9 @@ pub struct AppSettings {
     /// CJK + Latin typography preset ("editorial" default, plus "modern", "industrial", "terminal", "cyber", "native").
     #[serde(default = "default_font_preset")]
     pub font_preset: String,
+    /// When true (default), `tracka-hook` automatically wakes TrackA Desktop on demand and replays the triggering event.
+    #[serde(default = "default_true")]
+    pub auto_wake_on_hook: bool,
 }
 
 fn default_true() -> bool {
@@ -87,6 +90,7 @@ impl Default for AppSettings {
             pill_y: None,
             theme: default_theme(),
             font_preset: default_font_preset(),
+            auto_wake_on_hook: true,
         }
     }
 }
@@ -412,6 +416,11 @@ impl TrackaEngine {
             sub_core.handle_raw_envelope(envelope);
         }));
 
+        // Immediately replay any hook events spooled while TrackA Desktop was waking up
+        for spooled in drain_spool_envelopes_in(&core.data_dir) {
+            core.handle_raw_envelope(&spooled);
+        }
+
         let watchdog_stop = Arc::new(AtomicBool::new(false));
         let wd_thread = if config.watchdog_interval_ms > 0 {
             let wd_core = Arc::clone(&core);
@@ -592,6 +601,19 @@ impl TrackaEngine {
 
     pub fn adapters_dir(&self) -> PathBuf {
         self.core.custom_adapters_dir()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.core.data_dir
+    }
+
+    pub fn drain_spooled_events(&self) -> usize {
+        let spooled = drain_spool_envelopes_in(&self.core.data_dir);
+        let count = spooled.len();
+        for env in &spooled {
+            self.core.handle_raw_envelope(env);
+        }
+        count
     }
 
     /// Overrides the base HOME directory used by declarative custom adapters (intended for isolated integration tests).
