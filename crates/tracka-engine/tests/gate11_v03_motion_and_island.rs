@@ -519,6 +519,7 @@ fn gate11_antigravity_subagents_fold_under_parent_and_exclude_from_counts() {
             agent: AgentKind::Antigravity,
             environment: EnvContext::current_native(),
             project_name: project.to_string(),
+            session_title: None,
             disambiguation_index: 2,
             workspace_path: wp,
             git_branch: None,

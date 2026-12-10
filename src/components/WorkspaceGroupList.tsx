@@ -224,6 +224,7 @@ export function WorkspaceGroupList({
                           contextWarnTokens={contextWarnTokens}
                           contextCriticalTokens={contextCriticalTokens}
                           llmEnabled={llmEnabled}
+                          hideProjectBadge
                         />
                       );
                     })}

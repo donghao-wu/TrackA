@@ -1957,6 +1957,15 @@ fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
             }
         }
 
+        if rec.parent_session_id.is_none() {
+            if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
+                if rec.session_title.as_deref() != Some(native_title.as_str()) {
+                    rec.session_title = Some(native_title);
+                    changed = true;
+                }
+            }
+        }
+
         if !rec.flags.archived
             && rec.status == SessionStatus::Completed
             && is_genuine_empty_pid_ghost(&rec)

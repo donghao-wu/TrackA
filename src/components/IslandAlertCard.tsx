@@ -2,6 +2,8 @@ import { useEffect, useState, type WheelEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
+  getSessionDisplayTitle,
+  hasDistinctProjectBadge,
   type IslandTransitionPayload,
   type SessionRecord,
 } from "../types";
@@ -192,6 +194,8 @@ export function IslandAlertCard({
   };
 
   const showCountdown = autoDismissSecs > 0 && !tone.isHighRisk;
+  const displayTitle = getSessionDisplayTitle(s);
+  const showProjectChip = hasDistinctProjectBadge(s, displayTitle);
 
   return (
     <div
@@ -199,28 +203,34 @@ export function IslandAlertCard({
       onWheel={handleWheel}
       className="island-content-enter relative flex h-full w-full flex-col justify-between px-3.5 pb-2.5 pt-2.5"
     >
-      {/* Row 1: Semantic dot + Agent + Project + Transition Chip + Close */}
+      {/* Row 1: Semantic dot + Agent + Session Name + Project/Branch Chip + Transition Chip + Close */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`led-dot ${tone.ledClass}`} />
           <AgentLogo agent={s.agent} size={14} />
           <span
-            className="max-w-[116px] truncate text-[12.5px] font-semibold tracking-tight"
+            className="max-w-[136px] truncate text-[12.5px] font-semibold tracking-tight"
             style={{ color: "var(--ink)" }}
-            title={s.project_name}
+            title={showProjectChip ? `${displayTitle} (${s.project_name})` : displayTitle}
           >
-            {s.project_name}
+            {displayTitle}
           </span>
-          {s.git_branch && (
+          {(showProjectChip || s.git_branch) && (
             <span
-              className="font-mono-tabular hidden max-w-[66px] truncate rounded px-1 py-0.5 text-[10px] sm:inline-block"
+              className="font-mono-tabular hidden max-w-[82px] truncate rounded px-1 py-0.5 text-[10px] sm:inline-block"
               style={{
                 background: "var(--well)",
                 color: "var(--ink-3)",
               }}
-              title={s.git_branch}
+              title={
+                showProjectChip && s.git_branch
+                  ? `${s.project_name} · ${s.git_branch}`
+                  : showProjectChip
+                    ? s.project_name
+                    : (s.git_branch ?? "")
+              }
             >
-              {s.git_branch}
+              {showProjectChip ? s.project_name : s.git_branch}
             </span>
           )}
         </div>

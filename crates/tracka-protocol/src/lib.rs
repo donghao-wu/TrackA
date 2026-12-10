@@ -343,6 +343,8 @@ pub struct SessionRecord {
     pub agent: AgentKind,
     pub environment: EnvContext,
     pub project_name: String,
+    #[serde(default)]
+    pub session_title: Option<String>,
     pub disambiguation_index: u32,
     pub workspace_path: Option<String>,
     pub git_branch: Option<String>,

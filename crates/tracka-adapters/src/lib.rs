@@ -23,8 +23,8 @@ pub use risk::{
     split_compound_shell_commands,
 };
 pub use wsl::{
-    discover_wsl_distros, parse_wsl_list_utf16le, resolve_host_readable_path, windows_to_wsl_path,
-    wsl_to_windows_host_path, WslDistroInfo,
+    discover_wsl_distros, parse_wsl_list_utf16le, resolve_home_for_env, resolve_host_readable_path,
+    windows_to_wsl_path, wsl_to_windows_host_path, WslDistroInfo,
 };
 
 /// Upper bound of transcript bytes read per incremental tick to prevent OOM or Watchdog stalls.

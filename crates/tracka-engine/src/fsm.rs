@@ -134,6 +134,7 @@ pub fn apply_normalized_event(
                 agent: ev.agent.clone(),
                 environment: ev.environment.clone(),
                 project_name: project_name.clone(),
+                session_title: None,
                 disambiguation_index: 0,
                 workspace_path: ev.workspace_path.clone(),
                 git_branch,
@@ -227,9 +228,12 @@ pub fn apply_normalized_event(
     //    UserNote > AgentSummary > CleanedPrompt > FallbackWorkspace
     if let Some(ref summary) = ev.native_summary_title {
         let clean = scrub_secrets(summary);
-        if !clean.is_empty() && rec.context.goal_source != GoalSource::UserNote {
-            rec.context.goal = Some(clean);
-            rec.context.goal_source = GoalSource::AgentSummary;
+        if !clean.is_empty() {
+            rec.session_title = Some(clean.clone());
+            if rec.context.goal_source != GoalSource::UserNote {
+                rec.context.goal = Some(clean);
+                rec.context.goal_source = GoalSource::AgentSummary;
+            }
         }
     }
 
@@ -308,6 +312,7 @@ pub fn apply_normalized_event(
                         }
                     }
                     if let Some(sum) = delta.summary_title {
+                        rec.session_title = Some(sum.clone());
                         if rec.context.goal_source != GoalSource::UserNote {
                             rec.context.goal = Some(sum);
                             rec.context.goal_source = GoalSource::AgentSummary;
@@ -477,6 +482,22 @@ pub fn apply_normalized_event(
     if rec.flags.archived {
         rec.status = SessionStatus::Archived;
         rec.flags.unread = false;
+    }
+
+    // Eagerly resolve native session name on initial creation or key turn milestones
+    if rec.parent_session_id.is_none()
+        && !rec.flags.archived
+        && (rec.session_title.is_none()
+            || matches!(
+                ev.status_transition,
+                Some(SessionStatus::Completed)
+                    | Some(SessionStatus::WaitingApproval)
+                    | Some(SessionStatus::WaitingInput)
+            ))
+    {
+        if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
+            rec.session_title = Some(native_title);
+        }
     }
 
     let status_changed = previous_status != Some(rec.status);

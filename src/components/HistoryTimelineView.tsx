@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
+  getSessionDisplayTitle,
+  hasDistinctProjectBadge,
   type FocusOutcome,
   type SessionRecord,
 } from "../types";
@@ -402,27 +404,49 @@ export function HistoryTimelineView({
                                 <HudTooltip content={vis.label} placement="top">
                                   <span className={`led-dot ${vis.ledClass}`} />
                                 </HudTooltip>
-                                <HudTooltip
-                                  content={
-                                    projectFilter === s.project_name
-                                      ? "点击清除项目筛选"
-                                      : `点击按「${s.project_name}」筛选历史`
-                                  }
-                                  placement="top"
+                                <span
+                                  className="truncate text-[12px] font-semibold"
+                                  style={{ color: "var(--ink)" }}
                                 >
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setProjectFilter((cur) =>
-                                        cur === s.project_name ? "" : s.project_name,
-                                      )
+                                  {getSessionDisplayTitle(s)}
+                                </span>
+                                {(hasDistinctProjectBadge(s) || projectFilter === s.project_name) && (
+                                  <HudTooltip
+                                    content={
+                                      projectFilter === s.project_name
+                                        ? "点击清除项目筛选"
+                                        : `点击按项目「${s.project_name}」筛选历史`
                                     }
-                                    className="cursor-pointer truncate text-left text-[12px] font-semibold transition-colors hover:text-[var(--accent)]"
-                                    style={{ color: "var(--ink)" }}
+                                    placement="top"
                                   >
-                                    {s.project_name}
-                                  </button>
-                                </HudTooltip>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setProjectFilter((cur) =>
+                                          cur === s.project_name ? "" : s.project_name,
+                                        )
+                                      }
+                                      className="font-mono-tabular shrink-0 cursor-pointer truncate rounded px-1.5 py-px text-[10px] transition-colors hover:text-[var(--accent)]"
+                                      style={{
+                                        background:
+                                          projectFilter === s.project_name
+                                            ? "var(--accent-soft)"
+                                            : "var(--well)",
+                                        border: `1px solid ${
+                                          projectFilter === s.project_name
+                                            ? "var(--accent-border)"
+                                            : "var(--hairline)"
+                                        }`,
+                                        color:
+                                          projectFilter === s.project_name
+                                            ? "var(--accent)"
+                                            : "var(--ink-3)",
+                                      }}
+                                    >
+                                      {s.project_name}
+                                    </button>
+                                  </HudTooltip>
+                                )}
                                 {s.git_branch && (
                                   <span
                                     className="font-mono-tabular truncate text-[10.5px]"

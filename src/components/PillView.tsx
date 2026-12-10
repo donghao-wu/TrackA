@@ -15,6 +15,7 @@ import {
   agentKey,
   formatAgentLabel,
   formatElapsed,
+  getSessionDisplayTitle,
   isActionableSession,
   isRunningSession,
   type AppSettings,
@@ -1084,7 +1085,7 @@ export function PillView({
                 className="truncate text-[11px] font-medium"
                 style={{ color: verbColor }}
               >
-                {topUrgent.project_name}
+                {getSessionDisplayTitle(topUrgent)}
               </span>
             ) : !compact && counts.running > 0 ? (
               <span className="led-dot led-running" />
@@ -1227,10 +1228,10 @@ export function PillView({
             />
             <AgentLogo agent={topUrgent.agent} size={13} />
             <span
-              className="max-w-[90px] truncate font-semibold"
+              className="max-w-[96px] truncate font-semibold"
               style={{ color: "var(--ink)" }}
             >
-              {topUrgent.project_name}
+              {getSessionDisplayTitle(topUrgent)}
             </span>
             <span
               className="min-w-0 truncate text-[11.5px] font-medium"

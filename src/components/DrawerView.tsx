@@ -328,12 +328,14 @@ export function DrawerView({
       if (!q) return true;
       const children = childMap.get(s.session_id) ?? [];
       const hay = [
+        s.session_title ?? "",
         s.project_name,
         s.git_branch ?? "",
         s.context.goal ?? "",
         s.context.user_note ?? "",
         s.status_reason ?? "",
         ...children.flatMap((c) => [
+          c.session_title ?? "",
           c.context.goal ?? "",
           c.context.current_focus ?? "",
           c.context.last_agent_conclusion ?? "",
@@ -880,7 +882,7 @@ export function DrawerView({
                     type="text"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索项目、分支、目标... (按 / 聚焦)"
+                    placeholder="搜索会话名、项目、分支、目标... (按 / 聚焦)"
                     className="h-7 w-full rounded-md pl-7 pr-2.5 text-[11.5px] outline-none transition-colors focus:border-[var(--accent-border)]"
                     style={{
                       background: "var(--well)",

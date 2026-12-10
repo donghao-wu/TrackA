@@ -190,6 +190,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .and_then(Value::as_str)
             .map(str::to_string);
         let model_name = j.get("model").and_then(Value::as_str).map(str::to_string);
+        let native_summary_title = j
+            .get("session_title")
+            .or_else(|| j.get("customTitle"))
+            .or_else(|| j.get("title"))
+            .and_then(Value::as_str)
+            .map(|s| scrub_secrets(&truncate_chars(s.trim(), 72)))
+            .filter(|s| !s.is_empty());
 
         let mut ev = NormalizedEvent {
             session_key,
@@ -206,7 +213,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
             risk_level: None,
             status_reason: None,
             prompt_text: None,
-            native_summary_title: None,
+            native_summary_title,
             current_focus: None,
             steps_update: None,
             modified_file: None,
@@ -502,9 +509,29 @@ impl AgentAdapter for ClaudeCodeAdapter {
             }
 
             match v.get("type").and_then(Value::as_str) {
+                Some("custom-title") => {
+                    if let Some(s) = v
+                        .get("customTitle")
+                        .or_else(|| v.get("title"))
+                        .and_then(Value::as_str)
+                    {
+                        let clean = scrub_secrets(&truncate_chars(s.trim(), 72));
+                        if !clean.is_empty() {
+                            delta.summary_title = Some(clean);
+                        }
+                    }
+                }
+                Some("agent-name") => {
+                    if let Some(s) = v.get("agentName").and_then(Value::as_str) {
+                        let clean = scrub_secrets(&truncate_chars(s.trim(), 72));
+                        if !clean.is_empty() && delta.summary_title.is_none() {
+                            delta.summary_title = Some(clean);
+                        }
+                    }
+                }
                 Some("summary") => {
                     if let Some(s) = v.get("summary").and_then(Value::as_str) {
-                        let clean = scrub_secrets(&truncate_chars(s, 72));
+                        let clean = scrub_secrets(&truncate_chars(s.trim(), 72));
                         if !clean.is_empty() {
                             delta.summary_title = Some(clean);
                         }

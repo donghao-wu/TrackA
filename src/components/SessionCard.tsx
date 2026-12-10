@@ -10,6 +10,8 @@ import {
   formatAgentLabel,
   formatElapsed,
   formatTokenCompact,
+  getSessionDisplayTitle,
+  hasDistinctProjectBadge,
   isActionableSession,
   isRunningSession,
   toViewTransitionName,
@@ -158,6 +160,7 @@ export function SessionCard({
   contextWarnTokens = 120_000,
   contextCriticalTokens = 160_000,
   llmEnabled = false,
+  hideProjectBadge = false,
 }: {
   session: SessionRecord;
   childSessions?: SessionRecord[];
@@ -172,6 +175,7 @@ export function SessionCard({
   contextWarnTokens?: number;
   contextCriticalTokens?: number;
   llmEnabled?: boolean;
+  hideProjectBadge?: boolean;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
@@ -312,13 +316,41 @@ export function SessionCard({
     session.status === "WAITING_INPUT" ||
     session.status === "ERROR";
 
-  const summaryLine =
-    isBlocker && session.status_reason
-      ? session.status_reason
-      : session.context.goal ??
+  const displayTitle = getSessionDisplayTitle(session);
+  const showProjectBadge =
+    !hideProjectBadge && hasDistinctProjectBadge(session, displayTitle);
+
+  const summaryLine = (() => {
+    if (isBlocker && session.status_reason) {
+      return session.status_reason;
+    }
+    const candidates = [
+      session.context.current_focus,
+      session.context.last_agent_conclusion,
+      session.context.goal,
+      session.context.last_tool_call,
+    ];
+    if (session.session_title?.trim()) {
+      return (
+        session.context.goal ??
         session.context.current_focus ??
+        session.context.last_agent_conclusion ??
         session.context.last_tool_call ??
-        "等待任务输入...";
+        "等待任务输入..."
+      );
+    }
+    for (const c of candidates) {
+      if (c && c.trim() && c.trim() !== displayTitle) {
+        return c;
+      }
+    }
+    return (
+      session.context.goal ??
+      session.context.current_focus ??
+      session.context.last_tool_call ??
+      "等待任务输入..."
+    );
+  })();
 
   const saveNote = async () => {
     setEditingNote(false);
@@ -524,13 +556,29 @@ export function SessionCard({
             <span
               className="truncate text-[12.5px] font-semibold"
               style={{ color: "var(--ink)" }}
+              title={displayTitle}
             >
-              {session.project_name}
-              {session.disambiguation_index > 0
-                ? ` #${session.disambiguation_index}`
-                : ""}
+              {displayTitle}
             </span>
-            {session.git_branch && (
+            {showProjectBadge && (
+              <span
+                className="font-mono-tabular shrink-0 truncate rounded px-1.5 py-px text-[10px]"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-3)",
+                }}
+                title={
+                  session.git_branch
+                    ? `项目 ${session.project_name} · 分支 ${session.git_branch}`
+                    : `项目 ${session.project_name}`
+                }
+              >
+                {session.project_name}
+                {session.git_branch ? `:${session.git_branch}` : ""}
+              </span>
+            )}
+            {!showProjectBadge && session.git_branch && (
               <span
                 className="font-mono-tabular truncate text-[11px]"
                 style={{ color: "var(--ink-3)" }}

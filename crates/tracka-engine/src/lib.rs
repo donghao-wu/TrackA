@@ -5,6 +5,7 @@ pub mod git_diff;
 pub mod handoff;
 pub mod ingest;
 pub mod llm;
+pub mod session_title;
 pub mod storage;
 pub mod telemetry;
 pub mod watchdog;

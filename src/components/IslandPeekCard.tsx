@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatElapsed,
+  getSessionDisplayTitle,
+  hasDistinctProjectBadge,
   isActionableSession,
   isRunningSession,
   type SessionRecord,
@@ -132,6 +134,8 @@ export function IslandPeekCard({
           {topSessions.map((s) => {
             const meta = statusMeta(s);
             const urgent = isActionableSession(s);
+            const title = getSessionDisplayTitle(s);
+            const showProj = hasDistinctProjectBadge(s, title);
             return (
               <button
                 key={s.session_id}
@@ -145,17 +149,29 @@ export function IslandPeekCard({
                 style={{
                   background: urgent ? "var(--well)" : "transparent",
                 }}
-                title={`点击秒跳 ${s.project_name}`}
+                title={
+                  showProj
+                    ? `点击秒跳 ${title} (${s.project_name})`
+                    : `点击秒跳 ${title}`
+                }
               >
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className={`led-dot ${meta.led}`} />
                   <AgentLogo agent={s.agent} size={13} />
                   <span
-                    className="max-w-[120px] truncate text-[11.5px] font-medium"
+                    className="max-w-[144px] truncate text-[11.5px] font-medium"
                     style={{ color: "var(--ink)" }}
                   >
-                    {s.project_name}
+                    {title}
                   </span>
+                  {showProj && (
+                    <span
+                      className="font-mono-tabular max-w-[64px] shrink-0 truncate text-[9.5px]"
+                      style={{ color: "var(--ink-3)" }}
+                    >
+                      {s.project_name}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">

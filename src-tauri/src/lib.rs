@@ -1492,6 +1492,7 @@ fn cmd_simulate_island_alert(app: AppHandle, state: State<'_, AppState>, kind: O
         agent,
         environment: EnvContext::current_native(),
         project_name: "TrackA".to_string(),
+        session_title: Some("灵动岛状态变形与交互细节".to_string()),
         disambiguation_index: 0,
         workspace_path: None,
         git_branch: Some("main".to_string()),
@@ -2521,7 +2522,12 @@ fn dispatch_status_toast(
         return;
     }
 
-    let idx_suffix = if s.disambiguation_index > 0 {
+    let display_name = s
+        .session_title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(s.project_name.as_str());
+    let idx_suffix = if s.session_title.is_none() && s.disambiguation_index > 0 {
         format!(" #{}", s.disambiguation_index)
     } else {
         String::new()
@@ -2537,7 +2543,7 @@ fn dispatch_status_toast(
         "{}[{}] {}{} · {}",
         high_risk_prefix,
         s.agent.display_name(),
-        s.project_name,
+        display_name,
         idx_suffix,
         status_label
     );

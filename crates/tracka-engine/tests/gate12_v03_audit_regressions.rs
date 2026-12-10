@@ -72,6 +72,7 @@ fn make_base_session(
         agent: AgentKind::Antigravity,
         environment: EnvContext::current_native(),
         project_name: "tracka".to_string(),
+        session_title: None,
         disambiguation_index: 0,
         workspace_path: workspace.map(str::to_string),
         git_branch: None,

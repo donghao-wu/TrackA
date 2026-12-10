@@ -70,6 +70,7 @@ fn make_test_session(
         agent,
         environment,
         project_name: project_name.to_string(),
+        session_title: None,
         disambiguation_index: 0,
         workspace_path: workspace_path.map(str::to_string),
         git_branch: None,

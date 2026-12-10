@@ -355,6 +355,10 @@ pub fn reconcile_active_sessions(
                         dirty = true;
                     }
                     if let Some(sum) = delta.summary_title {
+                        if rec.session_title.as_deref() != Some(sum.as_str()) {
+                            rec.session_title = Some(sum.clone());
+                            dirty = true;
+                        }
                         if rec.context.goal_source != GoalSource::UserNote
                             && rec.context.goal.as_deref() != Some(sum.as_str())
                         {
@@ -432,6 +436,18 @@ pub fn reconcile_active_sessions(
         if transcript_grew || rec.status == SessionStatus::Running {
             if let Some(ref parent_id) = rec.parent_session_id {
                 let _ = store.refresh_parent_heartbeat_from_child(parent_id, now_ms);
+            }
+        }
+
+        // 1b) Resolve or refresh authoritative native session name from host agent metadata store
+        if rec.parent_session_id.is_none()
+            && (rec.session_title.is_none() || transcript_grew || (now_ms / 5_000) % 6 == 0)
+        {
+            if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
+                if rec.session_title.as_deref() != Some(native_title.as_str()) {
+                    rec.session_title = Some(native_title);
+                    dirty = true;
+                }
             }
         }
 

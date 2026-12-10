@@ -56,6 +56,7 @@ export interface SessionRecord {
   agent: string | { custom: string };
   environment: { type: string; distro?: string };
   project_name: string;
+  session_title?: string | null;
   disambiguation_index: number;
   workspace_path: string | null;
   git_branch: string | null;
@@ -381,4 +382,52 @@ export function formatUsdCompact(usd: number): string {
   if (usd < 0.01) return "<$0.01";
   if (usd >= 100) return `$${usd.toFixed(1)}`;
   return `$${usd.toFixed(2)}`;
+}
+
+function truncateTitleChars(raw: string, maxChars: number): string {
+  const singleLine = raw.replace(/[\r\n\t]+/g, " ").trim();
+  const chars = Array.from(singleLine);
+  if (chars.length <= maxChars) return singleLine;
+  return `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+
+/**
+ * Resolves the primary human-readable Session / Conversation Name for HUD rows & cards:
+ * 1. Native agent session title (`session_title` from Antigravity / Cursor / Codex / Claude)
+ * 2. Optional 3-line LLM Memory Anchor `intent`
+ * 3. User personal quick-note (`user_note`)
+ * 4. First cleaned prompt goal (`context.goal` when not generic workspace fallback)
+ * 5. Workspace `project_name` (+ `#N` disambiguation)
+ */
+export function getSessionDisplayTitle(s: SessionRecord): string {
+  const native = s.session_title?.trim();
+  if (native) return native;
+
+  const anchorIntent = s.memory_anchor?.intent?.trim();
+  if (anchorIntent) return truncateTitleChars(anchorIntent, 40);
+
+  const note = s.context.user_note?.trim();
+  if (note) return truncateTitleChars(note, 40);
+
+  const goal = s.context.goal?.trim();
+  if (goal && s.context.goal_source !== "fallback_workspace") {
+    return truncateTitleChars(goal, 38);
+  }
+
+  return s.disambiguation_index > 0
+    ? `${s.project_name} #${s.disambiguation_index}`
+    : s.project_name;
+}
+
+export function hasDistinctProjectBadge(
+  s: SessionRecord,
+  displayTitle = getSessionDisplayTitle(s),
+): boolean {
+  const proj = s.project_name.trim();
+  if (!proj) return false;
+  const normTitle = displayTitle.trim().toLowerCase();
+  const normProj = proj.toLowerCase();
+  const normDisambig =
+    s.disambiguation_index > 0 ? `${normProj} #${s.disambiguation_index}` : normProj;
+  return normTitle !== normProj && normTitle !== normDisambig;
 }

@@ -176,6 +176,7 @@ impl SessionStore {
             );
             ",
         )?;
+        Self::ensure_column_exists(&conn, "sessions", "session_title", "TEXT")?;
         Self::ensure_column_exists(&conn, "sessions", "risk_level", "TEXT")?;
         Self::ensure_column_exists(
             &conn,
@@ -244,7 +245,7 @@ impl SessionStore {
             "
             INSERT INTO sessions (
                 session_id, parent_session_id, agent_kind, environment, project_name,
-                disambiguation_idx, workspace_path, git_branch, model_name, status,
+                session_title, disambiguation_idx, workspace_path, git_branch, model_name, status,
                 approval_confidence, risk_level, status_reason, goal, goal_source, current_focus,
                 steps_json, modified_files_json, tool_call_count, last_tool_call,
                 last_agent_conclusion, user_note, host_window_json, transcript_path,
@@ -254,20 +255,21 @@ impl SessionStore {
                 status_changed_at_ms, last_heartbeat_at_ms
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27,
-                ?28, ?29, ?30, ?31,
-                ?32, ?33, ?34, ?35,
-                ?36, ?37
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25,
+                ?26, ?27, ?28,
+                ?29, ?30, ?31, ?32,
+                ?33, ?34, ?35, ?36,
+                ?37, ?38
             )
             ON CONFLICT(session_id) DO UPDATE SET
                 parent_session_id = excluded.parent_session_id,
                 agent_kind = excluded.agent_kind,
                 environment = excluded.environment,
                 project_name = excluded.project_name,
+                session_title = COALESCE(excluded.session_title, sessions.session_title),
                 disambiguation_idx = excluded.disambiguation_idx,
                 workspace_path = excluded.workspace_path,
                 git_branch = excluded.git_branch,
@@ -308,6 +310,7 @@ impl SessionStore {
                 rec.agent.as_str(),
                 rec.environment.to_db_key(),
                 rec.project_name,
+                rec.session_title,
                 rec.disambiguation_index,
                 rec.workspace_path,
                 rec.git_branch,
@@ -927,6 +930,7 @@ impl SessionStore {
                 if let Some(ref q) = q_lower {
                     let hay = [
                         s.project_name.as_str(),
+                        s.session_title.as_deref().unwrap_or(""),
                         s.workspace_path.as_deref().unwrap_or(""),
                         s.git_branch.as_deref().unwrap_or(""),
                         s.agent.display_name(),
@@ -1663,6 +1667,7 @@ impl SessionStore {
             agent: AgentKind::from_cli_str(&agent_str),
             environment: EnvContext::from_db_key(&env_str),
             project_name: row.get("project_name")?,
+            session_title: row.get::<_, Option<String>>("session_title").ok().flatten(),
             disambiguation_index: row.get("disambiguation_idx")?,
             workspace_path: row.get("workspace_path")?,
             git_branch: row.get("git_branch")?,
