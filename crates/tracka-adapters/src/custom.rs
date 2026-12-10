@@ -61,32 +61,48 @@ fn default_stdout_mode() -> String {
     "empty".to_string()
 }
 
-fn is_safe_relative_home_subpath(raw: &str) -> bool {
+fn normalize_safe_relative_home_subpath(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return false;
+        return None;
     }
     let norm = trimmed.replace('\\', "/");
     if norm.starts_with('/') {
-        return false;
+        return None;
     }
     // Reject Windows drive-letter absolute paths (`C:/...`) or UNC prefixes
     if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
-        return false;
+        return None;
     }
     let p = Path::new(&norm);
     if p.is_absolute() {
-        return false;
+        return None;
     }
-    let mut has_normal = false;
+    let mut parts: Vec<String> = Vec::new();
     for comp in p.components() {
         match comp {
-            Component::Normal(_) => has_normal = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                parts.push(s.to_string());
+            }
+            // Reject `.` segments (`./.claude/settings.json`), `..`, roots, and prefixes
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => return None,
         }
     }
-    has_normal
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn is_safe_relative_home_subpath(raw: &str) -> bool {
+    normalize_safe_relative_home_subpath(raw).is_some()
 }
 
 /// Validates a declarative `CustomAdapterSpec` against command injection, path traversal,
@@ -107,13 +123,13 @@ pub fn validate_custom_adapter_spec(spec: &CustomAdapterSpec) -> Result<(), Adap
             spec.id
         )));
     }
-    if !is_safe_relative_home_subpath(&spec.config_path) {
+    let Some(canonical_rel) = normalize_safe_relative_home_subpath(&spec.config_path) else {
         return Err(AdapterError::UnsafeHookEvent(format!(
-            "Custom adapter config_path must be a safe relative path inside HOME without `..`: {}",
+            "Custom adapter config_path must be a safe normalized relative path inside HOME without `.` or `..`: {}",
             spec.config_path
         )));
-    }
-    let norm_cfg = spec.config_path.trim().replace('\\', "/").to_ascii_lowercase();
+    };
+    let norm_cfg = canonical_rel.to_ascii_lowercase();
     if !norm_cfg.ends_with(".json") {
         return Err(AdapterError::UnsafeHookEvent(format!(
             "Custom adapter config_path must target a .json file: {}",
@@ -127,6 +143,7 @@ pub fn validate_custom_adapter_spec(spec: &CustomAdapterSpec) -> Result<(), Adap
                 | ".gemini/settings.json"
                 | ".gemini/config/hooks.json"
                 | ".cursor/hooks.json"
+                | ".codex/hooks.json"
                 | ".codex/config.toml"
         )
     {

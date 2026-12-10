@@ -567,25 +567,24 @@ fn discover_recent_transcripts(
     roots: &[(EnvContext, PathBuf)],
     cutoff_ms: i64,
 ) -> Vec<DiscoveredTranscript> {
+    // Per-agent-per-root fair quota so a heavy Claude Code history can NEVER starve
+    // Antigravity, Codex, Gemini CLI, or WSL2 transcript backfill!
+    let per_root_budget = (MAX_BACKFILL_FILES_PER_PASS / roots.len().max(1)).max(80);
+    let per_agent_quota = (per_root_budget / 4).max(40);
     let mut found = Vec::new();
 
     for (env, home) in roots {
-        if found.len() >= MAX_BACKFILL_FILES_PER_PASS {
-            break;
-        }
-
         // 1) Claude Code: `<home>/.claude/projects/*/*.jsonl`
         let claude_proj_root = home.join(".claude").join("projects");
         if claude_proj_root.is_dir() {
             let mut raw = Vec::new();
-            collect_files_bounded(
-                &claude_proj_root,
-                3,
-                cutoff_ms,
-                &mut raw,
-                MAX_BACKFILL_FILES_PER_PASS - found.len(),
-            );
+            collect_files_bounded(&claude_proj_root, 3, cutoff_ms, &mut raw, per_agent_quota * 2);
+            raw.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut added = 0usize;
             for (p, len, mtime) in raw {
+                if added >= per_agent_quota {
+                    break;
+                }
                 if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;
                 }
@@ -593,7 +592,6 @@ fn discover_recent_transcripts(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("unknown");
-                // Skip subagent side-files (`agent-*.jsonl`) only as separate sessions? No, billing them under their stem is great!
                 let parent_slug = p
                     .parent()
                     .and_then(|d| d.file_name())
@@ -609,17 +607,16 @@ fn discover_recent_transcripts(
                     mtime_ms: mtime,
                     append_only: true,
                 });
+                added += 1;
             }
         }
 
         // 2) Antigravity (native desktop only): `<home>/.gemini/antigravity/brain/<conv_id>/.system_generated/logs/transcript.jsonl`
-        if !matches!(env, EnvContext::Wsl { .. }) && found.len() < MAX_BACKFILL_FILES_PER_PASS {
+        if !matches!(env, EnvContext::Wsl { .. }) {
             let brain_root = home.join(".gemini").join("antigravity").join("brain");
             if let Ok(entries) = fs::read_dir(&brain_root) {
+                let mut agy_items: Vec<(String, PathBuf, u64, i64)> = Vec::new();
                 for entry in entries.flatten() {
-                    if found.len() >= MAX_BACKFILL_FILES_PER_PASS {
-                        break;
-                    }
                     let conv_dir = entry.path();
                     if !conv_dir.is_dir() {
                         continue;
@@ -632,34 +629,37 @@ fn discover_recent_transcripts(
                         .join("logs")
                         .join("transcript.jsonl");
                     if let Some((len, mtime)) = file_meta_if_recent(&tp, cutoff_ms) {
-                        found.push(DiscoveredTranscript {
-                            agent: AgentKind::Antigravity,
-                            env: env.clone(),
-                            session_id: format!("antigravity:{}", conv_id),
-                            fallback_project: "Antigravity".to_string(),
-                            path: tp,
-                            size_bytes: len,
-                            mtime_ms: mtime,
-                            append_only: true,
-                        });
+                        agy_items.push((conv_id.to_string(), tp, len, mtime));
                     }
+                }
+                agy_items.sort_by(|a, b| b.3.cmp(&a.3));
+                for (conv_id, tp, len, mtime) in agy_items.into_iter().take(per_agent_quota) {
+                    found.push(DiscoveredTranscript {
+                        agent: AgentKind::Antigravity,
+                        env: env.clone(),
+                        session_id: format!("antigravity:{}", conv_id),
+                        fallback_project: "Antigravity".to_string(),
+                        path: tp,
+                        size_bytes: len,
+                        mtime_ms: mtime,
+                        append_only: true,
+                    });
                 }
             }
         }
 
         // 3) Codex CLI: `<home>/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`
-        if found.len() < MAX_BACKFILL_FILES_PER_PASS {
+        {
             let codex_root = home.join(".codex").join("sessions");
             if codex_root.is_dir() {
                 let mut raw = Vec::new();
-                collect_files_bounded(
-                    &codex_root,
-                    4,
-                    cutoff_ms,
-                    &mut raw,
-                    MAX_BACKFILL_FILES_PER_PASS - found.len(),
-                );
+                collect_files_bounded(&codex_root, 4, cutoff_ms, &mut raw, per_agent_quota * 2);
+                raw.sort_by(|a, b| b.2.cmp(&a.2));
+                let mut added = 0usize;
                 for (p, len, mtime) in raw {
+                    if added >= per_agent_quota {
+                        break;
+                    }
                     let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                         continue;
                     };
@@ -678,23 +678,23 @@ fn discover_recent_transcripts(
                         mtime_ms: mtime,
                         append_only: true,
                     });
+                    added += 1;
                 }
             }
         }
 
         // 4) Gemini CLI: `<home>/.gemini/tmp/*/chats/session-*.json` or `.jsonl`
-        if found.len() < MAX_BACKFILL_FILES_PER_PASS {
+        {
             let gemini_tmp = home.join(".gemini").join("tmp");
             if gemini_tmp.is_dir() {
                 let mut raw = Vec::new();
-                collect_files_bounded(
-                    &gemini_tmp,
-                    4,
-                    cutoff_ms,
-                    &mut raw,
-                    MAX_BACKFILL_FILES_PER_PASS - found.len(),
-                );
+                collect_files_bounded(&gemini_tmp, 4, cutoff_ms, &mut raw, per_agent_quota * 2);
+                raw.sort_by(|a, b| b.2.cmp(&a.2));
+                let mut added = 0usize;
                 for (p, len, mtime) in raw {
+                    if added >= per_agent_quota {
+                        break;
+                    }
                     let ext = p
                         .extension()
                         .and_then(|e| e.to_str())
@@ -731,11 +731,16 @@ fn discover_recent_transcripts(
                         mtime_ms: mtime,
                         append_only: ext == "jsonl",
                     });
+                    added += 1;
                 }
             }
         }
     }
 
+    if found.len() > MAX_BACKFILL_FILES_PER_PASS {
+        found.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+        found.truncate(MAX_BACKFILL_FILES_PER_PASS);
+    }
     found
 }
 

@@ -9,8 +9,10 @@ import {
   DEFAULT_FONT_PRESET,
   DEFAULT_MOTION_LEVEL,
   DEFAULT_THEME,
+  DEFAULT_UI_SCALE,
   getCachedAppearance,
 } from "./theme";
+import { playTrackaSound } from "./utils/sound";
 import type {
   AppSettings,
   IngestStatsSnapshot,
@@ -58,6 +60,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   pill_idle_opacity: 55,
   pill_density: "standard",
   pill_border_glow: true,
+  ui_scale: DEFAULT_UI_SCALE,
+  island_persist_approval: false,
   motion_level: DEFAULT_MOTION_LEVEL,
   sound_cues: false,
 };
@@ -78,10 +82,44 @@ export default function App() {
   }));
   const lastOrderSigRef = useRef<string>("");
 
-  // Keep :root theme, font preset, motion level, and color-scheme synchronized across BOTH pill and drawer windows
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+
+  // Keep :root theme, font preset, motion level, and typography scale synchronized across BOTH pill and drawer windows
   useEffect(() => {
-    applyAppearance(settings.theme, settings.font_preset, settings.motion_level);
-  }, [settings.theme, settings.font_preset, settings.motion_level]);
+    applyAppearance(
+      settings.theme,
+      settings.font_preset,
+      settings.motion_level,
+      settings.ui_scale,
+    );
+  }, [settings.theme, settings.font_preset, settings.motion_level, settings.ui_scale]);
+
+  // Acoustic cue listener for `"native"` notification mode (runs in drawer window so sound cues
+  // remain audible even when Dynamic Island notifications are disabled or pill is hidden).
+  useEffect(() => {
+    if (windowKind !== "drawer") return;
+    let active = true;
+    let unsub: (() => void) | null = null;
+    void listen<string>("sound:cue", (ev) => {
+      if (!active || !settingsRef.current.sound_cues) return;
+      const st = ev.payload;
+      if (st === "WAITING_APPROVAL" || st === "WAITING_INPUT") {
+        playTrackaSound("attention");
+      } else if (st === "ERROR" || st === "STALLED") {
+        playTrackaSound("error");
+      } else if (st === "COMPLETED") {
+        playTrackaSound("completed");
+      }
+    }).then((fn) => {
+      if (active) unsub = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [windowKind]);
 
   useEffect(() => {
     const applySessions = (nextSessions: SessionRecord[], nextCounts?: SessionSummaryCounts) => {
@@ -97,8 +135,9 @@ export default function App() {
       };
 
       const prefersReduced =
-        typeof window !== "undefined" &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        settingsRef.current.motion_level === "off" ||
+        (typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches);
 
       const docWithVt = document as Document & {
         startViewTransition?: (cb: () => void) => unknown;

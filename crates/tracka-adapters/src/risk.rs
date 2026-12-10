@@ -235,11 +235,12 @@ fn classify_shell_at_depth(cmd: &str, depth: usize) -> CommandRiskLevel {
 
     let lower_whole = trimmed.to_ascii_lowercase();
 
-    // 1) Whole-command pipeline / obfuscation checks (catches cross-pipe patterns like `curl ... | bash` or `base64 -d | sh`)
-    if has_obfuscated_or_pipe_to_shell_execution(&lower_whole, trimmed) {
+    // 1) Whole-command pipeline / obfuscation checks (catches cross-pipe patterns like `curl ... | bash`,
+    //    `base64 -d | sh`, and nested `echo $(curl ... | sh)`!)
+    if has_obfuscated_or_pipe_to_shell_execution(&lower_whole, trimmed, depth) {
         return CommandRiskLevel::High;
     }
-    if has_secret_exfiltration_pattern(&lower_whole) {
+    if has_secret_exfiltration_pattern(&lower_whole, trimmed) {
         return CommandRiskLevel::High;
     }
 
@@ -274,7 +275,99 @@ fn classify_shell_at_depth(cmd: &str, depth: usize) -> CommandRiskLevel {
     }
 }
 
-fn has_obfuscated_or_pipe_to_shell_execution(lower_whole: &str, raw: &str) -> bool {
+fn extract_nested_substitutions(cmd: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && !in_single && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        let is_cmd_sub = !in_single && c == '$' && i + 1 < chars.len() && chars[i + 1] == '(';
+        let is_proc_sub = !in_single
+            && !in_double
+            && (c == '<' || c == '>')
+            && i + 1 < chars.len()
+            && chars[i + 1] == '(';
+        if is_cmd_sub || is_proc_sub {
+            let mut paren_depth = 1usize;
+            let mut j = i + 2;
+            let mut sub = String::new();
+            let mut sub_in_single = false;
+            let mut sub_in_double = false;
+            while j < chars.len() && paren_depth > 0 {
+                let sc = chars[j];
+                if sc == '\\' && !sub_in_single && j + 1 < chars.len() {
+                    sub.push(sc);
+                    sub.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                if sc == '\'' && !sub_in_double {
+                    sub_in_single = !sub_in_single;
+                    sub.push(sc);
+                    j += 1;
+                    continue;
+                }
+                if sc == '"' && !sub_in_single {
+                    sub_in_double = !sub_in_double;
+                    sub.push(sc);
+                    j += 1;
+                    continue;
+                }
+                if !sub_in_single && !sub_in_double {
+                    if sc == '(' {
+                        paren_depth += 1;
+                        sub.push(sc);
+                    } else if sc == ')' {
+                        paren_depth -= 1;
+                        if paren_depth > 0 {
+                            sub.push(sc);
+                        }
+                    } else {
+                        sub.push(sc);
+                    }
+                } else {
+                    sub.push(sc);
+                }
+                j += 1;
+            }
+            if !sub.trim().is_empty() {
+                subs.push(sub);
+            }
+            i = j;
+            continue;
+        }
+        if !in_single && c == '`' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == '`') {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                if inner.trim().contains(' ') || inner.trim().contains('|') {
+                    subs.push(inner);
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    subs
+}
+
+fn has_obfuscated_or_pipe_to_shell_execution(lower_whole: &str, raw: &str, depth: usize) -> bool {
     // Base64 / PowerShell encoded obfuscation helpers
     if lower_whole.contains("-encodedcommand")
         || lower_whole.contains("frombase64string")
@@ -345,6 +438,16 @@ fn has_obfuscated_or_pipe_to_shell_execution(lower_whole: &str, raw: &str) -> bo
                 {
                     return true;
                 }
+            }
+        }
+    }
+
+    // Recurse into `$(...)` / `<(...)` / backtick substitutions so `echo $(curl ... | sh)` is caught!
+    if depth < MAX_SHELL_UNWRAP_DEPTH {
+        for sub in extract_nested_substitutions(raw) {
+            let sub_lower = sub.to_ascii_lowercase();
+            if has_obfuscated_or_pipe_to_shell_execution(&sub_lower, &sub, depth + 1) {
+                return true;
             }
         }
     }
@@ -423,7 +526,7 @@ fn split_clauses_preserving_pipes(cmd: &str) -> Vec<String> {
     clauses
 }
 
-fn has_secret_exfiltration_pattern(lower_whole: &str) -> bool {
+fn has_secret_exfiltration_pattern(lower_whole: &str, raw: &str) -> bool {
     let mentions_secret = lower_whole.contains(".env")
         || lower_whole.contains(".ssh/")
         || lower_whole.contains(".ssh\\")
@@ -432,14 +535,31 @@ fn has_secret_exfiltration_pattern(lower_whole: &str) -> bool {
         || lower_whole.contains(".aws/credentials")
         || lower_whole.contains("/etc/shadow")
         || lower_whole.contains(".npmrc");
-    let mentions_egress = lower_whole.contains("curl ")
-        || lower_whole.contains("wget ")
+    if !mentions_secret {
+        return false;
+    }
+    let has_egress_prog = split_compound_shell_commands(raw).into_iter().any(|seg| {
+        let toks = tokenize_shell_words(&seg);
+        leading_program_name(&toks).is_some_and(|prog| {
+            matches!(
+                prog.as_str(),
+                "curl"
+                    | "wget"
+                    | "iwr"
+                    | "irm"
+                    | "invoke-webrequest"
+                    | "invoke-restmethod"
+                    | "scp"
+                    | "rsync"
+                    | "nc"
+                    | "ncat"
+                    | "netcat"
+            )
+        })
+    });
+    has_egress_prog
         || lower_whole.contains("invoke-webrequest")
         || lower_whole.contains("invoke-restmethod")
-        || lower_whole.contains("scp ")
-        || lower_whole.contains("nc ")
-        || lower_whole.contains("netcat ");
-    mentions_secret && mentions_egress
 }
 
 fn split_top_level_pipes(cmd: &str) -> Vec<String> {
@@ -786,10 +906,20 @@ fn has_unquoted_output_redirection(seg: &str) -> bool {
             // Note: `2>&1` redirects stderr to stdout without writing a file!
             let after: String = chars[i + 1..].iter().collect();
             let after_trim = after.trim_start();
-            if after_trim.starts_with("&1")
-                || after_trim.starts_with("/dev/null")
-                || after_trim.to_ascii_lowercase().starts_with("$null")
-                || after_trim.to_ascii_lowercase().starts_with("nul")
+            let is_exact_sink = |target: &str| {
+                let lower = after_trim.to_ascii_lowercase();
+                lower.strip_prefix(target).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with(|ch: char| {
+                            ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | ')')
+                        })
+                })
+            };
+            if is_exact_sink("&1")
+                || is_exact_sink("&2")
+                || is_exact_sink("/dev/null")
+                || is_exact_sink("$null")
+                || is_exact_sink("nul")
             {
                 i += 1;
                 continue;
@@ -816,9 +946,10 @@ fn classify_single_segment(seg: &str, depth: usize) -> CommandRiskLevel {
     if depth < MAX_SHELL_UNWRAP_DEPTH {
         if matches!(prog.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
             for (i, a) in args_lower.iter().enumerate() {
-                if (a == "-c" || a == "-lc" || (a.starts_with('-') && a.ends_with('c')))
-                    && i + 1 < args.len()
-                {
+                // Catch `-c`, `-lc`, `-ce`, `-ec`, `-euxc`, etc. (any short flag cluster containing `c`)
+                let is_c_flag = a == "-c"
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'));
+                if is_c_flag && i + 1 < args.len() {
                     let inner_risk = classify_shell_at_depth(&args[i + 1], depth + 1);
                     return if saw_sudo && inner_risk < CommandRiskLevel::Medium {
                         CommandRiskLevel::Medium
@@ -842,10 +973,42 @@ fn classify_single_segment(seg: &str, depth: usize) -> CommandRiskLevel {
                 }
             }
             for (i, a) in args_lower.iter().enumerate() {
-                if matches!(a.as_str(), "-c" | "-command") && i + 1 < args.len() {
+                if matches!(a.as_str(), "-c" | "-command" | "/c" | "/command") && i + 1 < args.len()
+                {
                     let inner = args[i + 1..].join(" ");
                     return classify_shell_at_depth(&inner, depth + 1);
                 }
+            }
+            // Positional PowerShell command (`powershell -NoProfile "Remove-Item -Recurse -Force ."`)
+            let mut j = 0;
+            let mut saw_file_flag = false;
+            while j < args_lower.len() && (args_lower[j].starts_with('-') || args_lower[j].starts_with('/')) {
+                let fl = args_lower[j].as_str();
+                j += 1;
+                if matches!(fl, "-f" | "-file" | "/f" | "/file") {
+                    saw_file_flag = true;
+                    break;
+                }
+                if matches!(
+                    fl,
+                    "-executionpolicy"
+                        | "-ep"
+                        | "-windowstyle"
+                        | "-w"
+                        | "-inputformat"
+                        | "-outputformat"
+                        | "-version"
+                        | "-configurationname"
+                        | "-workingdirectory"
+                        | "-wd"
+                ) && j < args_lower.len()
+                {
+                    j += 1;
+                }
+            }
+            if !saw_file_flag && j < args.len() {
+                let inner = args[j..].join(" ");
+                return classify_shell_at_depth(&inner, depth + 1);
             }
         }
         if prog == "eval" && !args.is_empty() {
@@ -866,6 +1029,43 @@ fn classify_single_segment(seg: &str, depth: usize) -> CommandRiskLevel {
                     let inner = args[i + 1..].join(" ");
                     return classify_shell_at_depth(&inner, depth + 1);
                 }
+            }
+            // Positional WSL execution (`wsl -d Ubuntu rm -rf /` or `wsl rm -rf /`)
+            let mut j = 0;
+            let mut is_mgmt_op = false;
+            while j < args_lower.len() && args_lower[j].starts_with('-') {
+                let fl = args_lower[j].as_str();
+                j += 1;
+                if matches!(
+                    fl,
+                    "-l" | "--list"
+                        | "-v"
+                        | "--version"
+                        | "--status"
+                        | "--help"
+                        | "-h"
+                        | "--shutdown"
+                        | "--terminate"
+                        | "-t"
+                ) {
+                    is_mgmt_op = true;
+                    break;
+                }
+                if matches!(
+                    fl,
+                    "-d" | "--distribution"
+                        | "-u"
+                        | "--user"
+                        | "--cd"
+                        | "--shell-type"
+                ) && j < args_lower.len()
+                {
+                    j += 1;
+                }
+            }
+            if !is_mgmt_op && j < args.len() {
+                let inner = args[j..].join(" ");
+                return classify_shell_at_depth(&inner, depth + 1);
             }
         }
         if prog == "xargs" && !args.is_empty() {
@@ -919,10 +1119,22 @@ fn is_high_risk_command(
     let seg_upper = raw_seg.to_ascii_uppercase();
 
     // SQL destructive statements inside CLI calls (`psql -c "DROP TABLE..."`, `sqlite3 ...`, `mysql -e ...`)
+    let is_sql_cli = matches!(
+        prog,
+        "psql" | "mysql" | "mariadb" | "sqlite3" | "sqlcmd" | "duckdb" | "clickhouse-client"
+    );
+    let has_sql_truncate = seg_upper.contains("TRUNCATE TABLE")
+        || (is_sql_cli && seg_upper.contains("TRUNCATE "))
+        || seg_upper.split("TRUNCATE ").skip(1).any(|after| {
+            let tok = after.trim_start().split_whitespace().next().unwrap_or("");
+            !tok.is_empty()
+                && !tok.starts_with('-')
+                && (tok.ends_with(';') || after.contains("CASCADE") || after.contains("RESTART"))
+        });
     if seg_upper.contains("DROP TABLE")
         || seg_upper.contains("DROP DATABASE")
         || seg_upper.contains("DROP SCHEMA")
-        || seg_upper.contains("TRUNCATE TABLE")
+        || has_sql_truncate
         || (seg_upper.contains("DELETE FROM ") && !seg_upper.contains(" WHERE "))
     {
         return true;
@@ -1052,9 +1264,13 @@ fn is_high_risk_git(raw_args: &[String], args_lower: &[String]) -> bool {
         }
         "push" => sub_raw.iter().any(|a| {
             has_short_flag_char(a, 'f')
+                || has_short_flag_char(a, 'd')
                 || a.eq_ignore_ascii_case("--force")
+                || a.eq_ignore_ascii_case("--delete")
+                || a.eq_ignore_ascii_case("--mirror")
                 || a.to_ascii_lowercase().starts_with("--force-with-lease")
-                || (!a.starts_with('-') && (a.starts_with('+') || a.contains(":+")))
+                || (!a.starts_with('-')
+                    && (a.starts_with('+') || a.starts_with(':') || a.contains(":+")))
         }),
         "branch" => sub_raw.iter().any(|a| a == "-D"),
         "stash" => sub_lower

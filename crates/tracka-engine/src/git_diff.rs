@@ -103,6 +103,20 @@ fn normalize_wsl_linux_workspace(distro: &str, raw_workspace: &str) -> Option<St
         format!("/{}", &norm[unc_prefix.len()..])
     } else if norm.starts_with('/') && !norm.starts_with("//") {
         norm
+    } else if norm.len() >= 3
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+        && norm.as_bytes()[2] == b'/'
+    {
+        // Adapters normalize WSL `/mnt/<drive>/...` paths into `D:/...` for unified display/grouping;
+        // map them cleanly back to `/mnt/<drive>/...` when invoking WSL git or building WSL paths.
+        let drive = (norm.as_bytes()[0] as char).to_ascii_lowercase();
+        let rest = norm[3..].trim_start_matches('/');
+        if rest.is_empty() {
+            format!("/mnt/{drive}")
+        } else {
+            format!("/mnt/{drive}/{rest}")
+        }
     } else {
         return None;
     };

@@ -58,7 +58,7 @@ export function SlidingTabBar<T extends string>({
             }}
             type="button"
             onClick={() => onChange(item.id)}
-            className="hud-tab-btn relative flex h-full cursor-pointer items-center gap-1 px-0.5 text-[12px]"
+            className="hud-tab-btn text-hud-sm relative flex h-full cursor-pointer items-center gap-1 px-0.5"
             style={{
               color: active ? "var(--ink)" : "var(--ink-2)",
               fontWeight: active ? 600 : 400,
@@ -67,7 +67,7 @@ export function SlidingTabBar<T extends string>({
             <span>{item.label}</span>
             {item.badge !== undefined && item.badge !== null && (
               <span
-                className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                className="font-mono-tabular text-hud-2xs rounded px-1 py-px"
                 style={{
                   background: active ? "var(--accent-soft)" : "var(--well)",
                   color: active ? "var(--accent)" : "var(--ink-3)",
@@ -136,7 +136,10 @@ export function SlidingSegmented<T extends string | number>({
     return () => ro?.disconnect();
   }, [value, itemsSignature]);
 
-  const btnHeight = size === "xs" ? "h-5.5 px-2 text-[10.5px]" : "h-6 px-2.5 text-[11px]";
+  const btnHeight =
+    size === "xs"
+      ? "h-6 px-2.5 text-hud-2xs"
+      : "h-7 px-3 text-hud-xs";
 
   return (
     <div

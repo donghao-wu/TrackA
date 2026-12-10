@@ -46,11 +46,11 @@ import {
 const DRAG_THRESHOLD_PX = 4;
 const MAX_PILL_AGENT_BADGES = 4;
 const MAX_ALERT_QUEUE = 8;
-const ALERT_STAGE_W = 356;
-const ALERT_STAGE_H = 158;
-const PEEK_STAGE_W = 320;
-const EDGE_EXPANDED_W = 204;
-const EDGE_EXPANDED_H = 44;
+const ALERT_STAGE_W = 388;
+const ALERT_STAGE_H = 180;
+const PEEK_STAGE_W = 344;
+const EDGE_EXPANDED_W = 216;
+const EDGE_EXPANDED_H = 42;
 
 interface PillAgentGroup {
   key: string;
@@ -135,6 +135,9 @@ export function PillView({
   const [rimFlashGlow, setRimFlashGlow] = useState("rgba(56, 189, 248, 0.45)");
 
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
+  const pendingCollapseReqRef = useRef<number | null>(null);
+  const prevHoveredRef = useRef(false);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCloseTimerRef = useRef<number | null>(null);
   const collapseRestoreTimerRef = useRef<number | null>(null);
@@ -238,7 +241,25 @@ export function PillView({
     });
   }, []);
 
+  const finishCollapseToResting = useCallback((reqId: number) => {
+    clearCollapseTimer();
+    pendingCollapseReqRef.current = null;
+    if (reqId !== stageReqIdRef.current) return;
+    setStageMode("resting");
+    setStageGeo(null);
+    void invoke<IslandStageResponse>("cmd_restore_pill_resting_bounds")
+      .then((res) => {
+        if (res.dock_edge !== undefined) {
+          setDockEdge(res.dock_edge);
+        }
+        setNotchWidth(res.notch_width ?? 0);
+        setNotchHeight(res.notch_height ?? 0);
+      })
+      .catch(() => {});
+  }, [clearCollapseTimer]);
+
   // Spring-collapse `.island-surface` back to resting size, then atomically shrink OS window
+  // via `transitionend` (with a 300ms fallback timer) so the 260ms spring never gets truncated.
   const collapseToResting = useCallback(
     (immediate = false) => {
       clearHoverTimers();
@@ -250,42 +271,46 @@ export function PillView({
       }
 
       setExpandedVisually(false);
-      const delayMs =
-        immediate || settingsRef.current.motion_level === "off" ? 16 : 235;
+      const isOff =
+        immediate ||
+        settingsRef.current.motion_level === "off" ||
+        (typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      if (isOff) {
+        pendingCollapseReqRef.current = null;
+        collapseRestoreTimerRef.current = window.setTimeout(() => {
+          collapseRestoreTimerRef.current = null;
+          finishCollapseToResting(reqId);
+        }, 16);
+        return;
+      }
 
+      pendingCollapseReqRef.current = reqId;
       collapseRestoreTimerRef.current = window.setTimeout(() => {
         collapseRestoreTimerRef.current = null;
-        if (reqId !== stageReqIdRef.current) return;
-        setStageMode("resting");
-        setStageGeo(null);
-        void invoke<IslandStageResponse>("cmd_restore_pill_resting_bounds")
-          .then((res) => {
-            if (res.dock_edge !== undefined) {
-              setDockEdge(res.dock_edge);
-            }
-            setNotchWidth(res.notch_width ?? 0);
-            setNotchHeight(res.notch_height ?? 0);
-          })
-          .catch(() => {});
-      }, delayMs);
+        finishCollapseToResting(reqId);
+      }, 300);
     },
-    [clearCollapseTimer, clearHoverTimers],
+    [clearCollapseTimer, clearHoverTimers, finishCollapseToResting],
   );
 
-  // Dismiss current alert (or collapse if queue becomes empty)
+  // P0-14: Pure state transition — compute next alert queue OUTSIDE React state updater
   const dismissCurrentAlert = useCallback(() => {
-    setAlertQueue((prev) => {
-      if (prev.length === 0) return prev;
-      const idx = Math.min(activeAlertIdxRef.current, prev.length - 1);
-      const next = prev.filter((_, i) => i !== idx);
-      if (next.length === 0) {
-        setActiveAlertIdx(0);
-        collapseToResting(false);
-      } else {
-        setActiveAlertIdx(Math.min(idx, next.length - 1));
-      }
-      return next;
-    });
+    const prev = alertQueueRef.current;
+    if (prev.length === 0) return;
+    const idx = Math.min(activeAlertIdxRef.current, prev.length - 1);
+    const next = prev.filter((_, i) => i !== idx);
+    alertQueueRef.current = next;
+    setAlertQueue(next);
+    if (next.length === 0) {
+      activeAlertIdxRef.current = 0;
+      setActiveAlertIdx(0);
+      collapseToResting(false);
+    } else {
+      const nextIdx = Math.min(idx, next.length - 1);
+      activeAlertIdxRef.current = nextIdx;
+      setActiveAlertIdx(nextIdx);
+    }
   }, [collapseToResting]);
 
   // Initial sync for dock edge, hardware notch bounds, pill/drawer visibility, and custom avatar
@@ -332,8 +357,10 @@ export function PillView({
     const bind = async () => {
       const u1 = await listen<IslandTransitionPayload>("island:transition", (ev) => {
         const payload = ev.payload;
-        if (!pillVisibleRef.current && !payload.is_simulation) {
-          return;
+        // Decision #2: Rust backend only emits `island:transition` when the pill is visible or
+        // temporarily popped out, so synchronize `pillVisibleRef` immediately without race drops.
+        if (!payload.suppressed_by_focus) {
+          pillVisibleRef.current = true;
         }
         const curSettings = settingsRef.current;
 
@@ -367,19 +394,21 @@ export function PillView({
           return;
         }
 
-        // Enqueue / replace in place by session_id
-        setAlertQueue((prev) => {
-          const withoutSame = prev.filter(
-            (item) => item.session.session_id !== payload.session.session_id,
-          );
-          const merged = sortAlertQueue([payload, ...withoutSame]).slice(
-            0,
-            MAX_ALERT_QUEUE,
-          );
-          const newIdx = merged.findIndex((i) => i.event_id === payload.event_id);
-          setActiveAlertIdx(newIdx >= 0 ? newIdx : 0);
-          return merged;
-        });
+        // P0-14: Pure queue merge OUTSIDE React state updater
+        const prevQueue = alertQueueRef.current;
+        const withoutSame = prevQueue.filter(
+          (item) => item.session.session_id !== payload.session.session_id,
+        );
+        const merged = sortAlertQueue([payload, ...withoutSame]).slice(
+          0,
+          MAX_ALERT_QUEUE,
+        );
+        const newIdx = merged.findIndex((i) => i.event_id === payload.event_id);
+        const clampedIdx = newIdx >= 0 ? newIdx : 0;
+        alertQueueRef.current = merged;
+        activeAlertIdxRef.current = clampedIdx;
+        setAlertQueue(merged);
+        setActiveAlertIdx(clampedIdx);
 
         clearHoverTimers();
         void expandStage("alert", ALERT_STAGE_W, ALERT_STAGE_H);
@@ -516,23 +545,57 @@ export function PillView({
       return;
     }
     const tone = islandAlertTone(activeAlert);
-    const secs = Math.max(3, Math.min(30, settings.island_auto_dismiss_secs || 6));
-    if (tone.isHighRisk) {
+    const isPersistent =
+      tone.isHighRisk ||
+      (settings.island_persist_approval &&
+        activeAlert.session.status === "WAITING_APPROVAL");
+    if (isPersistent) {
       countdownTotalRef.current = 0;
       countdownRemainingRef.current = 0;
       setCountdownRatio(1);
       return;
     }
-    const totalMs = secs * 1000;
+    const baseSecs = Math.max(3, Math.min(30, settings.island_auto_dismiss_secs || 6));
+    // PRD v0.3 §3.3: COMPLETED alerts clamp to at most 5s so benign finishes stay light
+    const effectiveSecs =
+      activeAlert.session.status === "COMPLETED" ? Math.min(baseSecs, 5) : baseSecs;
+    const totalMs = effectiveSecs * 1000;
     countdownTotalRef.current = totalMs;
     countdownRemainingRef.current = totalMs;
     setCountdownRatio(1);
-  }, [stageMode, activeAlert?.event_id, settings.island_auto_dismiss_secs]);
+  }, [
+    stageMode,
+    activeAlert?.event_id,
+    settings.island_auto_dismiss_secs,
+    settings.island_persist_approval,
+  ]);
+
+  // PRD v0.3 §3.3: leaving hover during alert guarantees at least 1.5s grace buffer before dismiss
+  useEffect(() => {
+    const wasHovered = prevHoveredRef.current;
+    prevHoveredRef.current = isHovered;
+    if (
+      wasHovered &&
+      !isHovered &&
+      stageMode === "alert" &&
+      countdownTotalRef.current > 0
+    ) {
+      const floorMs = Math.min(1500, countdownTotalRef.current);
+      if (countdownRemainingRef.current < floorMs) {
+        countdownRemainingRef.current = floorMs;
+        setCountdownRatio(floorMs / countdownTotalRef.current);
+      }
+    }
+  }, [isHovered, stageMode]);
 
   useEffect(() => {
     if (stageMode !== "alert" || !activeAlert) return;
     const tone = islandAlertTone(activeAlert);
-    if (tone.isHighRisk) return;
+    const isPersistent =
+      tone.isHighRisk ||
+      (settings.island_persist_approval &&
+        activeAlert.session.status === "WAITING_APPROVAL");
+    if (isPersistent) return;
 
     const tickMs = 100;
     const id = window.setInterval(() => {
@@ -549,7 +612,13 @@ export function PillView({
       }
     }, tickMs);
     return () => window.clearInterval(id);
-  }, [stageMode, activeAlert, isHovered, dismissCurrentAlert]);
+  }, [
+    stageMode,
+    activeAlert,
+    isHovered,
+    settings.island_persist_approval,
+    dismissCurrentAlert,
+  ]);
 
   const rootSessions = useMemo(() => {
     const idSet = new Set(sessions.map((s) => s.session_id));
@@ -654,7 +723,13 @@ export function PillView({
       if (settingsRef.current.pill_style === "edge_dock") {
         hoverOpenTimerRef.current = window.setTimeout(() => {
           hoverOpenTimerRef.current = null;
-          if (stageModeRef.current !== "resting" || drawerVisibleRef.current) return;
+          if (
+            stageModeRef.current !== "resting" ||
+            drawerVisibleRef.current ||
+            dragOriginRef.current !== null
+          ) {
+            return;
+          }
           if (settingsRef.current.island_hover_peek) {
             void expandStage(
               "peek",
@@ -664,11 +739,17 @@ export function PillView({
           } else {
             void expandStage("edge_expanded", EDGE_EXPANDED_W, EDGE_EXPANDED_H);
           }
-        }, 70);
+        }, 120);
       } else if (settingsRef.current.island_hover_peek) {
         hoverOpenTimerRef.current = window.setTimeout(() => {
           hoverOpenTimerRef.current = null;
-          if (stageModeRef.current !== "resting" || drawerVisibleRef.current) return;
+          if (
+            stageModeRef.current !== "resting" ||
+            drawerVisibleRef.current ||
+            dragOriginRef.current !== null
+          ) {
+            return;
+          }
           void expandStage(
             "peek",
             PEEK_STAGE_W,
@@ -686,6 +767,8 @@ export function PillView({
       stageModeRef.current === "peek" ||
       stageModeRef.current === "edge_expanded"
     ) {
+      // PRD v0.3 §5.1: edge_expanded stays open for 2s idle grace before gliding back to bezel
+      const leaveDelay = stageModeRef.current === "edge_expanded" ? 2000 : 280;
       hoverCloseTimerRef.current = window.setTimeout(() => {
         hoverCloseTimerRef.current = null;
         if (
@@ -694,7 +777,7 @@ export function PillView({
         ) {
           collapseToResting(false);
         }
-      }, 260);
+      }, leaveDelay);
     }
   }, [clearHoverTimers, collapseToResting]);
 
@@ -758,8 +841,11 @@ export function PillView({
     const dist = Math.hypot(e.clientX - origin.x, e.clientY - origin.y);
     if (dist >= DRAG_THRESHOLD_PX) {
       dragOriginRef.current = null;
+      const canDragStage =
+        stageModeRef.current === "resting" ||
+        stageModeRef.current === "edge_expanded";
       if (
-        stageModeRef.current !== "resting" ||
+        !canDragStage ||
         settingsRef.current.pill_style === "notch_island"
       ) {
         return;
@@ -971,15 +1057,16 @@ export function PillView({
             : "9999px 0 0 9999px",
         background: tone,
         border: "none",
-        boxShadow: `0 0 12px ${avatarMoodGlow(avatarMood)}`,
+        boxShadow: `0 0 4px ${avatarMoodGlow(avatarMood)}`,
       };
     }
 
     if (isOrb) {
+      // P0-10: 40x40 orb inside 50x50 stage; badge rendered outside `.island-surface` overflow-hidden
       return {
         ...base,
-        width: 36,
-        height: 36,
+        width: 40,
+        height: 40,
         borderRadius: "9999px",
       };
     }
@@ -1154,35 +1241,14 @@ export function PillView({
     }
 
     if (isOrb && asResting) {
-      const badgeNum = urgentCount > 0 ? urgentCount : counts.total_active;
-      const lightBadgeText =
-        urgentCount === 0 &&
-        (settings.theme === "light" || settings.theme === "graphite");
       return (
-        <div className="relative flex h-full w-full items-center justify-center">
+        <div className="flex h-full w-full items-center justify-center">
           <IslandAvatar
             avatar={settings.pill_avatar}
             mood={avatarMood}
-            size={20}
+            size={22}
             customAvatarUrl={customAvatarUrl}
           />
-          {badgeNum > 0 && (
-            <span
-              className="font-mono-tabular absolute -bottom-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-0.5 text-[9px] font-bold leading-none"
-              style={{
-                background:
-                  urgentCount > 0
-                    ? hasCrimsonAlert
-                      ? "var(--st-error)"
-                      : "var(--st-wait)"
-                    : "var(--accent)",
-                color: lightBadgeText ? "#ffffff" : "#090a0d",
-                boxShadow: "0 0 0 1.5px var(--shell-solid)",
-              }}
-            >
-              {badgeNum > 9 ? "9+" : badgeNum}
-            </span>
-          )}
         </div>
       );
     }
@@ -1271,7 +1337,6 @@ export function PillView({
               }}
               className="pill-hover-reveal hidden h-5 w-5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
               style={{ color: "var(--ink-3)" }}
-              title={`收进${traySurfaceLabel()}`}
               aria-label={`收进${traySurfaceLabel()}`}
             >
               <CloseIcon size={10} />
@@ -1352,7 +1417,6 @@ export function PillView({
             }}
             className="pill-hover-reveal hidden h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
             style={{ color: "var(--ink-3)" }}
-            title={`收进${traySurfaceLabel()}`}
             aria-label={`收进${traySurfaceLabel()}`}
           >
             <CloseIcon size={10} />
@@ -1362,62 +1426,96 @@ export function PillView({
     );
   };
 
+  const orbBadgeNum = urgentCount > 0 ? urgentCount : counts.total_active;
+  const orbLightBadgeText =
+    urgentCount === 0 &&
+    (settings.theme === "light" || settings.theme === "graphite");
+  const showOrbExternalBadge =
+    isOrb && !isExpandedStage && orbBadgeNum > 0;
+
   return (
     <div
       className={`flex h-screen w-screen ${stageAlignClass}`}
       onMouseEnter={handleStageMouseEnter}
       onMouseLeave={handleStageMouseLeave}
     >
-      <div
-        role="button"
-        tabIndex={0}
-        data-hovered={isHovered ? "true" : undefined}
-        onPointerDown={handleBodyPointerDown}
-        onPointerMove={handleBodyPointerMove}
-        onPointerUp={handleBodyPointerUp}
-        onKeyDown={handleBodyKeyDown}
-        className={`pill-shell island-surface group ${
-          hasHardwareNotch ? "island-notch-dark" : ""
-        } ${
-          isAlertTicker || stageMode !== "resting" || isNotch || isOrb
-            ? "pill-alert"
-            : "pill-calm"
-        } ${isRimFlashing ? "island-rim-flash" : ""} ${
-          showShimmer ? "island-border-shimmer" : ""
-        } ${
-          stageMode === "resting" ? "cursor-grab active:cursor-grabbing" : "cursor-default"
-        }`}
-        style={surfaceStyle}
-        title={
-          stageMode === "resting"
-            ? stats
-              ? `TrackA · ${fullHint} (点击展开 / 按住拖动 · :${stats.port})`
-              : `TrackA · ${fullHint} (点击展开 / 按住拖动)`
-            : undefined
-        }
-        aria-label={`TrackA 灵动岛，${fullHint}`}
-      >
-        {stageMode === "alert" && expandedVisually && alertQueue.length > 0 ? (
-          <IslandAlertCard
-            queue={alertQueue}
-            activeIndex={activeAlertIdx}
-            onSelectIndex={setActiveAlertIdx}
-            onDismissCurrent={dismissCurrentAlert}
-            autoDismissSecs={settings.island_auto_dismiss_secs}
-            paused={isHovered}
-            progressRatio={countdownRatio}
-          />
-        ) : stageMode === "peek" && expandedVisually ? (
-          <IslandPeekCard
-            sessions={rootSessions}
-            counts={counts}
-            nowMs={nowMs}
-            onClosePeek={() => collapseToResting(false)}
-          />
-        ) : stageMode === "edge_expanded" && expandedVisually ? (
-          renderRestingCapsuleInner(false)
-        ) : (
-          renderRestingCapsuleInner(false)
+      <div className={isOrb && !isExpandedStage ? "relative inline-flex" : "contents"}>
+        <div
+          ref={surfaceRef}
+          role="button"
+          tabIndex={0}
+          data-hovered={isHovered ? "true" : undefined}
+          onPointerDown={handleBodyPointerDown}
+          onPointerMove={handleBodyPointerMove}
+          onPointerUp={handleBodyPointerUp}
+          onKeyDown={handleBodyKeyDown}
+          onTransitionEnd={(e) => {
+            if (
+              e.target === surfaceRef.current &&
+              (e.propertyName === "width" || e.propertyName === "height") &&
+              pendingCollapseReqRef.current !== null &&
+              !expandedVisually
+            ) {
+              finishCollapseToResting(pendingCollapseReqRef.current);
+            }
+          }}
+          className={`pill-shell island-surface group ${
+            hasHardwareNotch ? "island-notch-dark" : ""
+          } ${
+            isAlertTicker || stageMode !== "resting" || isNotch || isOrb
+              ? "pill-alert"
+              : "pill-calm"
+          } ${isRimFlashing ? "island-rim-flash" : ""} ${
+            showShimmer ? "island-border-shimmer" : ""
+          } ${
+            stageMode === "resting" || stageMode === "edge_expanded"
+              ? "cursor-grab active:cursor-grabbing"
+              : "cursor-default"
+          }`}
+          style={surfaceStyle}
+          aria-label={`TrackA 灵动岛，${fullHint}${stats ? ` (:${stats.port})` : ""}`}
+        >
+          {stageMode === "alert" && expandedVisually && alertQueue.length > 0 ? (
+            <IslandAlertCard
+              queue={alertQueue}
+              activeIndex={activeAlertIdx}
+              onSelectIndex={setActiveAlertIdx}
+              onDismissCurrent={dismissCurrentAlert}
+              autoDismissSecs={settings.island_auto_dismiss_secs}
+              persistApproval={settings.island_persist_approval}
+              paused={isHovered}
+              progressRatio={countdownRatio}
+            />
+          ) : stageMode === "peek" && expandedVisually ? (
+            <IslandPeekCard
+              sessions={rootSessions}
+              counts={counts}
+              nowMs={nowMs}
+              onClosePeek={() => collapseToResting(false)}
+            />
+          ) : stageMode === "edge_expanded" && expandedVisually ? (
+            renderRestingCapsuleInner(false)
+          ) : (
+            renderRestingCapsuleInner(false)
+          )}
+        </div>
+        {/* P0-10: Rendered as sibling outside `.island-surface` (`overflow: hidden`) so badge is 100% unclipped */}
+        {showOrbExternalBadge && (
+          <span
+            className="font-mono-tabular pointer-events-none absolute -bottom-0.5 -right-0.5 z-10 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold leading-none"
+            style={{
+              background:
+                urgentCount > 0
+                  ? hasCrimsonAlert
+                    ? "var(--st-error)"
+                    : "var(--st-wait)"
+                  : "var(--accent)",
+              color: orbLightBadgeText ? "#ffffff" : "#090a0d",
+              boxShadow: "0 0 0 1.5px var(--shell-solid)",
+            }}
+          >
+            {orbBadgeNum > 9 ? "9+" : orbBadgeNum}
+          </span>
         )}
       </div>
     </div>

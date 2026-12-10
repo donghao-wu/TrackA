@@ -290,10 +290,17 @@ mod macos_vault {
             let out = child
                 .wait_with_output()
                 .map_err(|e| PlatformError::WindowOp(format!("macOS Keychain 写入异常: {e}")))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // `/usr/bin/security -i` can exit 0 at EOF even when an interactive command fails and
+            // prints `security: SecKeychainItem...` to stderr; treat non-empty error stderr as failure.
+            if !out.status.success() || !err_str.is_empty() {
+                let msg = if err_str.is_empty() {
+                    format!("exit={:?}", out.status.code())
+                } else {
+                    err_str
+                };
                 return Err(PlatformError::WindowOp(format!(
-                    "macOS Keychain 写入失败: {err}"
+                    "macOS Keychain 写入失败: {msg}"
                 )));
             }
             Ok(())
@@ -307,7 +314,19 @@ mod macos_vault {
                 .output()
                 .map_err(|e| PlatformError::WindowOp(format!("读取 macOS Keychain 失败: {e}")))?;
             if !out.status.success() {
-                return Ok(None);
+                let code = out.status.code();
+                let err_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let err_lower = err_str.to_ascii_lowercase();
+                // Exit code 44 = errSecItemNotFound -> legitimate "key not configured"
+                if code == Some(44)
+                    || err_lower.contains("could not be found")
+                    || err_lower.contains("item could not be found")
+                {
+                    return Ok(None);
+                }
+                return Err(PlatformError::WindowOp(format!(
+                    "macOS Keychain 访问被拒绝或已锁定 (exit={code:?}): {err_str}"
+                )));
             }
             let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if raw.is_empty() {

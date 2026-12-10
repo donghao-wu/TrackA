@@ -1,4 +1,6 @@
 use crate::storage::{SessionStore, StorageError};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tracka_adapters::cleaner::{
     is_safe_local_file_path, project_name_from_workspace, read_git_branch,
     sanitize_prompt_for_goal, scrub_secrets,
@@ -8,6 +10,45 @@ use tracka_protocol::{
     AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, GoalSource, HostWindowRef,
     SessionFlags, SessionRecord, SessionStatus, StepItem, TokenTurnUsage,
 };
+
+const MAX_TURN_BASELINE_ENTRIES: usize = 512;
+
+/// Tracks per-turn baseline `(tool_call_count, modified_files_len, turn_started_at_ms)`
+/// so the PRD `<8s` short-turn anti-noise rule evaluates **current-turn** delta rather than
+/// lifetime totals (preventing Turn 2+ quick Q&As from falsely triggering unread badges).
+fn turn_baselines() -> &'static Mutex<HashMap<String, (u32, usize, Option<i64>)>> {
+    static MAP: OnceLock<Mutex<HashMap<String, (u32, usize, Option<i64>)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_turn_baseline(session_id: &str, tools: u32, files: usize, turn_started_at_ms: Option<i64>) {
+    if let Ok(mut map) = turn_baselines().lock() {
+        if map.len() >= MAX_TURN_BASELINE_ENTRIES && !map.contains_key(session_id) {
+            map.clear();
+        }
+        map.insert(session_id.to_string(), (tools, files, turn_started_at_ms));
+    }
+}
+
+fn current_turn_deltas(rec: &SessionRecord) -> (u32, usize) {
+    if let Ok(map) = turn_baselines().lock() {
+        if let Some(&(base_tools, base_files, base_ts)) = map.get(&rec.session_id) {
+            if base_ts == rec.turn_started_at_ms {
+                return (
+                    rec.context.tool_call_count.saturating_sub(base_tools),
+                    rec.context.modified_files.len().saturating_sub(base_files),
+                );
+            }
+        }
+    }
+    (rec.context.tool_call_count, rec.context.modified_files.len())
+}
+
+fn clear_turn_baseline(session_id: &str) {
+    if let Ok(mut map) = turn_baselines().lock() {
+        map.remove(session_id);
+    }
+}
 
 fn build_cursor_deep_link(workspace_path: &str) -> String {
     let normalized = workspace_path
@@ -260,6 +301,10 @@ pub fn apply_normalized_event(
             })
             .collect();
     }
+    let pre_event_tool_count = rec.context.tool_call_count;
+    let pre_event_file_count = rec.context.modified_files.len();
+    let mut this_event_modified_file = false;
+
     if ev.increment_tool_count {
         rec.context.tool_call_count = rec.context.tool_call_count.saturating_add(1);
     }
@@ -268,6 +313,7 @@ pub fn apply_normalized_event(
     }
     if let Some(file_raw) = ev.modified_file {
         let rel = relativize_file(&file_raw, rec.workspace_path.as_deref());
+        this_event_modified_file = true;
         if !rec.context.modified_files.contains(&rel) {
             if rec.context.modified_files.len() >= MAX_MODIFIED_FILES {
                 rec.context.modified_files.remove(0);
@@ -294,6 +340,12 @@ pub fn apply_normalized_event(
         rec.turn_started_at_ms = Some(ev.timestamp_ms);
         rec.flags.unread = false;
         rec.nag_sent = false;
+        record_turn_baseline(
+            &rec.session_id,
+            pre_event_tool_count,
+            pre_event_file_count,
+            rec.turn_started_at_ms,
+        );
     }
 
     // 4) Eager transcript delta sync on Stop / completion so latest conclusion & summary are ready immediately
@@ -301,6 +353,7 @@ pub fn apply_normalized_event(
         ev.status_transition,
         Some(SessionStatus::Completed) | Some(SessionStatus::Error)
     ) {
+        let mut recorded_exact_tokens = false;
         if let Some(ref tp) = rec.transcript_path {
             let host_tp = resolve_host_readable_path(tp, &rec.environment);
             if is_safe_local_file_path(&host_tp, &rec.environment) {
@@ -347,11 +400,14 @@ pub fn apply_normalized_event(
                         ) {
                             rec.latest_context_tokens = ctx_w;
                             rec.total_session_tokens = tot_w;
+                            recorded_exact_tokens = true;
                         }
                     }
                 }
             }
-        } else if ev.status_transition == Some(SessionStatus::Completed)
+        }
+        if !recorded_exact_tokens
+            && ev.status_transition == Some(SessionStatus::Completed)
             && matches!(rec.agent, AgentKind::Cursor | AgentKind::Custom(_))
         {
             // Hook-only agent without a local transcript file: record heuristic `~` estimated turn
@@ -430,14 +486,16 @@ pub fn apply_normalized_event(
             }
             SessionStatus::Completed => {
                 rec.active_subagent_count = 0;
-                // PRD §5 short-turn anti-noise rule: turns <8s with minimal tool work don't spam unread badges
+                // PRD §5 short-turn anti-noise rule: turns <8s with minimal THIS-TURN tool/file work don't spam unread badges
                 let turn_elapsed = rec
                     .turn_started_at_ms
                     .map(|start| ev.timestamp_ms.saturating_sub(start))
                     .unwrap_or(SHORT_TURN_SUPPRESS_MS);
+                let (turn_tools, turn_new_files) = current_turn_deltas(&rec);
                 let is_substantive = turn_elapsed >= SHORT_TURN_SUPPRESS_MS
-                    || rec.context.tool_call_count >= 2
-                    || !rec.context.modified_files.is_empty();
+                    || turn_tools >= 2
+                    || turn_new_files > 0
+                    || this_event_modified_file;
                 rec.flags.unread = is_substantive;
             }
             SessionStatus::Running | SessionStatus::Idle => {
@@ -482,6 +540,7 @@ pub fn apply_normalized_event(
     if rec.flags.archived {
         rec.status = SessionStatus::Archived;
         rec.flags.unread = false;
+        clear_turn_baseline(&rec.session_id);
     }
 
     // Eagerly resolve native session name on initial creation or key turn milestones

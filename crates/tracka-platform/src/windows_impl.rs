@@ -1,15 +1,17 @@
 use crate::{
     FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorChangeCallback, MonitorRect,
-    PlatformBridge, PlatformError,
+    NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 use tracka_protocol::HostWindowRef;
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE,
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -17,23 +19,29 @@ use windows::Win32::Graphics::Dwm::{
     DWM_BLURBEHIND,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
+    BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, IsZoomed, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
@@ -51,8 +59,13 @@ pub struct Win32PlatformBridge;
 
 static FOREGROUND_LISTENERS: OnceLock<Mutex<Vec<ForegroundCallback>>> = OnceLock::new();
 static MONITOR_LISTENERS: OnceLock<Mutex<Vec<MonitorChangeCallback>>> = OnceLock::new();
+static HOVER_LISTENERS: OnceLock<Mutex<Vec<NativeHoverCallback>>> = OnceLock::new();
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
-static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool)>> = OnceLock::new();
+static HOVER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+static PILL_HWND_HANDLE: AtomicUsize = AtomicUsize::new(0);
+// P0-5: include `window_title` so switching tabs inside Windows Terminal / VS Code / Cursor
+// fires foreground change notifications and triggers 3-second Dwell Auto-Ack!
+static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool, String)>> = OnceLock::new();
 static LAST_MONITOR_RECTS: OnceLock<Mutex<Vec<MonitorRect>>> = OnceLock::new();
 
 fn listeners_vec() -> &'static Mutex<Vec<ForegroundCallback>> {
@@ -63,8 +76,12 @@ fn monitor_listeners_vec() -> &'static Mutex<Vec<MonitorChangeCallback>> {
     MONITOR_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn last_watched_state() -> &'static Mutex<(usize, bool)> {
-    LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false)))
+fn hover_listeners_vec() -> &'static Mutex<Vec<NativeHoverCallback>> {
+    HOVER_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn last_watched_state() -> &'static Mutex<(usize, bool, String)> {
+    LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false, String::new())))
 }
 
 fn last_monitor_rects() -> &'static Mutex<Vec<MonitorRect>> {
@@ -154,12 +171,12 @@ fn dispatch_foreground_info(hwnd: HWND, force_if_same_hwnd: bool) {
     if info.process_id == std::process::id() {
         return;
     }
-    let state_pair = (info.hwnd, info.is_fullscreen);
+    let state_tuple = (info.hwnd, info.is_fullscreen, info.window_title.clone());
     if let Ok(mut last) = last_watched_state().lock() {
-        if !force_if_same_hwnd && *last == state_pair {
+        if !force_if_same_hwnd && *last == state_tuple {
             return;
         }
-        *last = state_pair;
+        *last = state_tuple;
     }
     let cbs: Vec<ForegroundCallback> = listeners_vec()
         .lock()
@@ -497,6 +514,129 @@ unsafe fn apply_transparent_borderless_dwm(hwnd: HWND) {
     }
 }
 
+fn ensure_win32_hover_watcher_thread() {
+    HOVER_WATCHER_STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("tracka-win32-hover-bridge".to_string())
+            .spawn(|| {
+                let mut prev_hovered = false;
+                let mut prev_x: i32 = i32::MIN;
+                let mut prev_y: i32 = i32::MIN;
+                loop {
+                    let raw = PILL_HWND_HANDLE.load(Ordering::Relaxed);
+                    if raw == 0 {
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                    if !visible {
+                        if prev_hovered {
+                            prev_hovered = false;
+                            prev_x = i32::MIN;
+                            prev_y = i32::MIN;
+                            let cbs: Vec<NativeHoverCallback> = hover_listeners_vec()
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            for cb in cbs {
+                                cb("pill", NativeHoverEvent { hovered: false, x: -1.0, y: -1.0 });
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+
+                    let mut rect = RECT::default();
+                    let mut pt = POINT::default();
+                    let ok = unsafe {
+                        GetWindowRect(hwnd, &mut rect).is_ok() && GetCursorPos(&mut pt).is_ok()
+                    };
+                    if ok {
+                        let inside = pt.x >= rect.left
+                            && pt.x < rect.right
+                            && pt.y >= rect.top
+                            && pt.y < rect.bottom;
+                        let local_px_x = pt.x - rect.left;
+                        let local_px_y = pt.y - rect.top;
+                        let changed = inside != prev_hovered
+                            || (inside && (local_px_x != prev_x || local_px_y != prev_y));
+                        if changed {
+                            prev_hovered = inside;
+                            prev_x = local_px_x;
+                            prev_y = local_px_y;
+                            let dpi = unsafe { GetDpiForWindow(hwnd) };
+                            let scale = if dpi >= 96 { (dpi as f64) / 96.0 } else { 1.0 };
+                            let ev = if inside {
+                                NativeHoverEvent {
+                                    hovered: true,
+                                    x: (local_px_x as f64) / scale,
+                                    y: (local_px_y as f64) / scale,
+                                }
+                            } else {
+                                NativeHoverEvent {
+                                    hovered: false,
+                                    x: -1.0,
+                                    y: -1.0,
+                                }
+                            };
+                            let cbs: Vec<NativeHoverCallback> = hover_listeners_vec()
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            for cb in cbs {
+                                cb("pill", ev);
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if prev_hovered { 45 } else { 85 }));
+                }
+            });
+    });
+}
+
+fn write_win32_clipboard_utf16(text: &str) -> Result<bool, PlatformError> {
+    let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
+    wide.push(0);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..4 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+        if !opened {
+            return Err(PlatformError::WindowOp("无法打开 Windows 剪贴板".to_string()));
+        }
+
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return Err(PlatformError::WindowOp("剪贴板内存分配失败".to_string()));
+        };
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            return Err(PlatformError::WindowOp("剪贴板内存锁定失败".to_string()));
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))).is_err() {
+            let _ = GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            return Err(PlatformError::WindowOp("写入 Windows 剪贴板失败".to_string()));
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(true)
+}
+
 impl PlatformBridge for Win32PlatformBridge {
     fn configure_transparent_undecorated_window(
         &self,
@@ -516,6 +656,7 @@ impl PlatformBridge for Win32PlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null HWND".to_string()));
         }
+        PILL_HWND_HANDLE.store(raw_window_handle, Ordering::Relaxed);
         unsafe {
             let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
             let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -547,6 +688,7 @@ impl PlatformBridge for Win32PlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null HWND".to_string()));
         }
+        PILL_HWND_HANDLE.store(raw_window_handle, Ordering::Relaxed);
         unsafe {
             let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
             let cur_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -607,6 +749,7 @@ impl PlatformBridge for Win32PlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null HWND".to_string()));
         }
+        PILL_HWND_HANDLE.store(raw_window_handle, Ordering::Relaxed);
         unsafe {
             let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
             let _ = SetWindowPos(
@@ -618,6 +761,8 @@ impl PlatformBridge for Win32PlatformBridge {
                 height as i32,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
+            // Re-assert borderless transparent DWM attributes so Win11 never re-paints a rectangular border on resize/DPI shift
+            apply_transparent_borderless_dwm(hwnd);
         }
         Ok(())
     }
@@ -664,6 +809,36 @@ impl PlatformBridge for Win32PlatformBridge {
         }
         ensure_win32_watcher_thread();
         Ok(())
+    }
+
+    fn start_native_hover_watcher(&self, callback: NativeHoverCallback) -> Result<(), PlatformError> {
+        if let Ok(mut list) = hover_listeners_vec().lock() {
+            list.push(callback);
+        }
+        ensure_win32_hover_watcher_thread();
+        Ok(())
+    }
+
+    fn copy_text_to_clipboard(&self, text: &str) -> Result<bool, PlatformError> {
+        write_win32_clipboard_utf16(text)
+    }
+
+    fn scale_factor_for_point(&self, x: i32, y: i32) -> Option<f64> {
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_invalid() {
+                return None;
+            }
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                Some(((dpi_x as f64) / 96.0).clamp(1.0, 4.0))
+            } else {
+                None
+            }
+        }
     }
 
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError> {

@@ -119,7 +119,7 @@ export function HudTooltip({
           <div
             ref={tipRef}
             role="tooltip"
-            className="hud-tooltip pointer-events-none fixed z-[9999] max-w-[260px] rounded-md px-2 py-1 text-[10.5px] leading-snug"
+            className="hud-tooltip text-hud-xs pointer-events-none fixed z-[9999] max-w-[280px] rounded-md px-2.5 py-1.5"
             data-placement={pos?.actualPlacement ?? placement}
             style={{
               left: pos ? `${pos.left}px` : "-9999px",

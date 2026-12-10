@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tracka_adapters::cleaner::{scrub_secrets, truncate_chars};
+use tracka_adapters::cleaner::{is_safe_local_file_path, scrub_secrets, truncate_chars};
 use tracka_adapters::resolve_home_for_env;
 use tracka_protocol::{AgentKind, EnvContext, SessionRecord};
 
@@ -54,16 +54,18 @@ fn strip_agent_prefix<'a>(session_id: &'a str, prefix: &str) -> Option<&'a str> 
 /// (e.g. `<root>/brain/<conv-id>/.system_generated/logs/transcript.jsonl`), falling back to `<home>/.gemini/antigravity`.
 fn resolve_antigravity_summaries_db(rec: &SessionRecord) -> Option<PathBuf> {
     if let Some(ref tp) = rec.transcript_path {
-        let p = Path::new(tp);
-        for ancestor in p.ancestors() {
-            if ancestor
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("antigravity"))
-            {
-                let candidate = ancestor.join("conversation_summaries.db");
-                if candidate.is_file() {
-                    return Some(candidate);
+        let host_tp = tracka_adapters::resolve_host_readable_path(tp, &rec.environment);
+        if is_safe_local_file_path(&host_tp, &rec.environment) {
+            for ancestor in host_tp.ancestors() {
+                if ancestor
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("antigravity"))
+                {
+                    let candidate = ancestor.join("conversation_summaries.db");
+                    if is_safe_local_file_path(&candidate, &rec.environment) && candidate.is_file() {
+                        return Some(candidate);
+                    }
                 }
             }
         }
@@ -74,7 +76,8 @@ fn resolve_antigravity_summaries_db(rec: &SessionRecord) -> Option<PathBuf> {
         .join(".gemini")
         .join("antigravity")
         .join("conversation_summaries.db");
-    candidate.is_file().then_some(candidate)
+    (is_safe_local_file_path(&candidate, &rec.environment) && candidate.is_file())
+        .then_some(candidate)
 }
 
 /// Queries an Antigravity `conversation_summaries.db` SQLite database for a conversation's title,
@@ -201,28 +204,43 @@ pub fn lookup_codex_title_in_index(index_path: &Path, thread_id: &str) -> Option
     }
     let mut file = File::open(index_path).ok()?;
     let len = file.metadata().ok()?.len();
-    if len > MAX_CODEX_INDEX_TAIL_BYTES {
+    let sought_mid_file = len > MAX_CODEX_INDEX_TAIL_BYTES;
+    if sought_mid_file {
         let _ = file.seek(SeekFrom::Start(len - MAX_CODEX_INDEX_TAIL_BYTES));
     }
-    let reader = BufReader::new(file.take(MAX_CODEX_INDEX_TAIL_BYTES));
+    let mut reader = BufReader::new(file.take(MAX_CODEX_INDEX_TAIL_BYTES));
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(512);
+    if sought_mid_file {
+        // Discard partial first line (which may start mid-UTF-8 multibyte sequence) without failing UTF-8 decoding
+        let _ = reader.read_until(b'\n', &mut raw_buf);
+        raw_buf.clear();
+    }
     let mut latest: Option<String> = None;
-    for line in reader.lines().map_while(Result::ok) {
-        if !line.contains(thread_id) {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if v.get("id").and_then(Value::as_str) == Some(thread_id) {
-            if let Some(name) = v
-                .get("thread_name")
-                .or_else(|| v.get("title"))
-                .and_then(Value::as_str)
-            {
-                if let Some(clean) = clean_title(name) {
-                    latest = Some(clean);
+    loop {
+        raw_buf.clear();
+        match reader.read_until(b'\n', &mut raw_buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&raw_buf);
+                if !line.contains(thread_id) {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                if v.get("id").and_then(Value::as_str) == Some(thread_id) {
+                    if let Some(name) = v
+                        .get("thread_name")
+                        .or_else(|| v.get("title"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(clean) = clean_title(name) {
+                            latest = Some(clean);
+                        }
+                    }
                 }
             }
+            Err(_) => break,
         }
     }
     latest
@@ -232,30 +250,46 @@ fn lookup_codex_title(rec: &SessionRecord) -> Option<String> {
     let thread_id = strip_agent_prefix(&rec.session_id, "codex:")?;
     // If transcript_path lives under `<home>/.codex/sessions/...`, infer `<home>/.codex/session_index.jsonl` first
     if let Some(ref tp) = rec.transcript_path {
-        for ancestor in Path::new(tp).ancestors() {
-            if ancestor
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(".codex"))
-            {
-                let idx = ancestor.join("session_index.jsonl");
-                if let Some(t) = lookup_codex_title_in_index(&idx, thread_id) {
-                    return Some(t);
+        let host_tp = tracka_adapters::resolve_host_readable_path(tp, &rec.environment);
+        if is_safe_local_file_path(&host_tp, &rec.environment) {
+            for ancestor in host_tp.ancestors() {
+                if ancestor
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(".codex"))
+                {
+                    let idx = ancestor.join("session_index.jsonl");
+                    if is_safe_local_file_path(&idx, &rec.environment) {
+                        if let Some(t) = lookup_codex_title_in_index(&idx, thread_id) {
+                            return Some(t);
+                        }
+                    }
                 }
             }
         }
     }
     let home = resolve_home_for_env(&rec.environment)?;
     let idx = home.join(".codex").join("session_index.jsonl");
+    if !is_safe_local_file_path(&idx, &rec.environment) {
+        return None;
+    }
     lookup_codex_title_in_index(&idx, thread_id)
 }
 
 fn lookup_claude_index_title(rec: &SessionRecord) -> Option<String> {
+    // Claude JSONL `custom-title` / `agent-name` deltas are fresher than `sessions-index.json`,
+    // so only consult the index file when `session_title` hasn't been populated yet.
+    if rec.session_title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
     let sid = strip_agent_prefix(&rec.session_id, "claude:")?;
     let tp = rec.transcript_path.as_deref()?;
     let host_tp = tracka_adapters::resolve_host_readable_path(tp, &rec.environment);
+    if !is_safe_local_file_path(&host_tp, &rec.environment) {
+        return None;
+    }
     let idx_path = host_tp.parent()?.join("sessions-index.json");
-    if !idx_path.is_file() {
+    if !is_safe_local_file_path(&idx_path, &rec.environment) || !idx_path.is_file() {
         return None;
     }
     let file = File::open(&idx_path).ok()?;

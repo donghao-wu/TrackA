@@ -9,6 +9,7 @@ import {
   type SessionSummaryCounts,
 } from "../types";
 import { AgentLogo, JumpIcon } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 
 function sessionSortWeight(s: SessionRecord): number {
   if (s.status === "WAITING_APPROVAL" && s.risk_level === "high") return 6;
@@ -54,9 +55,9 @@ function statusMeta(s: SessionRecord): {
 
 export function computePeekStageHeight(activeCount: number): number {
   const rows = Math.min(Math.max(activeCount, 1), 4);
-  if (activeCount === 0) return 118;
-  // Header 34 + rows * 34 + footer 34 + stage padding & border 24
-  return Math.min(244, 92 + rows * 34);
+  if (activeCount === 0) return 132;
+  // Header 36 + rows * 38 + footer 38 + stage padding & border 24
+  return Math.min(280, 102 + rows * 38);
 }
 
 interface IslandPeekCardProps {
@@ -100,13 +101,13 @@ export function IslandPeekCard({
       <div className="flex items-center justify-between gap-2 pb-1.5">
         <div className="flex items-center gap-1.5">
           <span
-            className="text-[11.5px] font-semibold tracking-tight"
+            className="text-hud-sm font-semibold tracking-tight"
             style={{ color: "var(--ink)" }}
           >
             TrackA 速览
           </span>
           <span
-            className="font-mono-tabular text-[10.5px]"
+            className="font-mono-tabular text-hud-xs"
             style={{ color: "var(--ink-3)" }}
           >
             {counts.waiting_action + counts.error > 0
@@ -120,7 +121,7 @@ export function IslandPeekCard({
         </div>
         {hiddenCount > 0 && (
           <span
-            className="font-mono-tabular text-[10px]"
+            className="font-mono-tabular text-hud-2xs"
             style={{ color: "var(--ink-3)" }}
           >
             +{hiddenCount} 更多
@@ -137,70 +138,75 @@ export function IslandPeekCard({
             const title = getSessionDisplayTitle(s);
             const showProj = hasDistinctProjectBadge(s, title);
             return (
-              <button
+              <HudTooltip
                 key={s.session_id}
-                type="button"
-                data-pill-no-drag
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleJump(s.session_id);
-                }}
-                className="hud-row-interactive group flex h-[30px] w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left"
-                style={{
-                  background: urgent ? "var(--well)" : "transparent",
-                }}
-                title={
+                content={
                   showProj
                     ? `点击秒跳 ${title} (${s.project_name})`
                     : `点击秒跳 ${title}`
                 }
+                placement="top"
+                className="w-full"
               >
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className={`led-dot ${meta.led}`} />
-                  <AgentLogo agent={s.agent} size={13} />
-                  <span
-                    className="max-w-[144px] truncate text-[11.5px] font-medium"
-                    style={{ color: "var(--ink)" }}
-                  >
-                    {title}
-                  </span>
-                  {showProj && (
+                <button
+                  type="button"
+                  data-pill-no-drag
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleJump(s.session_id);
+                  }}
+                  className="hud-row-interactive group flex h-[34px] w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left"
+                  style={{
+                    background: urgent ? "var(--well)" : "transparent",
+                  }}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={`led-dot ${meta.led}`} />
+                    <AgentLogo agent={s.agent} size={14} />
                     <span
-                      className="font-mono-tabular max-w-[64px] shrink-0 truncate text-[9.5px]"
+                      className="text-hud-sm max-w-[154px] truncate font-medium"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      {title}
+                    </span>
+                    {showProj && (
+                      <span
+                        className="font-mono-tabular text-hud-2xs max-w-[70px] shrink-0 truncate"
+                        style={{ color: "var(--ink-3)" }}
+                      >
+                        {s.project_name}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      className="text-hud-xs font-medium"
+                      style={{ color: meta.color }}
+                    >
+                      {meta.label}
+                    </span>
+                    <span
+                      className="font-mono-tabular text-hud-2xs"
                       style={{ color: "var(--ink-3)" }}
                     >
-                      {s.project_name}
+                      {formatElapsed(s.status_changed_at_ms, nowMs)}
                     </span>
-                  )}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <span
-                    className="text-[10.5px] font-medium"
-                    style={{ color: meta.color }}
-                  >
-                    {meta.label}
-                  </span>
-                  <span
-                    className="font-mono-tabular text-[10px]"
-                    style={{ color: "var(--ink-3)" }}
-                  >
-                    {formatElapsed(s.status_changed_at_ms, nowMs)}
-                  </span>
-                  <span
-                    className="opacity-0 transition-opacity group-hover:opacity-100 group-data-[native-hover=true]:opacity-100"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    <JumpIcon size={10} />
-                  </span>
-                </div>
-              </button>
+                    <span
+                      className="opacity-0 transition-opacity group-hover:opacity-100 group-data-[native-hover=true]:opacity-100"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      <JumpIcon size={11} />
+                    </span>
+                  </div>
+                </button>
+              </HudTooltip>
             );
           })}
         </div>
       ) : (
         <div
-          className="flex flex-1 items-center justify-center text-[11px]"
+          className="text-hud-xs flex flex-1 items-center justify-center"
           style={{ color: "var(--ink-3)" }}
         >
           暂无活跃 Agent 会话，点击下方打开控制面板
@@ -212,7 +218,7 @@ export function IslandPeekCard({
         className="mt-1.5 flex items-center justify-between border-t pt-1.5"
         style={{ borderColor: "var(--hairline)" }}
       >
-        <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+        <span className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
           点击任意会话秒跳窗口
         </span>
         <button
@@ -222,7 +228,7 @@ export function IslandPeekCard({
             e.stopPropagation();
             handleOpenDrawer();
           }}
-          className="hud-btn cursor-pointer rounded px-2 py-0.5 text-[10.5px] font-medium"
+          className="hud-btn text-hud-xs cursor-pointer rounded px-2.5 py-0.5 font-medium"
           style={{
             background: "var(--accent-soft)",
             color: "var(--accent)",

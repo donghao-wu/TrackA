@@ -130,6 +130,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let home = self.resolve_home(env)?;
         let claude_dir = home.join(".claude");
         let cfg = claude_settings_path(&home);
+        #[allow(unused_mut)]
         let mut installed = claude_dir.exists();
         #[cfg(target_os = "macos")]
         if !installed && self.home_override.is_none() && !matches!(env, EnvContext::Wsl { .. }) {

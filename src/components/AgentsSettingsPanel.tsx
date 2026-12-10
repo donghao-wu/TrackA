@@ -10,9 +10,11 @@ import { listen } from "@tauri-apps/api/event";
 import {
   FONT_PRESETS,
   THEME_PRESETS,
+  UI_SCALE_PRESETS,
   sanitizeFontPreset,
   sanitizeMotionLevel,
   sanitizeTheme,
+  sanitizeUiScale,
 } from "../theme";
 import {
   agentKey,
@@ -31,8 +33,10 @@ import {
   type PillDensityId,
   type PillDockInfo,
   type PillStyleId,
+  type UiScaleId,
 } from "../types";
 import { AgentLogo, RefreshIcon } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 import {
   avatarMoodColor,
   avatarMoodGlow,
@@ -42,6 +46,7 @@ import {
 import { SlidingSegmented } from "./SlidingTabs";
 import {
   formatHotkeyDisplay,
+  isMacOS,
   modifierKeysHint,
   traySurfaceLabel,
   vaultBackendLabel,
@@ -204,35 +209,39 @@ function HotkeyRecorder({
   };
 
   return (
-    <button
-      type="button"
-      data-hotkey-recorder={recording ? "true" : undefined}
-      onClick={() => setRecording((r) => !r)}
-      onBlur={() => setRecording(false)}
-      onKeyDown={handleKeyDown}
-      aria-label={`录制快捷键: ${label}`}
-      title={
+    <HudTooltip
+      content={
         recording
           ? "按下组合键完成设置；按 Backspace 停用；按 Esc 取消"
           : "点击录制自定义快捷键（录制时按 Backspace 可停用）"
       }
-      className="font-mono-tabular h-6 min-w-[104px] cursor-pointer rounded px-2 text-[11px] transition-colors outline-none"
-      style={
-        recording
-          ? {
-              background: "var(--accent-soft)",
-              border: "1px solid var(--accent)",
-              color: "var(--accent)",
-            }
-          : {
-              background: "var(--well)",
-              border: "1px solid var(--hairline)",
-              color: value ? "var(--ink)" : "var(--ink-3)",
-            }
-      }
+      placement="top"
     >
-      {recording ? "按下组合键..." : value ? formatHotkeyDisplay(value) : "已停用"}
-    </button>
+      <button
+        type="button"
+        data-hotkey-recorder={recording ? "true" : undefined}
+        onClick={() => setRecording((r) => !r)}
+        onBlur={() => setRecording(false)}
+        onKeyDown={handleKeyDown}
+        aria-label={`录制快捷键: ${label}`}
+        className="font-mono-tabular text-hud-xs h-7 min-w-[116px] cursor-pointer rounded px-2.5 transition-colors outline-none"
+        style={
+          recording
+            ? {
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent)",
+                color: "var(--accent)",
+              }
+            : {
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: value ? "var(--ink)" : "var(--ink-3)",
+              }
+        }
+      >
+        {recording ? "按下组合键..." : value ? formatHotkeyDisplay(value) : "已停用"}
+      </button>
+    </HudTooltip>
   );
 }
 
@@ -516,10 +525,15 @@ export function AgentsSettingsPanel({
     }
   };
 
+  const mac = isMacOS();
   const activeTheme = sanitizeTheme(settings.theme);
   const activeFont = sanitizeFontPreset(settings.font_preset);
+  const activeUiScale: UiScaleId = sanitizeUiScale(settings.ui_scale);
   const activeMotion = sanitizeMotionLevel(settings.motion_level);
-  const activePillStyle: PillStyleId = settings.pill_style || "capsule";
+  const activePillStyle: PillStyleId =
+    !mac && settings.pill_style === "notch_island"
+      ? "capsule"
+      : settings.pill_style || "capsule";
   const activeAvatar: PillAvatarId = settings.pill_avatar || "radar";
   const activeDensity: PillDensityId = settings.pill_density || "standard";
   const activeNotifStyle: NotificationStyleId =
@@ -661,41 +675,46 @@ export function AgentsSettingsPanel({
     return (
       <div
         key={rowId}
-        className="flex items-center justify-between gap-2 py-2"
+        className="flex items-center justify-between gap-2 py-2.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex min-w-0 items-center gap-2">
-          <AgentLogo agent={rep.agent} size={15} />
+          <AgentLogo agent={rep.agent} size={16} />
           <span
-            className="shrink-0 text-[12px] font-medium"
+            className="text-hud-sm shrink-0 font-medium"
             style={{ color: "var(--ink)" }}
           >
             {formatAgentLabel(rep.agent)}
           </span>
-          <span
-            className={`led-dot ${
-              rep.hooks_configured
-                ? "led-running"
-                : rep.installed
-                  ? "led-done"
-                  : "led-idle"
-            }`}
-            title={
+          <HudTooltip
+            content={
               rep.hooks_configured
                 ? "已接入"
                 : rep.installed
                   ? "已检测到"
                   : "未检测到目录"
             }
-          />
-          {rep.config_path && (
+            placement="top"
+          >
             <span
-              className="font-mono-tabular min-w-0 truncate text-[10.5px]"
-              style={{ color: "var(--ink-3)" }}
-              title={rep.config_path}
-            >
-              {rep.config_path}
-            </span>
+              className={`led-dot ${
+                rep.hooks_configured
+                  ? "led-running"
+                  : rep.installed
+                    ? "led-done"
+                    : "led-idle"
+              }`}
+            />
+          </HudTooltip>
+          {rep.config_path && (
+            <HudTooltip content={rep.config_path} placement="top" className="min-w-0">
+              <span
+                className="font-mono-tabular text-hud-xs truncate"
+                style={{ color: "var(--ink-3)" }}
+              >
+                {rep.config_path}
+              </span>
+            </HudTooltip>
           )}
         </div>
 
@@ -703,7 +722,7 @@ export function AgentsSettingsPanel({
           type="button"
           disabled={busy}
           onClick={() => void handleToggleAgent(rep)}
-          className="h-6 shrink-0 cursor-pointer rounded px-2.5 text-[11px] transition-colors disabled:opacity-50"
+          className="hud-btn text-hud-xs h-7 shrink-0 cursor-pointer rounded px-3 disabled:opacity-50"
           style={
             rep.hooks_configured
               ? {
@@ -724,11 +743,24 @@ export function AgentsSettingsPanel({
     );
   };
 
+  const pillStyleOptions: [PillStyleId, string, string][] = mac
+    ? [
+        ["capsule", "经典胶囊", "自由悬浮全功能胶囊"],
+        ["orb", "迷你雷达球", "极简圆球 + 角标"],
+        ["edge_dock", "侧边磁吸", "贴紧屏幕侧边发光条"],
+        ["notch_island", "顶部灵动岛", "贴齐顶部居中对称绽放"],
+      ]
+    : [
+        ["capsule", "经典胶囊", "自由悬浮全功能胶囊"],
+        ["orb", "迷你雷达球", "极简圆球 + 角标"],
+        ["edge_dock", "侧边磁吸", "贴紧屏幕侧边发光条"],
+      ];
+
   return (
-    <div className="text-[12px]">
+    <div className="text-hud-sm">
       {notice && (
         <div
-          className="px-3.5 py-1.5 text-[11px]"
+          className="text-hud-xs px-4 py-2"
           style={{
             background: notice.isError ? "var(--st-error-soft)" : "var(--well)",
             borderBottom: "1px solid var(--hairline)",
@@ -739,21 +771,22 @@ export function AgentsSettingsPanel({
         </div>
       )}
 
+      <div className="settings-masonry">
       {/* macOS Permissions Card (Shown strictly on macOS) */}
       {macPermissions?.is_macos && (
         <section
-          className="space-y-2 px-3.5 py-2.5"
+          className="space-y-2.5 px-4 py-3"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
           <div className="flex items-center justify-between">
             <h2
-              className="text-[11px] font-medium tracking-wide"
+              className="text-hud-xs font-medium tracking-wide"
               style={{ color: "var(--ink-3)" }}
             >
               macOS 权限状态
             </h2>
             <span
-              className="font-mono-tabular text-[10px]"
+              className="font-mono-tabular text-hud-2xs"
               style={{
                 color: macPermissions.accessibility_trusted
                   ? "var(--st-done)"
@@ -770,18 +803,18 @@ export function AgentsSettingsPanel({
                   macPermissions.accessibility_trusted ? "led-done" : "led-wait"
                 }`}
               />
-              <span className="text-[11px] leading-snug" style={{ color: "var(--ink-2)" }}>
+              <span className="text-hud-xs leading-snug" style={{ color: "var(--ink-2)" }}>
                 {macPermissions.accessibility_trusted
                   ? "可精准识别前台窗口并一键跳回对应 IDE / 终端窗口"
                   : "用于精准识别前台窗口标题、3 秒聚焦自动已读与秒跳指定窗口"}
               </span>
             </div>
             {!macPermissions.accessibility_trusted && (
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => void handleRequestMacAccessibility()}
-                  className="h-6 cursor-pointer rounded px-2 text-[10.5px] font-medium transition-opacity hover:opacity-90"
+                  className="text-hud-xs h-7 cursor-pointer rounded px-2.5 font-medium transition-opacity hover:opacity-90"
                   style={{
                     background: "var(--accent-soft)",
                     border: "1px solid var(--accent-border)",
@@ -793,7 +826,7 @@ export function AgentsSettingsPanel({
                 <button
                   type="button"
                   onClick={() => void handleOpenMacAccessibilitySettings()}
-                  className="h-6 cursor-pointer rounded px-2 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+                  className="text-hud-xs h-7 cursor-pointer rounded px-2.5 transition-colors hover:bg-[var(--hover)]"
                   style={{
                     background: "var(--well)",
                     border: "1px solid var(--hairline)",
@@ -808,44 +841,140 @@ export function AgentsSettingsPanel({
         </section>
       )}
 
-      {/* Dynamic Island & Capsule Persona Studio (v0.3) */}
+      {/* Compact Appearance, Typography Scale & Font Picker */}
       <section
-        className="space-y-3 px-3.5 py-3"
+        className="space-y-3 px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            外观、字号与字体
+          </h2>
+          <span
+            className="font-mono-tabular text-hud-2xs"
+            style={{ color: "var(--ink-3)" }}
+          >
+            {mac ? "⌘+=/−/0 缩放 · 双窗同步" : "Ctrl+=/−/0 缩放 · 双窗同步"}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
+            界面字号
+          </span>
+          <SlidingSegmented<UiScaleId>
+            value={activeUiScale}
+            onChange={(v) => void updateSetting({ ui_scale: v })}
+            items={UI_SCALE_PRESETS.map((p) => ({ id: p.id, label: p.label }))}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
+            配色
+          </span>
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {THEME_PRESETS.map((t) => {
+              const selected = activeTheme === t.id;
+              return (
+                <HudTooltip key={t.id} content={t.label} placement="top">
+                  <button
+                    type="button"
+                    onClick={() => void updateSetting({ theme: t.id })}
+                    className="hud-chip text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1.5 rounded px-2.5 hover:scale-[1.02]"
+                    style={{
+                      background: selected ? "var(--accent-soft)" : "var(--well)",
+                      border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                      color: selected ? "var(--ink)" : "var(--ink-2)",
+                      boxShadow: selected ? "0 0 0 1px var(--accent-border)" : undefined,
+                    }}
+                  >
+                    <span
+                      className="inline-block h-3 w-3 rounded-full"
+                      style={{
+                        background: `linear-gradient(135deg, ${t.swatchBg} 50%, ${t.swatchAccent} 50%)`,
+                        border: "1px solid rgba(128,128,128,0.4)",
+                      }}
+                    />
+                    <span>{t.label}</span>
+                  </button>
+                </HudTooltip>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
+            字体
+          </span>
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {FONT_PRESETS.map((f) => {
+              const selected = activeFont === f.id;
+              return (
+                <HudTooltip key={f.id} content={f.hint} placement="top">
+                  <button
+                    type="button"
+                    onClick={() => void updateSetting({ font_preset: f.id })}
+                    className="hud-chip text-hud-xs h-7 cursor-pointer rounded px-2.5"
+                    style={{
+                      background: selected ? "var(--accent-soft)" : "var(--well)",
+                      border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                      color: selected ? "var(--ink)" : "var(--ink-2)",
+                      fontWeight: selected ? 600 : 400,
+                    }}
+                  >
+                    {f.label}
+                  </button>
+                </HudTooltip>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Dynamic Island & Capsule Persona Studio (v0.3) */}
+      <section
+        className="space-y-3 px-4 py-3.5"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center justify-between">
+          <h2
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             灵动岛与胶囊形态
           </h2>
-          <button
-            type="button"
-            onClick={() => {
-              const simKind =
-                previewMood === "completed"
-                  ? "completed"
-                  : previewMood === "error"
-                    ? "high_risk"
-                    : "approval";
-              void handleSimulateIsland(simKind);
-            }}
-            className="hud-btn h-5.5 cursor-pointer rounded px-2 text-[10.5px] font-medium"
-            style={{
-              background: "var(--accent-soft)",
-              border: "1px solid var(--accent-border)",
-              color: "var(--accent)",
-            }}
-            title="在桌面真实悬浮胶囊上立即演示灵动岛变形提醒"
-          >
-            试看灵动岛提醒
-          </button>
+          <HudTooltip content="在桌面真实悬浮胶囊上立即演示灵动岛变形提醒" placement="top">
+            <button
+              type="button"
+              onClick={() => {
+                const simKind =
+                  previewMood === "completed"
+                    ? "completed"
+                    : previewMood === "error"
+                      ? "high_risk"
+                      : "approval";
+                void handleSimulateIsland(simKind);
+              }}
+              className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 font-medium"
+              style={{
+                background: "var(--accent-soft)",
+                border: "1px solid var(--accent-border)",
+                color: "var(--accent)",
+              }}
+            >
+              试看灵动岛提醒
+            </button>
+          </HudTooltip>
         </div>
 
         {/* Interactive Live Preview Stage */}
         <div
-          className="relative flex h-[78px] flex-col items-center justify-center overflow-hidden rounded-lg px-3"
+          className="relative flex h-[86px] flex-col items-center justify-center overflow-hidden rounded-lg px-3"
           style={{
             background: "var(--well)",
             border: "1px solid var(--hairline)",
@@ -868,7 +997,7 @@ export function AgentsSettingsPanel({
                   key={m}
                   type="button"
                   onClick={() => setPreviewMood(m)}
-                  className="hud-chip h-4.5 cursor-pointer rounded px-1.5 text-[9.5px]"
+                  className="hud-chip text-hud-2xs h-5.5 cursor-pointer rounded px-1.5"
                   style={{
                     background: selected ? "var(--hover)" : "transparent",
                     color: selected ? avatarMoodColor(m) : "var(--ink-3)",
@@ -883,18 +1012,18 @@ export function AgentsSettingsPanel({
           </div>
 
           <span
-            className="font-mono-tabular absolute right-2 top-1.5 text-[9.5px]"
+            className="font-mono-tabular text-hud-2xs absolute right-2.5 top-2"
             style={{ color: "var(--ink-3)" }}
           >
             实时预览
           </span>
 
           {/* Live miniature of chosen pill style + avatar + glow + opacity */}
-          <div className="mt-3 flex items-center justify-center">
+          <div className="mt-4 flex items-center justify-center">
             {activePillStyle === "edge_dock" ? (
               <div className="flex items-center gap-2">
                 <span
-                  className="text-[10px]"
+                  className="text-hud-xs"
                   style={{ color: "var(--ink-3)" }}
                 >
                   贴边隐身条（悬停滑出）
@@ -903,47 +1032,47 @@ export function AgentsSettingsPanel({
                   className="h-10 w-1.5 rounded-l-full"
                   style={{
                     background: avatarMoodColor(previewMood),
-                    boxShadow: `0 0 12px ${avatarMoodGlow(previewMood)}`,
+                    boxShadow: `0 0 8px ${avatarMoodGlow(previewMood)}`,
                   }}
                 />
               </div>
             ) : activePillStyle === "orb" ? (
-              <div
-                className={`pill-shell relative flex h-9 w-9 items-center justify-center rounded-full ${
-                  settings.pill_border_glow ? "island-border-shimmer" : ""
-                }`}
-                style={{
-                  background: "var(--shell-pill)",
-                  border: `1px solid ${
-                    previewMood === "error"
-                      ? "var(--st-error-border)"
-                      : previewMood === "waiting"
-                        ? "var(--st-wait-border)"
-                        : "var(--rim)"
-                  }`,
-                  boxShadow: settings.pill_border_glow
-                    ? `0 0 14px ${avatarMoodGlow(previewMood)}`
-                    : "var(--pill-shadow)",
-                  opacity:
-                    previewMood === "idle"
-                      ? settings.pill_idle_opacity / 100
-                      : 1,
-                }}
-              >
-                <IslandAvatar
-                  avatar={activeAvatar}
-                  mood={previewMood}
-                  size={20}
-                  customAvatarUrl={customAvatarUrl}
-                />
+              <div className="relative inline-flex">
+                <div
+                  className={`pill-shell relative flex h-10 w-10 items-center justify-center overflow-hidden rounded-full ${
+                    settings.pill_border_glow ? "island-border-shimmer" : ""
+                  }`}
+                  style={{
+                    background: "var(--shell-pill)",
+                    border: `1px solid ${
+                      previewMood === "error"
+                        ? "var(--st-error-border)"
+                        : previewMood === "waiting"
+                          ? "var(--st-wait-border)"
+                          : "var(--rim)"
+                    }`,
+                    boxShadow: settings.pill_border_glow
+                      ? `0 0 12px ${avatarMoodGlow(previewMood)}`
+                      : "var(--pill-shadow)",
+                    opacity:
+                      previewMood === "idle"
+                        ? settings.pill_idle_opacity / 100
+                        : 1,
+                  }}
+                >
+                  <IslandAvatar
+                    avatar={activeAvatar}
+                    mood={previewMood}
+                    size={22}
+                    customAvatarUrl={customAvatarUrl}
+                  />
+                </div>
                 <span
-                  className="font-mono-tabular absolute -bottom-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-0.5 text-[9px] font-bold"
+                  className="font-mono-tabular absolute -bottom-0.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] font-bold"
                   style={{
                     background: avatarMoodColor(previewMood),
-                    color:
-                      previewMood === "idle"
-                        ? "#ffffff"
-                        : "#090a0d",
+                    color: previewMood === "idle" ? "#ffffff" : "#090a0d",
+                    boxShadow: "0 0 0 1.5px var(--shell-solid)",
                   }}
                 >
                   2
@@ -951,14 +1080,14 @@ export function AgentsSettingsPanel({
               </div>
             ) : (
               <div
-                className={`pill-shell flex items-center justify-between gap-2 px-2.5 ${
+                className={`pill-shell relative flex items-center justify-between gap-2 overflow-hidden px-3 ${
                   activePillStyle === "notch_island"
-                    ? "h-7 rounded-b-2xl rounded-t-none border-t-0"
-                    : "h-7.5 rounded-full"
+                    ? "h-7.5 rounded-b-2xl rounded-t-none border-t-0"
+                    : "h-8 rounded-full"
                 } ${settings.pill_border_glow ? "island-border-shimmer" : ""}`}
                 style={{
                   background: "var(--shell-pill)",
-                  minWidth: activeDensity === "compact" ? 68 : 138,
+                  minWidth: activeDensity === "compact" ? 72 : 148,
                   border: `1px solid ${
                     previewMood === "error"
                       ? "var(--st-error-border)"
@@ -967,7 +1096,7 @@ export function AgentsSettingsPanel({
                         : "var(--rim)"
                   }`,
                   boxShadow: settings.pill_border_glow
-                    ? `0 0 14px ${avatarMoodGlow(previewMood)}`
+                    ? `0 0 12px ${avatarMoodGlow(previewMood)}`
                     : "var(--pill-shadow)",
                   opacity:
                     previewMood === "idle"
@@ -984,7 +1113,7 @@ export function AgentsSettingsPanel({
                   />
                   {activeDensity === "compact" ? (
                     <span
-                      className="font-mono-tabular text-[11.5px] font-semibold"
+                      className="font-mono-tabular text-hud-xs font-semibold"
                       style={{ color: "var(--ink)" }}
                     >
                       2
@@ -992,18 +1121,18 @@ export function AgentsSettingsPanel({
                   ) : (
                     <div className="flex items-center gap-1.5">
                       <span className="inline-flex items-center gap-0.5">
-                        <AgentLogo agent="claude_code" size={12} />
+                        <AgentLogo agent="claude_code" size={13} />
                         <span
-                          className="font-mono-tabular text-[11px] font-semibold"
+                          className="font-mono-tabular text-hud-xs font-semibold"
                           style={{ color: "var(--ink)" }}
                         >
                           1
                         </span>
                       </span>
                       <span className="inline-flex items-center gap-0.5">
-                        <AgentLogo agent="cursor" size={12} />
+                        <AgentLogo agent="cursor" size={13} />
                         <span
-                          className="font-mono-tabular text-[11px] font-semibold"
+                          className="font-mono-tabular text-hud-xs font-semibold"
                           style={{ color: "var(--ink)" }}
                         >
                           1
@@ -1014,7 +1143,7 @@ export function AgentsSettingsPanel({
                 </div>
                 {activeDensity !== "compact" && (
                   <span
-                    className="text-[10px] font-medium"
+                    className="text-hud-2xs font-medium"
                     style={{ color: avatarMoodColor(previewMood) }}
                   >
                     {previewMood === "waiting"
@@ -1023,7 +1152,9 @@ export function AgentsSettingsPanel({
                         ? "异常"
                         : previewMood === "completed"
                           ? "完成"
-                          : "运行"}
+                          : previewMood === "idle"
+                            ? "待命"
+                            : "运行"}
                   </span>
                 )}
               </div>
@@ -1031,42 +1162,35 @@ export function AgentsSettingsPanel({
           </div>
         </div>
 
-        {/* 4 Form Factors */}
+        {/* Form Factors (Windows: 3 options without notch_island; macOS: 4 options) */}
         <div className="space-y-1.5">
-          <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+          <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
             胶囊形态
           </span>
-          <div className="grid grid-cols-4 gap-1">
-            {(
-              [
-                ["capsule", "经典胶囊", "自由悬浮全功能胶囊"],
-                ["orb", "迷你雷达球", "极简圆球 + 角标"],
-                ["edge_dock", "侧边磁吸", "贴紧屏幕侧边发光条"],
-                ["notch_island", "顶部灵动岛", "贴齐顶部居中对称绽放"],
-              ] as [PillStyleId, string, string][]
-            ).map(([styleId, label, hint]) => {
+          <div className={`grid gap-1.5 ${mac ? "grid-cols-4" : "grid-cols-3"}`}>
+            {pillStyleOptions.map(([styleId, label, hint]) => {
               const selected = activePillStyle === styleId;
               return (
-                <button
-                  key={styleId}
-                  type="button"
-                  onClick={() => void updateSetting({ pill_style: styleId })}
-                  className="hud-chip h-6.5 cursor-pointer rounded px-1.5 text-[10.5px]"
-                  style={{
-                    background: selected ? "var(--accent-soft)" : "var(--well)",
-                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
-                    color: selected ? "var(--ink)" : "var(--ink-2)",
-                    fontWeight: selected ? 600 : 400,
-                  }}
-                  title={hint}
-                >
-                  {label}
-                </button>
+                <HudTooltip key={styleId} content={hint} placement="top" className="w-full">
+                  <button
+                    type="button"
+                    onClick={() => void updateSetting({ pill_style: styleId })}
+                    className="hud-chip text-hud-xs h-7.5 w-full cursor-pointer rounded px-2"
+                    style={{
+                      background: selected ? "var(--accent-soft)" : "var(--well)",
+                      border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                      color: selected ? "var(--ink)" : "var(--ink-2)",
+                      fontWeight: selected ? 600 : 400,
+                    }}
+                  >
+                    {label}
+                  </button>
+                </HudTooltip>
               );
             })}
           </div>
-          {activePillStyle === "notch_island" && (
-            <p className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+          {mac && activePillStyle === "notch_island" && (
+            <p className="text-hud-xs" style={{ color: "var(--ink-3)" }}>
               {notchInfo.w > 0 && notchInfo.h > 0
                 ? `已识别本机刘海屏（${notchInfo.w}×${notchInfo.h}pt），左右翼将自动无缝包裹物理刘海，展开时自动避让摄像头区域。`
                 : "当前主屏无物理刘海，灵动岛将居中贴齐顶部菜单栏下沿对称展开。"}
@@ -1077,7 +1201,7 @@ export function AgentsSettingsPanel({
         {/* 4 Avatar Personas + Custom Upload */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
               胶囊形象
             </span>
             <div className="flex items-center gap-1.5">
@@ -1092,7 +1216,7 @@ export function AgentsSettingsPanel({
                 type="button"
                 disabled={uploadingAvatar}
                 onClick={() => avatarInputRef.current?.click()}
-                className="hud-btn h-5.5 cursor-pointer rounded px-2 text-[10.5px] disabled:opacity-45"
+                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 disabled:opacity-45"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1109,7 +1233,7 @@ export function AgentsSettingsPanel({
                 <button
                   type="button"
                   onClick={() => void handleClearCustomAvatar()}
-                  className="cursor-pointer text-[10.5px] transition-opacity hover:opacity-80"
+                  className="text-hud-xs cursor-pointer transition-opacity hover:opacity-80"
                   style={{ color: "var(--st-error)" }}
                 >
                   清除
@@ -1118,7 +1242,7 @@ export function AgentsSettingsPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-4 gap-1">
+          <div className="grid grid-cols-4 gap-1.5">
             {(
               [
                 ["radar", "精工雷达"],
@@ -1139,7 +1263,7 @@ export function AgentsSettingsPanel({
                     }
                     void updateSetting({ pill_avatar: avId });
                   }}
-                  className="hud-chip flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded px-1.5 text-[10.5px]"
+                  className="hud-chip text-hud-xs flex h-8.5 cursor-pointer items-center justify-center gap-1.5 rounded px-1.5"
                   style={{
                     background: selected ? "var(--accent-soft)" : "var(--well)",
                     border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -1150,7 +1274,7 @@ export function AgentsSettingsPanel({
                   <IslandAvatar
                     avatar={avId}
                     mood={previewMood}
-                    size={15}
+                    size={16}
                     customAvatarUrl={customAvatarUrl}
                   />
                   <span className="truncate">{label}</span>
@@ -1161,9 +1285,9 @@ export function AgentsSettingsPanel({
         </div>
 
         {/* Density, Idle Opacity & Border Glow */}
-        <div className="grid grid-cols-2 gap-2 pt-0.5">
+        <div className="grid grid-cols-2 gap-2.5 pt-0.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
               信息密度
             </span>
             <SlidingSegmented<PillDensityId>
@@ -1177,7 +1301,7 @@ export function AgentsSettingsPanel({
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
               流光光环
             </span>
             <ToggleSwitch
@@ -1189,7 +1313,7 @@ export function AgentsSettingsPanel({
         </div>
 
         <div className="flex items-center justify-between gap-3">
-          <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-2)" }}>
+          <span className="text-hud-xs shrink-0" style={{ color: "var(--ink-2)" }}>
             闲置透明度
           </span>
           <input
@@ -1205,7 +1329,7 @@ export function AgentsSettingsPanel({
             className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
           />
           <span
-            className="font-mono-tabular w-9 text-right text-[10.5px]"
+            className="font-mono-tabular text-hud-xs w-10 text-right"
             style={{ color: "var(--ink-2)" }}
           >
             {settings.pill_idle_opacity ?? 55}%
@@ -1215,26 +1339,26 @@ export function AgentsSettingsPanel({
 
       {/* Alerts, Hover Peek, Motion & Sound Cues (v0.3) */}
       <section
-        className="space-y-2.5 px-3.5 py-3"
+        className="space-y-3 px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             提醒方式与动效
           </h2>
           <span
-            className="font-mono-tabular text-[10px]"
+            className="font-mono-tabular text-hud-2xs"
             style={{ color: "var(--ink-3)" }}
           >
-            零抢焦点
+            零抢焦点 · 隐身时临时浮出
           </span>
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
             提醒载体
           </span>
           <SlidingSegmented<NotificationStyleId>
@@ -1249,10 +1373,10 @@ export function AgentsSettingsPanel({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
             自动收起
           </span>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
             {[4, 6, 10, 15].map((secs) => {
               const selected = (settings.island_auto_dismiss_secs || 6) === secs;
               return (
@@ -1262,7 +1386,7 @@ export function AgentsSettingsPanel({
                   onClick={() =>
                     void updateSetting({ island_auto_dismiss_secs: secs })
                   }
-                  className="hud-chip font-mono-tabular h-6 cursor-pointer rounded px-2 text-[10.5px]"
+                  className="hud-chip font-mono-tabular text-hud-xs h-7 cursor-pointer rounded px-2.5"
                   style={{
                     background: selected ? "var(--accent-soft)" : "var(--well)",
                     border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -1277,7 +1401,7 @@ export function AgentsSettingsPanel({
         </div>
 
         <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+          <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
             动效强度
           </span>
           <SlidingSegmented<MotionLevelId>
@@ -1292,7 +1416,18 @@ export function AgentsSettingsPanel({
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+          <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+            待审批保持展开直到处理
+          </span>
+          <ToggleSwitch
+            checked={Boolean(settings.island_persist_approval)}
+            onChange={(v) => void updateSetting({ island_persist_approval: v })}
+            label="待审批保持展开直到处理"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
             悬停胶囊速览活跃会话
           </span>
           <ToggleSwitch
@@ -1304,22 +1439,23 @@ export function AgentsSettingsPanel({
 
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
               轻盈提示音效
             </span>
-            <button
-              type="button"
-              onClick={() => playTrackaSound("completed")}
-              className="hud-btn h-5 cursor-pointer rounded px-1.5 text-[10px]"
-              style={{
-                background: "var(--well)",
-                border: "1px solid var(--hairline)",
-                color: "var(--ink-3)",
-              }}
-              title="试听本地 Web Audio 合成提示音"
-            >
-              试听
-            </button>
+            <HudTooltip content="试听本地 Web Audio 合成提示音" placement="top">
+              <button
+                type="button"
+                onClick={() => playTrackaSound("completed")}
+                className="hud-btn text-hud-2xs h-6 cursor-pointer rounded px-2"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-3)",
+                }}
+              >
+                试听
+              </button>
+            </HudTooltip>
           </div>
           <ToggleSwitch
             checked={Boolean(settings.sound_cues)}
@@ -1332,97 +1468,14 @@ export function AgentsSettingsPanel({
         </div>
       </section>
 
-      {/* Compact Appearance Picker (6 Themes x 6 Local CJK/Latin Fonts) */}
-      <section
-        className="space-y-2.5 px-3.5 py-3"
-        style={{ borderBottom: "1px solid var(--hairline)" }}
-      >
-        <div className="flex items-center justify-between">
-          <h2
-            className="text-[11px] font-medium tracking-wide"
-            style={{ color: "var(--ink-3)" }}
-          >
-            外观与字体
-          </h2>
-          <span
-            className="font-mono-tabular text-[10px]"
-            style={{ color: "var(--ink-3)" }}
-          >
-            双窗实时同步
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
-            配色
-          </span>
-          <div className="flex flex-wrap justify-end gap-1.5">
-            {THEME_PRESETS.map((t) => {
-              const selected = activeTheme === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => void updateSetting({ theme: t.id })}
-                  className="hud-chip inline-flex h-6 cursor-pointer items-center gap-1.5 rounded px-2 text-[11px]"
-                  style={{
-                    background: selected ? "var(--accent-soft)" : "var(--well)",
-                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
-                    color: selected ? "var(--ink)" : "var(--ink-2)",
-                  }}
-                  title={t.label}
-                >
-                  <span
-                    className="inline-block h-2.5 w-2.5 rounded-full"
-                    style={{
-                      background: `linear-gradient(135deg, ${t.swatchBg} 50%, ${t.swatchAccent} 50%)`,
-                      border: "1px solid rgba(128,128,128,0.4)",
-                    }}
-                  />
-                  <span>{t.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-2">
-          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
-            字体
-          </span>
-          <div className="flex flex-wrap justify-end gap-1">
-            {FONT_PRESETS.map((f) => {
-              const selected = activeFont === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => void updateSetting({ font_preset: f.id })}
-                  className="hud-chip h-6 cursor-pointer rounded px-2 text-[11px]"
-                  style={{
-                    background: selected ? "var(--accent-soft)" : "var(--well)",
-                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
-                    color: selected ? "var(--ink)" : "var(--ink-2)",
-                    fontWeight: selected ? 600 : 400,
-                  }}
-                  title={f.hint}
-                >
-                  {f.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      </section>
-
       {/* Global Keyboard Shortcuts (Instant Live Rebind) */}
       <section
-        className="space-y-1.5 px-3.5 py-2.5"
+        className="space-y-2 px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             全局快捷键
@@ -1436,7 +1489,7 @@ export function AgentsSettingsPanel({
             <button
               type="button"
               onClick={() => void updateSetting({ ...DEFAULT_HOTKEYS })}
-              className="cursor-pointer text-[10.5px] transition-opacity hover:opacity-80"
+              className="text-hud-xs cursor-pointer transition-opacity hover:opacity-80"
               style={{ color: "var(--accent)" }}
             >
               恢复默认
@@ -1444,13 +1497,15 @@ export function AgentsSettingsPanel({
           )}
         </div>
 
-        <div
-          className="flex items-center justify-between gap-2 py-1"
-          title="在任意桌面位置快速唤出或收起 TrackA 会话主抽屉"
-        >
-          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
-            呼出 / 收起主抽屉
-          </span>
+        <div className="flex items-center justify-between gap-2 py-1">
+          <HudTooltip
+            content="在任意桌面位置快速唤出或收起 TrackA 会话主抽屉"
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              呼出 / 收起主抽屉
+            </span>
+          </HudTooltip>
           <HotkeyRecorder
             value={settings.hotkey_toggle_drawer}
             label="呼出或收起主抽屉"
@@ -1461,13 +1516,15 @@ export function AgentsSettingsPanel({
           />
         </div>
 
-        <div
-          className="flex items-center justify-between gap-2 py-1"
-          title="零鼠标一键跳往最紧急待处理窗口；全部处理完毕再按一次自动弹回原工作窗"
-        >
-          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
-            秒跳紧急窗口 (往返)
-          </span>
+        <div className="flex items-center justify-between gap-2 py-1">
+          <HudTooltip
+            content="零鼠标一键跳往最紧急待处理窗口；全部处理完毕再按一次自动弹回原工作窗"
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              秒跳紧急窗口 (往返)
+            </span>
+          </HudTooltip>
           <HotkeyRecorder
             value={settings.hotkey_instant_jump}
             label="秒跳紧急窗口"
@@ -1478,13 +1535,15 @@ export function AgentsSettingsPanel({
           />
         </div>
 
-        <div
-          className="flex items-center justify-between gap-2 py-1"
-          title={`胶囊被手动关闭后，免翻找${traySurfaceLabel()}直接一键召回桌面`}
-        >
-          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
-            显示 / 隐藏悬浮胶囊
-          </span>
+        <div className="flex items-center justify-between gap-2 py-1">
+          <HudTooltip
+            content={`胶囊被手动关闭后，免翻找${traySurfaceLabel()}直接一键召回桌面`}
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              显示 / 隐藏悬浮胶囊
+            </span>
+          </HudTooltip>
           <HotkeyRecorder
             value={settings.hotkey_toggle_pill}
             label="显示或隐藏悬浮胶囊"
@@ -1498,18 +1557,18 @@ export function AgentsSettingsPanel({
 
       {/* Optional 3-Source LLM Summary Engine (Zero outbound by default; OS Credential Vault) */}
       <section
-        className="space-y-2 px-3.5 py-2.5"
+        className="space-y-2.5 px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             智能摘要引擎
           </h2>
           <span
-            className="font-mono-tabular text-[10px]"
+            className="font-mono-tabular text-hud-2xs"
             style={{
               color:
                 settings.llm_mode && settings.llm_mode !== "off"
@@ -1527,46 +1586,23 @@ export function AgentsSettingsPanel({
           </span>
         </div>
 
-        {/* 4-Way Mode Selector */}
-        <div
-          className="grid grid-cols-4 gap-0.5 rounded-md p-0.5 text-[10.5px]"
-          style={{
-            background: "var(--well)",
-            border: "1px solid var(--hairline)",
+        {/* 4-Way Mode Selector (SlidingSegmented) */}
+        <SlidingSegmented<string>
+          value={settings.llm_mode || "off"}
+          onChange={(modeKey) => {
+            setLlmTestResult(null);
+            void updateSetting({ llm_mode: modeKey });
           }}
-        >
-          {(
-            [
-              ["off", "关闭"],
-              ["cloud_api", "云端 API"],
-              ["local_ollama", "Ollama"],
-              ["local_cli", "本机 CLI"],
-            ] as [string, string][]
-          ).map(([modeKey, label]) => {
-            const active = (settings.llm_mode || "off") === modeKey;
-            return (
-              <button
-                key={modeKey}
-                type="button"
-                onClick={() => {
-                  setLlmTestResult(null);
-                  void updateSetting({ llm_mode: modeKey });
-                }}
-                className="h-6 cursor-pointer rounded px-1 transition-colors"
-                style={{
-                  background: active ? "var(--hover)" : "transparent",
-                  color: active ? "var(--ink)" : "var(--ink-2)",
-                  fontWeight: active ? 600 : 400,
-                }}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
+          items={[
+            { id: "off", label: "关闭" },
+            { id: "cloud_api", label: "云端 API" },
+            { id: "local_ollama", label: "Ollama" },
+            { id: "local_cli", label: "本机 CLI" },
+          ]}
+        />
 
         {(settings.llm_mode || "off") === "off" && (
-          <p className="text-[10.5px] leading-snug" style={{ color: "var(--ink-3)" }}>
+          <p className="text-hud-xs leading-relaxed" style={{ color: "var(--ink-3)" }}>
             默认关闭（零外网请求）。开启后将在状态切换时自动脱敏提炼三行记忆锚点，并支持上下文接力压缩。
           </p>
         )}
@@ -1574,10 +1610,10 @@ export function AgentsSettingsPanel({
         {settings.llm_mode === "cloud_api" && (
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-2)" }}>
+              <span className="text-hud-xs shrink-0" style={{ color: "var(--ink-2)" }}>
                 协议格式
               </span>
-              <div className="flex gap-1">
+              <div className="flex gap-1.5">
                 {(
                   [
                     ["openai", "OpenAI 兼容"],
@@ -1591,7 +1627,7 @@ export function AgentsSettingsPanel({
                       key={fmt}
                       type="button"
                       onClick={() => void updateSetting({ llm_provider_format: fmt })}
-                      className="h-5.5 cursor-pointer rounded px-2 text-[10.5px] transition-colors"
+                      className="hud-chip text-hud-xs h-6.5 cursor-pointer rounded px-2.5"
                       style={{
                         background: active ? "var(--accent-soft)" : "var(--well)",
                         border: `1px solid ${active ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -1617,7 +1653,7 @@ export function AgentsSettingsPanel({
                 }}
                 placeholder="HTTPS Base URL（留空默认）"
                 aria-label="模型 HTTPS Base URL"
-                className="font-mono-tabular h-6.5 rounded px-2 text-[10.5px] outline-none"
+                className="font-mono-tabular text-hud-xs h-8 rounded px-2.5 outline-none"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1635,7 +1671,7 @@ export function AgentsSettingsPanel({
                 }}
                 placeholder="模型名（如 gpt-4.1-mini）"
                 aria-label="模型名称"
-                className="font-mono-tabular h-6.5 rounded px-2 text-[10.5px] outline-none"
+                className="font-mono-tabular text-hud-xs h-8 rounded px-2.5 outline-none"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1648,7 +1684,7 @@ export function AgentsSettingsPanel({
             <div className="space-y-1">
               {llmKeyStatus.configured ? (
                 <div
-                  className="flex items-center justify-between gap-2 rounded px-2 py-1 text-[10.5px]"
+                  className="text-hud-xs flex items-center justify-between gap-2 rounded px-2.5 py-1.5"
                   style={{
                     background: "var(--well)",
                     border: "1px solid var(--hairline)",
@@ -1660,7 +1696,7 @@ export function AgentsSettingsPanel({
                   <button
                     type="button"
                     onClick={() => void handleClearApiKey()}
-                    className="shrink-0 cursor-pointer text-[10.5px] transition-opacity hover:opacity-80"
+                    className="text-hud-xs shrink-0 cursor-pointer transition-opacity hover:opacity-80"
                     style={{ color: "var(--st-error)" }}
                   >
                     抹除 Key
@@ -1680,7 +1716,7 @@ export function AgentsSettingsPanel({
                     }}
                     placeholder={`输入 API Key（直存${vaultBackendLabel(llmKeyStatus.backend)}）`}
                     aria-label="API Key"
-                    className="font-mono-tabular h-6.5 min-w-0 flex-1 rounded px-2 text-[10.5px] outline-none"
+                    className="font-mono-tabular text-hud-xs h-8 min-w-0 flex-1 rounded px-2.5 outline-none"
                     style={{
                       background: "var(--well)",
                       border: "1px solid var(--hairline)",
@@ -1691,7 +1727,7 @@ export function AgentsSettingsPanel({
                     type="button"
                     disabled={!apiKeyDraft.trim()}
                     onClick={() => void handleSaveApiKey()}
-                    className="h-6.5 shrink-0 cursor-pointer rounded px-2 text-[10.5px] font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
+                    className="text-hud-xs h-8 shrink-0 cursor-pointer rounded px-2.5 font-medium transition-opacity hover:opacity-90 disabled:opacity-40"
                     style={{
                       background: "var(--accent-soft)",
                       border: "1px solid var(--accent-border)",
@@ -1720,7 +1756,7 @@ export function AgentsSettingsPanel({
                 }}
                 placeholder="http://127.0.0.1:11434/v1"
                 aria-label="本地 Ollama 地址"
-                className="font-mono-tabular h-6.5 rounded px-2 text-[10.5px] outline-none"
+                className="font-mono-tabular text-hud-xs h-8 rounded px-2.5 outline-none"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1738,7 +1774,7 @@ export function AgentsSettingsPanel({
                 }}
                 placeholder="qwen2.5:7b"
                 aria-label="本地模型名"
-                className="font-mono-tabular h-6.5 rounded px-2 text-[10.5px] outline-none"
+                className="font-mono-tabular text-hud-xs h-8 rounded px-2.5 outline-none"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1746,7 +1782,7 @@ export function AgentsSettingsPanel({
                 }}
               />
             </div>
-            <p className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+            <p className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
               仅允许 127.0.0.1 / [::1] 回环 Socket，兼容 Ollama 与 LM Studio，数据绝不出机。
             </p>
           </div>
@@ -1755,10 +1791,10 @@ export function AgentsSettingsPanel({
         {settings.llm_mode === "local_cli" && (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+              <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
                 复用本机 CLI
               </span>
-              <div className="flex gap-1">
+              <div className="flex gap-1.5">
                 {(
                   [
                     ["claude", "Claude Code"],
@@ -1771,7 +1807,7 @@ export function AgentsSettingsPanel({
                       key={toolKey}
                       type="button"
                       onClick={() => void updateSetting({ llm_cli_tool: toolKey })}
-                      className="h-5.5 cursor-pointer rounded px-2 text-[10.5px] transition-colors"
+                      className="hud-chip text-hud-xs h-6.5 cursor-pointer rounded px-2.5"
                       style={{
                         background: active ? "var(--accent-soft)" : "var(--well)",
                         border: `1px solid ${active ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -1784,7 +1820,7 @@ export function AgentsSettingsPanel({
                 })}
               </div>
             </div>
-            <p className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+            <p className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
               零额外 API 费；子进程强制注入 TRACKA_INTERNAL=1 彻底隔绝 Hook 递归。
             </p>
           </div>
@@ -1799,7 +1835,7 @@ export function AgentsSettingsPanel({
                   onChange={(v) => void updateSetting({ llm_auto_summarize: v })}
                   label="状态切换自动提炼记忆锚点"
                 />
-                <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+                <span className="text-hud-xs" style={{ color: "var(--ink-2)" }}>
                   状态切换自动提炼
                 </span>
               </div>
@@ -1807,7 +1843,7 @@ export function AgentsSettingsPanel({
                 type="button"
                 disabled={testingLlm}
                 onClick={() => void handleTestLlm()}
-                className="h-6 cursor-pointer rounded px-2 text-[10.5px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+                className="hud-btn text-hud-xs h-7 cursor-pointer rounded px-2.5 disabled:opacity-45"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -1819,7 +1855,7 @@ export function AgentsSettingsPanel({
             </div>
             {llmTestResult && (
               <p
-                className="font-mono-tabular text-[10.5px]"
+                className="font-mono-tabular text-hud-xs"
                 style={{
                   color: llmTestResult.ok ? "var(--st-done)" : "var(--st-error)",
                 }}
@@ -1835,26 +1871,27 @@ export function AgentsSettingsPanel({
 
       {/* Native Agents */}
       <section
-        className="px-3.5 py-2.5"
+        className="px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1.5 flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             本机 Agent
           </h2>
-          <button
-            type="button"
-            onClick={() => void refresh()}
-            className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)]"
-            style={{ color: "var(--ink-3)" }}
-            title="重新扫描"
-            aria-label="重新扫描本机 Agent"
-          >
-            <RefreshIcon size={12} />
-          </button>
+          <HudTooltip content="重新扫描本机 Agent" placement="top">
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded"
+              style={{ color: "var(--ink-3)" }}
+              aria-label="重新扫描本机 Agent"
+            >
+              <RefreshIcon size={13} />
+            </button>
+          </HudTooltip>
         </div>
 
         <div className="[&>div:last-child]:border-b-0">
@@ -1865,18 +1902,18 @@ export function AgentsSettingsPanel({
       {/* WSL2 Agents (Shown when detected) */}
       {wslAgents.length > 0 && (
         <section
-          className="px-3.5 py-2.5"
+          className="px-4 py-3.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <div className="mb-1 flex items-center justify-between">
+          <div className="mb-1.5 flex items-center justify-between">
             <h2
-              className="text-[11px] font-medium tracking-wide"
+              className="text-hud-xs font-medium tracking-wide"
               style={{ color: "var(--ink-3)" }}
             >
               WSL2 · {wslAgents[0].environment.distro || "Linux"}
             </h2>
             <span
-              className="font-mono-tabular text-[10px]"
+              className="font-mono-tabular text-hud-2xs"
               style={{ color: "var(--ink-3)" }}
             >
               Interop
@@ -1890,50 +1927,55 @@ export function AgentsSettingsPanel({
 
       {/* Community JSON Extensions (Compact 2x2 Grid) */}
       <section
-        className="space-y-2 px-3.5 py-2.5"
+        className="space-y-2.5 px-4 py-3.5"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
         <div className="flex items-center justify-between">
           <h2
-            className="text-[11px] font-medium tracking-wide"
+            className="text-hud-xs font-medium tracking-wide"
             style={{ color: "var(--ink-3)" }}
           >
             社区扩展 JSON
           </h2>
-          <button
-            type="button"
-            disabled={busyRow === "reload_custom"}
-            onClick={() => void handleReloadCustomAdapters()}
-            className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-40"
-            style={{ color: "var(--ink-3)" }}
-            title={adaptersDir ? `热重载 ${adaptersDir}/*.json` : "热重载自定义扩展"}
-            aria-label="热重载 JSON 扩展"
+          <HudTooltip
+            content={adaptersDir ? `热重载 ${adaptersDir}/*.json` : "热重载自定义扩展"}
+            placement="top"
           >
-            <RefreshIcon size={12} />
-          </button>
+            <button
+              type="button"
+              disabled={busyRow === "reload_custom"}
+              onClick={() => void handleReloadCustomAdapters()}
+              className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded disabled:opacity-40"
+              style={{ color: "var(--ink-3)" }}
+              aria-label="热重载 JSON 扩展"
+            >
+              <RefreshIcon size={13} />
+            </button>
+          </HudTooltip>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-2 gap-2">
           {presets.map((p) => {
             const busy = busyRow === `preset:${p.id}`;
             return (
               <div
                 key={p.id}
-                className="flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5"
+                className="flex items-center justify-between gap-2 rounded-md px-3 py-2"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
                 }}
               >
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <AgentLogo agent={p.id} size={14} />
-                  <span
-                    className="truncate text-[11.5px]"
-                    style={{ color: "var(--ink)" }}
-                    title={`~/${p.config_path}`}
-                  >
-                    {p.display_name}
-                  </span>
+                  <AgentLogo agent={p.id} size={15} />
+                  <HudTooltip content={`~/${p.config_path}`} placement="top" className="min-w-0">
+                    <span
+                      className="text-hud-xs truncate"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      {p.display_name}
+                    </span>
+                  </HudTooltip>
                 </div>
                 <ToggleSwitch
                   checked={p.enabled}
@@ -1949,20 +1991,26 @@ export function AgentsSettingsPanel({
       </section>
 
       {/* Minimalist Single-Line Preferences */}
-      <section className="px-3.5 py-2.5">
+      <section className="px-4 py-3.5">
         <h2
-          className="mb-1 text-[11px] font-medium tracking-wide"
+          className="text-hud-xs mb-1.5 font-medium tracking-wide"
           style={{ color: "var(--ink-3)" }}
         >
           启动与偏好
         </h2>
 
         <div
-          className="flex items-center justify-between py-2"
+          className="flex items-center justify-between py-2.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
-          title={`随系统登录静默进${traySurfaceLabel()}，无活跃 AI 会话时不露胶囊`}
         >
-          <span style={{ color: "var(--ink)" }}>开机静默自启</span>
+          <HudTooltip
+            content={`随系统登录静默进${traySurfaceLabel()}，无活跃 AI 会话时不露胶囊`}
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              开机静默自启
+            </span>
+          </HudTooltip>
           <ToggleSwitch
             checked={autostart}
             onChange={(v) => void handleToggleAutostart(v)}
@@ -1971,11 +2019,17 @@ export function AgentsSettingsPanel({
         </div>
 
         <div
-          className="flex items-center justify-between py-2"
+          className="flex items-center justify-between py-2.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
-          title="未运行时由 Claude / Cursor / Antigravity 等自动拉起并补吃首条事件"
         >
-          <span style={{ color: "var(--ink)" }}>Agent 唤醒自启</span>
+          <HudTooltip
+            content="未运行时由 Claude / Cursor / Antigravity 等自动拉起并补吃首条事件"
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              Agent 唤醒自启
+            </span>
+          </HudTooltip>
           <ToggleSwitch
             checked={settings.auto_wake_on_hook}
             onChange={(v) => void updateSetting({ auto_wake_on_hook: v })}
@@ -1984,10 +2038,12 @@ export function AgentsSettingsPanel({
         </div>
 
         <div
-          className="flex items-center justify-between py-2"
+          className="flex items-center justify-between py-2.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <span style={{ color: "var(--ink)" }}>全局勿扰</span>
+          <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+            全局勿扰
+          </span>
           <ToggleSwitch
             checked={settings.dnd}
             onChange={(v) => void updateSetting({ dnd: v })}
@@ -1996,10 +2052,12 @@ export function AgentsSettingsPanel({
         </div>
 
         <div
-          className="flex items-center justify-between py-2"
+          className="flex items-center justify-between py-2.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <span style={{ color: "var(--ink)" }}>完成提醒</span>
+          <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+            完成提醒
+          </span>
           <ToggleSwitch
             checked={settings.notify_on_completed}
             onChange={(v) => void updateSetting({ notify_on_completed: v })}
@@ -2007,8 +2065,15 @@ export function AgentsSettingsPanel({
           />
         </div>
 
-        <div className="flex items-center justify-between py-2">
-          <span style={{ color: "var(--ink)" }}>全屏隐藏胶囊</span>
+        <div className="flex items-center justify-between py-2.5">
+          <HudTooltip
+            content="全屏应用/视频时隐藏静息胶囊，遇到待审批或异常仍临时浮出提醒并自动收隐"
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              全屏隐藏胶囊
+            </span>
+          </HudTooltip>
           <ToggleSwitch
             checked={settings.hide_pill_in_fullscreen}
             onChange={(v) => void updateSetting({ hide_pill_in_fullscreen: v })}
@@ -2017,7 +2082,7 @@ export function AgentsSettingsPanel({
         </div>
 
         <div
-          className="font-mono-tabular mt-1 flex items-center justify-between pt-2 text-[10px]"
+          className="font-mono-tabular text-hud-2xs mt-1.5 flex items-center justify-between pt-2.5"
           style={{
             borderTop: "1px solid var(--hairline)",
             color: "var(--ink-3)",
@@ -2027,6 +2092,7 @@ export function AgentsSettingsPanel({
           <span>{backups.length} backups</span>
         </div>
       </section>
+      </div>
     </div>
   );
 }

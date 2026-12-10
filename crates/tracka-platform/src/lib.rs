@@ -244,7 +244,14 @@ pub fn compute_island_stage_rect(
     allow_flush_edge: bool,
 ) -> IslandStageGeometry {
     let tw = target_w.max(resting_w).max(1);
-    let th = target_h.max(resting_h).max(1);
+    // Allow `edge_dock` expanded pill (e.g. 136x40) to be shorter than its tall thin 14x68 resting rail
+    // instead of bloating the expanded capsule to 68px tall.
+    let shrinkable_edge = allow_flush_edge && !force_center && target_h < resting_h;
+    let th = if shrinkable_edge {
+        target_h.max(1)
+    } else {
+        target_h.max(resting_h).max(1)
+    };
     let cx = resting_x + (resting_w as i32) / 2;
     let cy = resting_y + (resting_h as i32) / 2;
     let Some(mon) = find_monitor_for_point(monitors, cx, cy) else {
@@ -293,9 +300,13 @@ pub fn compute_island_stage_rect(
         IslandAnchorY::Bottom
     };
 
-    let raw_y = match anchor_y {
-        IslandAnchorY::Top => resting_y,
-        IslandAnchorY::Bottom => resting_y + (resting_h as i32) - (clamped_h as i32),
+    let raw_y = if shrinkable_edge {
+        resting_y + ((resting_h as i32) - (clamped_h as i32)).div_euclid(2)
+    } else {
+        match anchor_y {
+            IslandAnchorY::Top => resting_y,
+            IslandAnchorY::Bottom => resting_y + (resting_h as i32) - (clamped_h as i32),
+        }
     };
 
     let min_x = mon.left + margin;
@@ -456,17 +467,11 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
                 || b == b'#'
                 || b == 0x7f
         })
-        || trimmed.contains("..")
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("%2e%2e")
-        || lower.contains("%2e.")
-        || lower.contains(".%2e")
-        || lower.contains("%5c")
-        || lower.contains("%00")
-    {
+    if lower.contains("%5c") || lower.contains("%00") {
         return false;
     }
     const ALLOWED_SCHEMES: &[&str] = &[
@@ -483,6 +488,18 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
         .iter()
         .any(|s| scheme.eq_ignore_ascii_case(s))
     {
+        return false;
+    }
+
+    // Segment-level traversal guard: blocks `/../`, `/%2e%2e/`, `/./` while allowing
+    // legitimate filenames containing dots such as Next.js `[...slug].tsx`!
+    let has_traversal_segment = |path: &str| {
+        path.split('/').any(|seg| {
+            let s = seg.to_ascii_lowercase();
+            matches!(s.as_str(), "." | ".." | "%2e" | "%2e%2e" | "%2e." | ".%2e")
+        })
+    };
+    if has_traversal_segment(rest) {
         return false;
     }
 
@@ -516,6 +533,24 @@ fn normalize_app_identity(raw: &str) -> String {
     }
 }
 
+fn is_integrated_terminal_ide(app_norm: &str) -> bool {
+    matches!(
+        app_norm,
+        "vscode"
+            | "vscode-insiders"
+            | "cursor"
+            | "windsurf"
+            | "antigravity"
+            | "zed"
+            | "idea64"
+            | "webstorm64"
+            | "pycharm64"
+            | "goland64"
+            | "rider64"
+            | "clion64"
+    )
+}
+
 /// Fine-grained session match predicate used for both Focus-Aware Notification Suppression
 /// and 3-Second Dwell Auto-Acknowledge:
 /// requires BOTH app match (when known) AND workspace/project title match so background tabs
@@ -525,12 +560,30 @@ pub fn foreground_matches_session(
     host_app: Option<&str>,
     project_name: &str,
 ) -> bool {
+    foreground_matches_session_ex(fg, host_app, project_name, None, false)
+}
+
+/// Extended session foreground matcher that additionally recognizes:
+/// - Native `session_title` in window titlebars (e.g. Antigravity / Cursor / Codex chat names)
+/// - WSL2 CLI sessions running inside IDE integrated terminals (VS Code / Cursor / Antigravity)
+pub fn foreground_matches_session_ex(
+    fg: &ForegroundInfo,
+    host_app: Option<&str>,
+    project_name: &str,
+    session_title: Option<&str>,
+    is_wsl: bool,
+) -> bool {
     let proj_lower = project_name.trim().to_ascii_lowercase();
-    if proj_lower.len() < 2 {
-        return false;
-    }
+    let title_cand = session_title
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .map(|s| s.to_ascii_lowercase());
     let title_lower = fg.window_title.to_ascii_lowercase();
-    if !title_lower.contains(&proj_lower) {
+    let proj_matches = proj_lower.chars().count() >= 2 && title_lower.contains(&proj_lower);
+    let session_title_matches = title_cand
+        .as_deref()
+        .is_some_and(|t| title_lower.contains(t));
+    if !proj_matches && !session_title_matches {
         return false;
     }
     if let Some(expected_app) = host_app {
@@ -539,7 +592,9 @@ pub fn foreground_matches_session(
         if !exp.is_empty() && !actual.is_empty() && exp != actual {
             // Allow WindowsTerminal / pwsh / powershell / iTerm / Terminal hosts to cross-match when title matches
             let both_terminals = is_terminal_exe(&exp) && is_terminal_exe(&actual);
-            if !both_terminals {
+            // Allow WSL2 sessions whose default host_app is WindowsTerminal to match IDE integrated terminals
+            let wsl_in_ide = is_wsl && is_terminal_exe(&exp) && is_integrated_terminal_ide(&actual);
+            if !both_terminals && !wsl_in_ide {
                 return false;
             }
         }
@@ -642,6 +697,12 @@ pub trait PlatformBridge: Send + Sync {
         Ok(false)
     }
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;
+
+    /// Returns the effective DPI scale factor (`dpi / 96.0`) of the monitor containing `(x, y)`
+    /// in physical coordinates (used on Windows mixed-DPI multi-monitor setups before moving a window).
+    fn scale_factor_for_point(&self, _x: i32, _y: i32) -> Option<f64> {
+        None
+    }
 
     /// Detects the primary display's physical camera notch (macOS 12+ `NSScreen.safeAreaInsets`).
     /// Returns `None` on non-notched screens and non-macOS platforms.

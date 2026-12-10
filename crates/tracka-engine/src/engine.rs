@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracka_adapters::{
     builtin_community_presets, discover_wsl_distros, load_custom_adapters_from_dir,
     sniff_antigravity_parent_and_role, validate_custom_adapter_spec, AgentAdapter,
@@ -140,12 +140,22 @@ pub struct AppSettings {
     /// Semantic edge glow sweep when running / waiting / error.
     #[serde(default = "default_true")]
     pub pill_border_glow: bool,
+    /// Global UI typography scale: `"compact"` | `"comfortable"` (default) | `"large"`.
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String,
+    /// When true, Dynamic Island keeps `WAITING_APPROVAL` alert cards open until acted on or dismissed.
+    #[serde(default)]
+    pub island_persist_approval: bool,
     /// Global UI motion intensity: `"full"` (default) | `"subtle"` | `"off"`.
     #[serde(default = "default_motion_level")]
     pub motion_level: String,
     /// Optional lightweight Web Audio acoustic feedback on key transitions (default `false`).
     #[serde(default)]
     pub sound_cues: bool,
+}
+
+fn default_ui_scale() -> String {
+    "comfortable".to_string()
 }
 
 fn default_notification_style() -> String {
@@ -410,8 +420,17 @@ impl AppSettings {
         self.pill_style = match self.pill_style.trim().to_ascii_lowercase().as_str() {
             "orb" => "orb".to_string(),
             "edge_dock" => "edge_dock".to_string(),
+            #[cfg(not(windows))]
             "notch_island" => "notch_island".to_string(),
+            // Decision #3: Windows removes top notch_island form factor; coerce legacy config to capsule.
+            #[cfg(windows)]
+            "notch_island" => default_pill_style(),
             _ => default_pill_style(),
+        };
+        self.ui_scale = match self.ui_scale.trim().to_ascii_lowercase().as_str() {
+            "compact" => "compact".to_string(),
+            "large" => "large".to_string(),
+            _ => default_ui_scale(),
         };
         self.pill_avatar = match self.pill_avatar.trim().to_ascii_lowercase().as_str() {
             "companion_eye" => "companion_eye".to_string(),
@@ -557,6 +576,8 @@ impl Default for AppSettings {
             pill_idle_opacity: default_pill_idle_opacity(),
             pill_density: default_pill_density(),
             pill_border_glow: true,
+            ui_scale: default_ui_scale(),
+            island_persist_approval: false,
             motion_level: default_motion_level(),
             sound_cues: false,
         }
@@ -790,7 +811,7 @@ struct CoreShared {
     transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
     telemetry_scan_running: AtomicBool,
     git_diff_cache: Mutex<GitDiffCache>,
-    llm_queue: (Mutex<VecDeque<String>>, Condvar),
+    llm_queue: (Mutex<VecDeque<(String, Instant)>>, Condvar),
     llm_stop: AtomicBool,
 }
 
@@ -832,19 +853,37 @@ impl CoreShared {
                 return;
             }
         }
+        // PRD v0.2 M1: debounce WAITING_APPROVAL / WAITING_INPUT by 2 seconds so instant approvals
+        // (<2s) never waste outbound cloud API tokens.
+        let ready_at = if matches!(
+            session.status,
+            SessionStatus::WaitingApproval | SessionStatus::WaitingInput
+        ) {
+            Instant::now() + Duration::from_secs(2)
+        } else {
+            Instant::now()
+        };
         let (lock, cvar) = &self.llm_queue;
         if let Ok(mut q) = lock.lock() {
-            if !q.iter().any(|id| id == &session.session_id) {
+            if let Some(existing_entry) = q.iter_mut().find(|(id, _)| id == &session.session_id) {
+                existing_entry.1 = existing_entry.1.min(ready_at);
+                cvar.notify_one();
+            } else {
                 if q.len() >= LLM_QUEUE_CAPACITY {
                     let _ = q.pop_front();
                 }
-                q.push_back(session.session_id.clone());
+                q.push_back((session.session_id.clone(), ready_at));
                 cvar.notify_one();
             }
         }
     }
 
-    fn run_llm_summary_job(&self, session_id: &str, force: bool) -> Result<Option<MemoryAnchor>, String> {
+    fn run_llm_summary_job(
+        &self,
+        session_id: &str,
+        force: bool,
+        auto_triggered: bool,
+    ) -> Result<Option<MemoryAnchor>, String> {
         let settings = self.load_settings_sanitized();
         if settings.llm_mode == "off" {
             return Err("智能摘要引擎当前已关闭，请先在「接入与设置」中开启".to_string());
@@ -852,6 +891,15 @@ impl CoreShared {
         let Some(session) = self.store.get_session(session_id).map_err(|e| e.to_string())? else {
             return Err("未找到该会话".to_string());
         };
+        if auto_triggered {
+            // Re-verify session is still in an auto-summarizable state after any debounce delay
+            if session.flags.archived
+                || session.parent_session_id.is_some()
+                || !should_auto_summarize_status(session.status)
+            {
+                return Ok(None);
+            }
+        }
         if !force {
             let (_ctx, new_hash) = build_session_sampling_context(&session);
             if let Ok(Some(existing)) = self.store.get_ai_summary(session_id) {
@@ -1183,13 +1231,20 @@ impl TrackaEngine {
                 thread::Builder::new()
                     .name("tracka-watchdog".to_string())
                     .spawn(move || {
+                        let mut last_prune_ms = now_epoch_ms();
+                        const PRUNE_PERIOD_MS: i64 = 6 * 3_600 * 1_000;
                         while !wd_flag.load(Ordering::Relaxed) {
                             thread::sleep(interval);
                             if wd_flag.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let now = now_epoch_ms();
                             let _ = catch_unwind(AssertUnwindSafe(|| {
-                                let _ = wd_core.run_watchdog_tick(now_epoch_ms());
+                                let _ = wd_core.run_watchdog_tick(now);
+                                if now.saturating_sub(last_prune_ms) >= PRUNE_PERIOD_MS {
+                                    let _ = wd_core.store.prune_expired_history(30, now);
+                                    last_prune_ms = now;
+                                }
                             }));
                         }
                     })?,
@@ -1210,21 +1265,34 @@ impl TrackaEngine {
                             let Ok(mut q) = lock.lock() else {
                                 break;
                             };
-                            while q.is_empty() && !llm_core.llm_stop.load(Ordering::Acquire) {
-                                q = match cvar.wait(q) {
-                                    Ok(g) => g,
-                                    Err(_) => return,
-                                };
+                            loop {
+                                if llm_core.llm_stop.load(Ordering::Acquire) {
+                                    break None;
+                                }
+                                let now = Instant::now();
+                                if let Some(ready_idx) = q.iter().position(|(_, at)| *at <= now) {
+                                    break q.remove(ready_idx).map(|(sid, _)| sid);
+                                }
+                                if let Some(earliest) = q.iter().map(|(_, at)| *at).min() {
+                                    let wait_dur = earliest.saturating_duration_since(now);
+                                    q = match cvar.wait_timeout(q, wait_dur) {
+                                        Ok((g, _)) => g,
+                                        Err(_) => return,
+                                    };
+                                } else {
+                                    q = match cvar.wait(q) {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                }
                             }
-                            if llm_core.llm_stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            q.pop_front()
                         };
                         if let Some(sid) = next_sid {
                             let _ = catch_unwind(AssertUnwindSafe(|| {
-                                let _ = llm_core.run_llm_summary_job(&sid, false);
+                                let _ = llm_core.run_llm_summary_job(&sid, false, true);
                             }));
+                        } else if llm_core.llm_stop.load(Ordering::Acquire) {
+                            break;
                         }
                     }
                 })?,
@@ -1614,13 +1682,13 @@ impl TrackaEngine {
     /// Forces regeneration of a session's 3-line Memory Anchor and persists it to SQLite.
     pub fn refresh_memory_anchor(&self, session_id: &str) -> Result<MemoryAnchor, String> {
         self.core
-            .run_llm_summary_job(session_id, true)?
+            .run_llm_summary_job(session_id, true, false)?
             .ok_or_else(|| "未能生成记忆锚点".to_string())
     }
 
     /// Generates a session's 3-line Memory Anchor ONLY if `source_hash` changed since last summary.
     pub fn summarize_session_if_stale(&self, session_id: &str) -> Result<Option<MemoryAnchor>, String> {
-        self.core.run_llm_summary_job(session_id, false)
+        self.core.run_llm_summary_job(session_id, false, false)
     }
 
     pub fn generate_smart_handoff(&self, session_id: &str) -> Result<String, String> {

@@ -330,17 +330,26 @@ pub fn reconcile_active_sessions(
     inspector: &dyn ProcessInspector,
     now_ms: i64,
 ) -> Result<ReconcileOutcome, StorageError> {
-    let sessions = store.list_sessions(false)?;
+    let mut sessions = store.list_sessions(false)?;
     if sessions.is_empty() {
         return Ok(ReconcileOutcome::default());
     }
+    // Reconcile child subagents BEFORE root parent sessions so active subagents refresh their
+    // parent's heartbeat in the same tick and a pinned parent never gets a false 1-tick STALLED.
+    sessions.sort_by_key(|s| if s.parent_session_id.is_some() { 0u8 } else { 1u8 });
 
     let proc_snap = inspector.capture_snapshot();
     let mut outcome = ReconcileOutcome::default();
+    let mut parent_heartbeats: HashMap<String, i64> = HashMap::new();
 
     for mut rec in sessions {
         let prev_status = rec.status;
         let mut dirty = false;
+        if let Some(&child_hb) = parent_heartbeats.get(&rec.session_id) {
+            if child_hb > rec.last_heartbeat_at_ms {
+                rec.last_heartbeat_at_ms = child_hb;
+            }
+        }
 
         // 1) Incremental JSONL transcript pull (resolving WSL Linux paths to \\wsl.localhost\...)
         let mut transcript_grew = false;
@@ -433,9 +442,24 @@ pub fn reconcile_active_sessions(
             }
         }
 
+        if transcript_grew {
+            if (rec.status == SessionStatus::WaitingApproval
+                && rec.approval_confidence == Some(ApprovalConfidence::Suspected))
+                || rec.status == SessionStatus::Stalled
+            {
+                rec.status = SessionStatus::Running;
+                rec.approval_confidence = None;
+                rec.risk_level = None;
+                rec.status_reason = None;
+                rec.status_changed_at_ms = now_ms;
+                dirty = true;
+            }
+        }
+
         if transcript_grew || rec.status == SessionStatus::Running {
             if let Some(ref parent_id) = rec.parent_session_id {
                 let _ = store.refresh_parent_heartbeat_from_child(parent_id, now_ms);
+                parent_heartbeats.insert(parent_id.clone(), now_ms);
             }
         }
 
@@ -495,14 +519,22 @@ pub fn reconcile_active_sessions(
                             rec.status_changed_at_ms = now_ms;
                             dirty = true;
                         }
-                    } else if rec.status == SessionStatus::Running && !transcript_grew {
+                    } else if (rec.status == SessionStatus::Running
+                        || (rec.status == SessionStatus::WaitingApproval
+                            && rec.approval_confidence == Some(ApprovalConfidence::Suspected)))
+                        && !transcript_grew
+                    {
                         let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
                         if idle_ms >= STALL_THRESHOLD_MS {
                             rec.status = SessionStatus::Stalled;
+                            rec.approval_confidence = None;
+                            rec.risk_level = None;
                             rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
                             rec.status_changed_at_ms = now_ms;
                             dirty = true;
-                        } else if rec.agent == AgentKind::Cursor
+                        } else if rec.status == SessionStatus::Running
+                            && rec.parent_session_id.is_none()
+                            && matches!(rec.agent, AgentKind::Cursor | AgentKind::Antigravity)
                             && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
                         {
                             rec.status = SessionStatus::WaitingApproval;
@@ -512,16 +544,24 @@ pub fn reconcile_active_sessions(
                             dirty = true;
                         }
                     }
-                } else if rec.status == SessionStatus::Running && !transcript_grew {
+                } else if (rec.status == SessionStatus::Running
+                    || (rec.status == SessionStatus::WaitingApproval
+                        && rec.approval_confidence == Some(ApprovalConfidence::Suspected)))
+                    && !transcript_grew
+                {
                     // BH-05: Even when `agent_pid` could not be resolved (e.g. wrapper exited early),
-                    // still enforce 5-minute STALLED detection and Cursor suspected wait!
+                    // still enforce 5-minute STALLED detection and Cursor/Antigravity suspected wait!
                     let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
                     if idle_ms >= STALL_THRESHOLD_MS {
                         rec.status = SessionStatus::Stalled;
+                        rec.approval_confidence = None;
+                        rec.risk_level = None;
                         rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
                         rec.status_changed_at_ms = now_ms;
                         dirty = true;
-                    } else if rec.agent == AgentKind::Cursor
+                    } else if rec.status == SessionStatus::Running
+                        && rec.parent_session_id.is_none()
+                        && matches!(rec.agent, AgentKind::Cursor | AgentKind::Antigravity)
                         && idle_ms >= SUSPECTED_WAIT_THRESHOLD_MS
                     {
                         rec.status = SessionStatus::WaitingApproval;

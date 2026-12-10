@@ -123,6 +123,7 @@ export type PillAvatarId =
   | "custom_image";
 export type PillDensityId = "standard" | "compact";
 export type MotionLevelId = "full" | "subtle" | "off";
+export type UiScaleId = "compact" | "comfortable" | "large";
 
 export type IslandStageMode = "resting" | "alert" | "peek" | "edge_expanded";
 
@@ -186,6 +187,8 @@ export interface AppSettings {
   pill_idle_opacity: number;
   pill_density: PillDensityId;
   pill_border_glow: boolean;
+  ui_scale: UiScaleId;
+  island_persist_approval: boolean;
   motion_level: MotionLevelId;
   sound_cues: boolean;
 }

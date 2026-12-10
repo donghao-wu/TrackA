@@ -75,6 +75,7 @@ impl AgentAdapter for CursorAdapter {
         let home = self.resolve_home()?;
         let cursor_dir = home.join(".cursor");
         let cfg = cursor_hooks_path(&home);
+        #[allow(unused_mut)]
         let mut installed = cursor_dir.exists();
         #[cfg(target_os = "macos")]
         if !installed && self.home_override.is_none() {

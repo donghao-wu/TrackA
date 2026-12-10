@@ -535,29 +535,46 @@ fn invoke_local_cli(tool: &str, full_prompt: &str) -> Result<String, String> {
     });
 
     let deadline = Instant::now() + Duration::from_millis(LOCAL_CLI_TIMEOUT_MS);
+    let kill_child_tree = |c: &mut std::process::Child| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let pid = c.id().to_string();
+            let mut tk = Command::new("taskkill");
+            tk.args(["/T", "/F", "/PID", &pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.status();
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 break None;
             }
         }
     };
 
-    let bytes = reader.join().unwrap_or_default();
     let Some(st) = status else {
+        // Detach reader thread on timeout so an orphaned grandchild holding stdout can NEVER
+        // permanently deadlock the single-threaded `tracka-llm-worker`!
+        drop(reader);
         return Err(format!("本机 CLI `{tool_norm}` 超时 ({}s)", LOCAL_CLI_TIMEOUT_MS / 1000));
     };
+    let bytes = reader.join().unwrap_or_default();
     if !st.success() {
         return Err(format!("本机 CLI `{tool_norm}` 执行退出码异常"));
     }

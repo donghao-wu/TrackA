@@ -37,6 +37,7 @@ import {
   SubagentBranchIcon,
 } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
+import { useDelayedUnmount } from "../utils/useDelayedUnmount";
 
 interface StatusMeta {
   label: string;
@@ -199,6 +200,8 @@ export function SessionCard({
 
   const controlledExpand = typeof isExpanded === "boolean" && Boolean(onToggleExpand);
   const effectiveOpen = controlledExpand ? Boolean(isExpanded) : uncontrolledOpen;
+  const shouldRenderDetail = useDelayedUnmount(effectiveOpen, 230);
+  const shouldRenderSubagents = useDelayedUnmount(subagentsOpen, 230);
 
   const loadGitDiff = async (forceRefresh: boolean) => {
     if (!session.workspace_path) return;
@@ -521,13 +524,13 @@ export function SessionCard({
             toggleOpen();
           }
         }}
-        className="hud-row-interactive cursor-pointer px-3.5 py-2.5 focus:outline-none"
+        className="hud-row-interactive cursor-pointer px-4 py-3 focus:outline-none"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
+          <div className="text-hud-sm flex min-w-0 items-center gap-1.5">
             <span className={`led-dot ${meta.ledClass}`} />
             <span
-              className="shrink-0 text-[11.5px] font-medium"
+              className="text-hud-xs shrink-0 font-medium"
               style={{ color: meta.textColor }}
             >
               {meta.label}
@@ -535,7 +538,7 @@ export function SessionCard({
             {riskBadge && (
               <HudTooltip content={riskBadge.title} placement="top">
                 <span
-                  className="shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight"
+                  className="text-hud-2xs shrink-0 rounded px-1.5 py-px font-semibold leading-tight"
                   style={{
                     background: riskBadge.bg,
                     border: `1px solid ${riskBadge.border}`,
@@ -547,40 +550,45 @@ export function SessionCard({
               </HudTooltip>
             )}
             <span
-              className="font-mono-tabular shrink-0 text-[11px]"
+              className="font-mono-tabular text-hud-xs shrink-0"
               style={{ color: "var(--ink-3)" }}
             >
               {elapsed}
             </span>
             <span style={{ color: "var(--ink-3)" }}>·</span>
-            <span
-              className="truncate text-[12.5px] font-semibold"
-              style={{ color: "var(--ink)" }}
-              title={displayTitle}
-            >
-              {displayTitle}
-            </span>
-            {showProjectBadge && (
+            <HudTooltip content={displayTitle} placement="top" className="min-w-0">
               <span
-                className="font-mono-tabular shrink-0 truncate rounded px-1.5 py-px text-[10px]"
-                style={{
-                  background: "var(--well)",
-                  border: "1px solid var(--hairline)",
-                  color: "var(--ink-3)",
-                }}
-                title={
+                className="text-hud-md truncate font-semibold"
+                style={{ color: "var(--ink)" }}
+              >
+                {displayTitle}
+              </span>
+            </HudTooltip>
+            {showProjectBadge && (
+              <HudTooltip
+                content={
                   session.git_branch
                     ? `项目 ${session.project_name} · 分支 ${session.git_branch}`
                     : `项目 ${session.project_name}`
                 }
+                placement="top"
               >
-                {session.project_name}
-                {session.git_branch ? `:${session.git_branch}` : ""}
-              </span>
+                <span
+                  className="font-mono-tabular text-hud-2xs shrink-0 truncate rounded px-1.5 py-px"
+                  style={{
+                    background: "var(--well)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-3)",
+                  }}
+                >
+                  {session.project_name}
+                  {session.git_branch ? `:${session.git_branch}` : ""}
+                </span>
+              </HudTooltip>
             )}
             {!showProjectBadge && session.git_branch && (
               <span
-                className="font-mono-tabular truncate text-[11px]"
+                className="font-mono-tabular text-hud-xs truncate"
                 style={{ color: "var(--ink-3)" }}
               >
                 ({session.git_branch})
@@ -592,7 +600,7 @@ export function SessionCard({
                   className="shrink-0"
                   style={{ color: "var(--st-wait)" }}
                 >
-                  <PinIcon size={11} />
+                  <PinIcon size={12} />
                 </span>
               </HudTooltip>
             )}
@@ -609,7 +617,7 @@ export function SessionCard({
                 }
               >
                 <span
-                  className="font-mono-tabular rounded px-1 py-px text-[9.5px] font-medium"
+                  className="font-mono-tabular text-hud-2xs rounded px-1.5 py-px font-medium"
                   style={
                     isCtxCritical
                       ? {
@@ -630,7 +638,7 @@ export function SessionCard({
             )}
             {session.environment.type === "wsl" && (
               <span
-                className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                className="font-mono-tabular text-hud-2xs rounded px-1.5 py-px"
                 style={{
                   border: "1px solid var(--hairline)",
                   background: "var(--well)",
@@ -642,13 +650,13 @@ export function SessionCard({
             )}
             <HudTooltip content={formatAgentLabel(session.agent)} placement="top">
               <span className="inline-flex items-center">
-                <AgentLogo agent={session.agent} size={14} />
+                <AgentLogo agent={session.agent} size={15} />
               </span>
             </HudTooltip>
             {shortcutNumber !== null && shortcutNumber >= 1 && shortcutNumber <= 9 && (
               <HudTooltip content={`按数字键 ${shortcutNumber} 直接跳回此会话`} placement="top">
                 <span
-                  className={`font-mono-tabular rounded px-1 py-px text-[9.5px] transition-opacity ${
+                  className={`font-mono-tabular text-hud-2xs rounded px-1.5 py-px transition-opacity ${
                     isSelected ? "opacity-90" : "opacity-0 group-hover/row:opacity-75"
                   }`}
                   style={{
@@ -661,30 +669,64 @@ export function SessionCard({
                 </span>
               </HudTooltip>
             )}
+            {/* Hover-revealed secondary quick actions (PRD v0.3 §8.3) */}
+            <div className="hidden translate-x-1 items-center gap-0.5 opacity-0 transition-all duration-150 group-hover/row:flex group-hover/row:translate-x-0 group-hover/row:opacity-100 group-focus-within/row:flex group-focus-within/row:translate-x-0 group-focus-within/row:opacity-100">
+              <HudTooltip content="复制上下文摘要" placement="top">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleCopySummary();
+                  }}
+                  className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md"
+                  style={{ color: copiedSummary ? "var(--st-done)" : "var(--ink-3)" }}
+                  aria-label="复制上下文摘要"
+                >
+                  {copiedSummary ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                </button>
+              </HudTooltip>
+              <HudTooltip content={session.flags.pinned ? "取消置顶" : "置顶"} placement="top">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void invoke("cmd_set_pinned", {
+                      sessionId: session.session_id,
+                      pinned: !session.flags.pinned,
+                    });
+                  }}
+                  className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md"
+                  style={{ color: session.flags.pinned ? "var(--st-wait)" : "var(--ink-3)" }}
+                  aria-label={session.flags.pinned ? "取消置顶" : "置顶"}
+                >
+                  <PinIcon size={12} />
+                </button>
+              </HudTooltip>
+            </div>
             <HudTooltip content="跳回对应窗口" placement="top">
               <button
                 type="button"
                 onClick={(e) => void handleJump(e)}
-                className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                className="hud-icon-btn flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                 style={{ color: "var(--ink-3)" }}
-                aria-label={`跳回 ${session.project_name} 窗口`}
+                aria-label={`跳回 ${displayTitle} 窗口`}
               >
-                <JumpIcon size={12} />
+                <JumpIcon size={13} />
               </button>
             </HudTooltip>
             <span
-              className="hud-chevron inline-flex h-4 w-4 items-center justify-center opacity-45 group-hover/row:opacity-90"
+              className="hud-chevron inline-flex h-4 w-4 items-center justify-center opacity-50 group-hover/row:opacity-90"
               data-open={effectiveOpen ? "true" : "false"}
               style={{ color: "var(--ink-3)" }}
               aria-hidden="true"
             >
-              <ChevronDownIcon size={11} />
+              <ChevronDownIcon size={12} />
             </span>
           </div>
         </div>
 
         <p
-          className="mt-1 truncate text-[12px] leading-snug"
+          className="text-hud-sm mt-1.5 truncate"
           style={{ color: isBlocker ? "var(--ink)" : "var(--ink-2)" }}
         >
           {summaryLine}
@@ -694,10 +736,10 @@ export function SessionCard({
       {/* Click-to-Expand 60fps Grid Accordion Detail Well (3-Second Full Context Recovery) */}
       <div className="accordion-shell" data-open={effectiveOpen ? "true" : "false"}>
         <div className="accordion-inner">
-          {effectiveOpen && (
-            <div className="px-3.5 pb-3 pt-0.5">
+          {shouldRenderDetail && (
+            <div className="px-4 pb-3.5 pt-0.5">
         <div
-          className="hud-well space-y-2.5 rounded-lg p-2.5 text-[11.5px]"
+          className="hud-well text-hud-sm space-y-3 rounded-lg p-3"
           style={{
             background: "var(--well)",
             border: "1px solid var(--hairline)",
@@ -706,7 +748,7 @@ export function SessionCard({
           {/* Structured 3-Line LLM Memory Anchor (PRD v0.2 M1 — zero empty box when off) */}
           {activeAnchor && (
             <div
-              className="space-y-1 rounded-md px-2.5 py-2 text-[11px]"
+              className="text-hud-xs space-y-1.5 rounded-md px-3 py-2.5"
               style={{
                 background: "var(--shell-solid)",
                 border: "1px solid var(--hairline)",
@@ -714,45 +756,46 @@ export function SessionCard({
             >
               <div className="flex items-center justify-between gap-2 pb-0.5">
                 <span
-                  className="font-mono-tabular text-[10px]"
+                  className="font-mono-tabular text-hud-2xs"
                   style={{ color: "var(--ink-3)" }}
                 >
                   记忆锚点 · {activeAnchor.provider_label}
                 </span>
                 {llmEnabled && (
-                  <button
-                    type="button"
-                    disabled={refreshingAnchor}
-                    onClick={() => void handleRefreshAnchor()}
-                    title="重新提炼三行记忆锚点"
-                    aria-label="重新提炼三行记忆锚点"
-                    className="inline-flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
-                    style={{ color: "var(--ink-3)" }}
-                  >
-                    <span className={refreshingAnchor ? "animate-spin" : ""}>
-                      <RefreshIcon size={10} />
-                    </span>
-                  </button>
+                  <HudTooltip content="重新提炼三行记忆锚点" placement="top">
+                    <button
+                      type="button"
+                      disabled={refreshingAnchor}
+                      onClick={() => void handleRefreshAnchor()}
+                      aria-label="重新提炼三行记忆锚点"
+                      className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
+                      style={{ color: "var(--ink-3)" }}
+                    >
+                      <span className={refreshingAnchor ? "animate-spin" : ""}>
+                        <RefreshIcon size={11} />
+                      </span>
+                    </button>
+                  </HudTooltip>
                 )}
               </div>
-              <div className="grid grid-cols-[36px_1fr] items-baseline gap-x-2 gap-y-1 leading-snug">
-                <span className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+              <div className="grid grid-cols-[44px_1fr] items-baseline gap-x-2 gap-y-1.5 leading-snug">
+                <span className="text-hud-xs" style={{ color: "var(--ink-3)" }}>
                   意图
                 </span>
-                <span style={{ color: "var(--ink)" }}>{activeAnchor.intent}</span>
-                <span className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                <span className="text-hud-sm" style={{ color: "var(--ink)" }}>{activeAnchor.intent}</span>
+                <span className="text-hud-xs" style={{ color: "var(--ink-3)" }}>
                   进展
                 </span>
-                <span style={{ color: "var(--ink-2)" }}>{activeAnchor.progress}</span>
+                <span className="text-hud-sm" style={{ color: "var(--ink-2)" }}>{activeAnchor.progress}</span>
                 <span
-                  className="text-[10.5px] font-medium"
+                  className="text-hud-xs font-medium"
                   style={{
                     color: isBlocker ? "var(--st-wait)" : "var(--accent)",
                   }}
                 >
                   下一步
                 </span>
-                <span style={{ color: "var(--ink)" }}>
+                <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
                   {activeAnchor.next_action}
                 </span>
               </div>
@@ -761,7 +804,7 @@ export function SessionCard({
 
           {/* Full Goal if collapsed line showed blocker reason */}
           {isBlocker && session.status_reason && session.context.goal && (
-            <div className="leading-relaxed" style={{ color: "var(--ink-2)" }}>
+            <div className="text-hud-sm leading-relaxed" style={{ color: "var(--ink-2)" }}>
               {session.context.goal}
             </div>
           )}
@@ -769,7 +812,7 @@ export function SessionCard({
           {/* Context Bloat Warning Banner (>= 120K / >= 160K ctx) */}
           {(isCtxCritical || isCtxWarn) && (
             <div
-              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[11px]"
+              className="text-hud-xs flex items-center justify-between gap-2 rounded-md px-2.5 py-2"
               style={
                 isCtxCritical
                   ? {
@@ -792,7 +835,7 @@ export function SessionCard({
                 type="button"
                 disabled={compressingHandoff}
                 onClick={() => void handleSmartHandoff()}
-                className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
+                className="text-hud-xs shrink-0 cursor-pointer rounded px-2 py-0.5 font-medium transition-opacity hover:opacity-85 disabled:opacity-50"
                 style={{
                   background: "var(--shell-solid)",
                   border: "1px solid var(--hairline)",
@@ -830,20 +873,20 @@ export function SessionCard({
                   />
                 </div>
                 <span
-                  className="font-mono-tabular shrink-0 text-[11px]"
+                  className="font-mono-tabular text-hud-xs shrink-0"
                   style={{ color: "var(--ink-2)" }}
                 >
                   {doneSteps}/{totalSteps}
                 </span>
               </div>
 
-              <ul className="space-y-1">
+              <ul className="space-y-1.5">
                 {session.context.steps.map((st, idx) => (
-                  <li key={idx} className="flex items-start gap-2">
-                    <span className="mt-0.5 shrink-0">
+                  <li key={idx} className="text-hud-sm flex items-start gap-2">
+                    <span className="mt-1 shrink-0">
                       {st.status === "done" ? (
                         <CheckIcon
-                          size={12}
+                          size={13}
                           className="text-[var(--st-done)]"
                         />
                       ) : st.status === "in_progress" ? (
@@ -852,7 +895,7 @@ export function SessionCard({
                         />
                       ) : (
                         <CircleOutlineIcon
-                          size={11}
+                          size={12}
                           className="text-[var(--ink-3)]"
                         />
                       )}
@@ -875,7 +918,7 @@ export function SessionCard({
             </div>
           ) : (
             <div
-              className="font-mono-tabular flex items-center justify-between gap-2 text-[11px]"
+              className="font-mono-tabular text-hud-xs flex items-center justify-between gap-2"
               style={{ color: "var(--ink-3)" }}
             >
               <span className="truncate">
@@ -892,7 +935,7 @@ export function SessionCard({
               </span>
               {liveSubagentRunning > 0 && (
                 <span
-                  className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                  className="text-hud-2xs shrink-0 rounded px-1.5 py-0.5"
                   style={{
                     background: "var(--st-running-soft)",
                     color: "var(--st-running)",
@@ -937,7 +980,7 @@ export function SessionCard({
             return (
               <div className="space-y-1.5">
                 {liveFiles.length > 0 && gitDiff && (
-                  <div className="font-mono-tabular flex items-center justify-between gap-2 text-[10.5px]">
+                  <div className="font-mono-tabular text-hud-xs flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <span style={{ color: "var(--ink-3)" }}>工作区变更</span>
                       <span style={{ color: "var(--ink-2)" }}>
@@ -951,23 +994,24 @@ export function SessionCard({
                         -{gitDiff.total_deletions}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void loadGitDiff(true)}
-                      disabled={diffLoading}
-                      title="刷新实时 Git Diff 统计"
-                      aria-label="刷新实时 Git Diff 统计"
-                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
-                      style={{ color: "var(--ink-3)" }}
-                    >
-                      <span className={diffLoading ? "animate-spin" : ""}>
-                        <RefreshIcon size={10} />
-                      </span>
-                    </button>
+                    <HudTooltip content="刷新实时 Git Diff 统计" placement="top">
+                      <button
+                        type="button"
+                        onClick={() => void loadGitDiff(true)}
+                        disabled={diffLoading}
+                        aria-label="刷新实时 Git Diff 统计"
+                        className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
+                        style={{ color: "var(--ink-3)" }}
+                      >
+                        <span className={diffLoading ? "animate-spin" : ""}>
+                          <RefreshIcon size={11} />
+                        </span>
+                      </button>
+                    </HudTooltip>
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {visibleGitFiles.map((f) => {
                     const isPreviewing = activeDiffFile === f.rel_path;
                     const segs = f.rel_path.split("/");
@@ -978,7 +1022,7 @@ export function SessionCard({
                     return (
                       <div
                         key={f.rel_path}
-                        className="font-mono-tabular inline-flex max-w-full items-center overflow-hidden rounded text-[10.5px]"
+                        className="font-mono-tabular text-hud-xs inline-flex max-w-full items-center overflow-hidden rounded"
                         style={{
                           background: "var(--shell-solid)",
                           border: `1px solid ${
@@ -986,66 +1030,71 @@ export function SessionCard({
                           }`,
                         }}
                       >
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenFileInIde(f.rel_path)}
-                          title={`在 IDE 中打开: ${f.rel_path}`}
-                          className="max-w-[168px] cursor-pointer truncate px-1.5 py-0.5 text-left transition-colors hover:bg-[var(--hover)]"
-                          style={{ color: "var(--ink-2)" }}
-                        >
-                          {shortLabel}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleFilePreview(f.rel_path)}
-                          title={
+                        <HudTooltip content={`在 IDE 中打开: ${f.rel_path}`} placement="top">
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenFileInIde(f.rel_path)}
+                            className="max-w-[180px] cursor-pointer truncate px-2 py-0.5 text-left transition-colors hover:bg-[var(--hover)]"
+                            style={{ color: "var(--ink-2)" }}
+                          >
+                            {shortLabel}
+                          </button>
+                        </HudTooltip>
+                        <HudTooltip
+                          content={
                             isPreviewing
                               ? "收起 Diff 预览"
                               : `内联预览前 40 行脱敏 Diff: ${f.rel_path}`
                           }
-                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 px-1.5 py-0.5 transition-colors hover:bg-[var(--hover)]"
-                          style={{
-                            borderLeft: "1px solid var(--hairline)",
-                            background: isPreviewing
-                              ? "var(--accent-soft)"
-                              : "transparent",
-                          }}
+                          placement="top"
                         >
-                          {f.is_binary ? (
-                            <span style={{ color: "var(--ink-3)" }}>bin</span>
-                          ) : f.is_untracked ? (
-                            <span style={{ color: "var(--st-done)" }}>
-                              {f.insertions > 0 ? `+${f.insertions}` : "新"}
-                            </span>
-                          ) : (
-                            <>
-                              {f.insertions > 0 && (
-                                <span style={{ color: "var(--st-done)" }}>
-                                  +{f.insertions}
-                                </span>
-                              )}
-                              {f.deletions > 0 && (
-                                <span style={{ color: "var(--st-error)" }}>
-                                  -{f.deletions}
-                                </span>
-                              )}
-                              {f.insertions === 0 && f.deletions === 0 && (
-                                <span style={{ color: "var(--ink-3)" }}>0</span>
-                              )}
-                            </>
-                          )}
-                          <span
-                            className="inline-flex transition-transform duration-150"
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleFilePreview(f.rel_path)}
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-1 px-1.5 py-0.5 transition-colors hover:bg-[var(--hover)]"
                             style={{
-                              color: isPreviewing ? "var(--accent)" : "var(--ink-3)",
-                              transform: isPreviewing
-                                ? "rotate(180deg)"
-                                : "rotate(0deg)",
+                              borderLeft: "1px solid var(--hairline)",
+                              background: isPreviewing
+                                ? "var(--accent-soft)"
+                                : "transparent",
                             }}
                           >
-                            <ChevronDownIcon size={9} />
-                          </span>
-                        </button>
+                            {f.is_binary ? (
+                              <span style={{ color: "var(--ink-3)" }}>bin</span>
+                            ) : f.is_untracked ? (
+                              <span style={{ color: "var(--st-done)" }}>
+                                {f.insertions > 0 ? `+${f.insertions}` : "新"}
+                              </span>
+                            ) : (
+                              <>
+                                {f.insertions > 0 && (
+                                  <span style={{ color: "var(--st-done)" }}>
+                                    +{f.insertions}
+                                  </span>
+                                )}
+                                {f.deletions > 0 && (
+                                  <span style={{ color: "var(--st-error)" }}>
+                                    -{f.deletions}
+                                  </span>
+                                )}
+                                {f.insertions === 0 && f.deletions === 0 && (
+                                  <span style={{ color: "var(--ink-3)" }}>0</span>
+                                )}
+                              </>
+                            )}
+                            <span
+                              className="inline-flex transition-transform duration-150"
+                              style={{
+                                color: isPreviewing ? "var(--accent)" : "var(--ink-3)",
+                                transform: isPreviewing
+                                  ? "rotate(180deg)"
+                                  : "rotate(0deg)",
+                              }}
+                            >
+                              <ChevronDownIcon size={10} />
+                            </span>
+                          </button>
+                        </HudTooltip>
                       </div>
                     );
                   })}
@@ -1054,7 +1103,7 @@ export function SessionCard({
                     <button
                       type="button"
                       onClick={() => setShowAllGitFiles((v) => !v)}
-                      className="font-mono-tabular cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+                      className="font-mono-tabular text-hud-xs cursor-pointer rounded px-2 py-0.5 transition-colors hover:bg-[var(--hover)]"
                       style={{
                         color: "var(--ink-3)",
                         border: "1px solid var(--hairline)",
@@ -1067,33 +1116,33 @@ export function SessionCard({
                   {fallbackModified.map((f) => {
                     const canOpen = Boolean(session.workspace_path);
                     return canOpen ? (
-                      <button
-                        key={f}
-                        type="button"
-                        onClick={() => void handleOpenFileInIde(f)}
-                        title={`在 IDE 中打开: ${f}`}
-                        className="font-mono-tabular max-w-[180px] cursor-pointer truncate rounded px-1.5 py-0.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
-                        style={{
-                          background: "var(--shell-solid)",
-                          border: "1px solid var(--hairline)",
-                          color: "var(--ink-3)",
-                        }}
-                      >
-                        {f}
-                      </button>
+                      <HudTooltip key={f} content={`在 IDE 中打开: ${f}`} placement="top">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenFileInIde(f)}
+                          className="font-mono-tabular text-hud-xs max-w-[190px] cursor-pointer truncate rounded px-2 py-0.5 transition-colors hover:bg-[var(--hover)]"
+                          style={{
+                            background: "var(--shell-solid)",
+                            border: "1px solid var(--hairline)",
+                            color: "var(--ink-3)",
+                          }}
+                        >
+                          {f}
+                        </button>
+                      </HudTooltip>
                     ) : (
-                      <span
-                        key={f}
-                        title={f}
-                        className="font-mono-tabular max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10.5px]"
-                        style={{
-                          background: "var(--shell-solid)",
-                          border: "1px solid var(--hairline)",
-                          color: "var(--ink-3)",
-                        }}
-                      >
-                        {f}
-                      </span>
+                      <HudTooltip key={f} content={f} placement="top">
+                        <span
+                          className="font-mono-tabular text-hud-xs max-w-[190px] truncate rounded px-2 py-0.5"
+                          style={{
+                            background: "var(--shell-solid)",
+                            border: "1px solid var(--hairline)",
+                            color: "var(--ink-3)",
+                          }}
+                        >
+                          {f}
+                        </span>
+                      </HudTooltip>
                     );
                   })}
                 </div>
@@ -1108,20 +1157,21 @@ export function SessionCard({
                     }}
                   >
                     <div
-                      className="font-mono-tabular flex items-center justify-between gap-2 px-2 py-1 text-[10px]"
+                      className="font-mono-tabular text-hud-2xs flex items-center justify-between gap-2 px-2.5 py-1.5"
                       style={{
                         background: "var(--well)",
                         borderBottom: "1px solid var(--hairline)",
                       }}
                     >
-                      <span
-                        className="truncate"
-                        style={{ color: "var(--ink-2)" }}
-                        title={activeDiffFile}
-                      >
-                        {activeDiffFile}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-2">
+                      <HudTooltip content={activeDiffFile} placement="top" className="min-w-0">
+                        <span
+                          className="truncate"
+                          style={{ color: "var(--ink-2)" }}
+                        >
+                          {activeDiffFile}
+                        </span>
+                      </HudTooltip>
+                      <div className="flex shrink-0 items-center gap-2.5">
                         <button
                           type="button"
                           onClick={() => void handleOpenFileInIde(activeDiffFile)}
@@ -1143,16 +1193,16 @@ export function SessionCard({
                         </button>
                       </div>
                     </div>
-                    <div className="hud-scroller max-h-[210px] overflow-x-auto p-1.5">
+                    <div className="hud-scroller max-h-[220px] overflow-x-auto p-2">
                       {diffPreviewLoading ? (
                         <p
-                          className="font-mono-tabular px-1 py-2 text-[10.5px]"
+                          className="font-mono-tabular text-hud-xs px-1 py-2"
                           style={{ color: "var(--ink-3)" }}
                         >
                           正在读取脱敏 Diff 预览...
                         </p>
                       ) : (
-                        <pre className="font-mono-tabular m-0 text-[10.5px] leading-[1.45] whitespace-pre">
+                        <pre className="font-mono-tabular text-hud-xs m-0 leading-[1.5] whitespace-pre">
                           {(diffPreviewText ?? "").split("\n").map((line, idx) => {
                             const isAdd =
                               line.startsWith("+") && !line.startsWith("+++");
@@ -1201,7 +1251,7 @@ export function SessionCard({
           {/* Latest Agent Conclusion */}
           {session.context.last_agent_conclusion && (
             <div
-              className="pl-2.5 leading-relaxed"
+              className="text-hud-sm pl-3 leading-relaxed"
               style={{
                 borderLeft: "2px solid var(--accent)",
                 color: "var(--ink-2)",
@@ -1241,7 +1291,7 @@ export function SessionCard({
                   }
                 }}
                 placeholder="输入个人备忘，回车保存..."
-                className="h-7 w-full rounded-md px-2 text-[11.5px] outline-none"
+                className="text-hud-sm h-8 w-full rounded-md px-2.5 outline-none"
                 style={{
                   background: "var(--shell-solid)",
                   border: "1px solid var(--accent-border)",
@@ -1256,14 +1306,14 @@ export function SessionCard({
                   setNoteDraft(session.context.user_note ?? "");
                   setEditingNote(true);
                 }}
-                className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-[11.5px] transition-colors hover:border-[var(--rim)]"
+                className="text-hud-sm flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-left transition-colors hover:border-[var(--rim)]"
                 style={{
                   background: "var(--shell-solid)",
                   border: "1px solid var(--hairline)",
                   color: session.context.user_note ? "var(--ink)" : "var(--ink-3)",
                 }}
               >
-                <NoteIcon size={11} className="shrink-0 opacity-70" />
+                <NoteIcon size={12} className="shrink-0 opacity-70" />
                 <span className="truncate">
                   {session.context.user_note || "添加个人备忘..."}
                 </span>
@@ -1272,125 +1322,134 @@ export function SessionCard({
           </div>
 
           {jumpFeedback && (
-            <p className="text-[10.5px]" style={{ color: "var(--st-wait)" }}>
+            <p className="text-hud-xs" style={{ color: "var(--st-wait)" }}>
               {jumpFeedback}
             </p>
           )}
 
           {/* Quiet Utility Toolbar + Primary Jump CTA */}
           <div className="flex items-center justify-between gap-2 pt-0.5">
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() =>
-                  void invoke("cmd_set_pinned", {
-                    sessionId: session.session_id,
-                    pinned: !session.flags.pinned,
-                  })
-                }
-                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-                style={{
-                  color: session.flags.pinned ? "var(--st-wait)" : "var(--ink-3)",
-                  background: session.flags.pinned
-                    ? "var(--st-wait-soft)"
-                    : "transparent",
-                }}
-                title={session.flags.pinned ? "取消置顶" : "置顶"}
-                aria-label={session.flags.pinned ? "取消置顶" : "置顶"}
-              >
-                <PinIcon size={12} />
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  void invoke("cmd_set_muted", {
-                    sessionId: session.session_id,
-                    muted: !session.flags.muted,
-                  })
-                }
-                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-                style={{
-                  color: session.flags.muted ? "var(--ink)" : "var(--ink-3)",
-                  background: session.flags.muted ? "var(--hover)" : "transparent",
-                }}
-                title={session.flags.muted ? "取消静音" : "静音通知"}
-                aria-label={session.flags.muted ? "取消静音" : "静音通知"}
-              >
-                <BellOffIcon size={12} />
-              </button>
-
-              {session.flags.unread && (
+            <div className="flex items-center gap-1">
+              <HudTooltip content={session.flags.pinned ? "取消置顶" : "置顶"} placement="top">
                 <button
                   type="button"
                   onClick={() =>
-                    void invoke("cmd_mark_read", {
+                    void invoke("cmd_set_pinned", {
                       sessionId: session.session_id,
+                      pinned: !session.flags.pinned,
                     })
                   }
-                  className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--st-done-soft)]"
-                  style={{ color: "var(--st-done)" }}
-                  title="标记已读"
-                  aria-label="标记已读"
+                  className="hud-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
+                  style={{
+                    color: session.flags.pinned ? "var(--st-wait)" : "var(--ink-3)",
+                    background: session.flags.pinned
+                      ? "var(--st-wait-soft)"
+                      : "transparent",
+                  }}
+                  aria-label={session.flags.pinned ? "取消置顶" : "置顶"}
                 >
-                  <CheckIcon size={12} />
+                  <PinIcon size={13} />
                 </button>
+              </HudTooltip>
+
+              <HudTooltip content={session.flags.muted ? "取消静音" : "静音通知"} placement="top">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invoke("cmd_set_muted", {
+                      sessionId: session.session_id,
+                      muted: !session.flags.muted,
+                    })
+                  }
+                  className="hud-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
+                  style={{
+                    color: session.flags.muted ? "var(--ink)" : "var(--ink-3)",
+                    background: session.flags.muted ? "var(--hover)" : "transparent",
+                  }}
+                  aria-label={session.flags.muted ? "取消静音" : "静音通知"}
+                >
+                  <BellOffIcon size={13} />
+                </button>
+              </HudTooltip>
+
+              {session.flags.unread && (
+                <HudTooltip content="标记已读" placement="top">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("cmd_mark_read", {
+                        sessionId: session.session_id,
+                      })
+                    }
+                    className="hud-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--st-done-soft)]"
+                    style={{ color: "var(--st-done)" }}
+                    aria-label="标记已读"
+                  >
+                    <CheckIcon size={13} />
+                  </button>
+                </HudTooltip>
               )}
 
               {llmEnabled && !activeAnchor && (
-                <button
-                  type="button"
-                  disabled={refreshingAnchor}
-                  onClick={() => void handleRefreshAnchor()}
-                  className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
-                  style={{ color: "var(--ink-2)" }}
-                  title="调用智能摘要引擎提炼三行记忆锚点"
-                >
-                  <span className={refreshingAnchor ? "animate-spin" : ""}>
-                    <RefreshIcon size={10} />
-                  </span>
-                  <span>{refreshingAnchor ? "提炼中" : "提炼锚点"}</span>
-                </button>
+                <HudTooltip content="调用智能摘要引擎提炼三行记忆锚点" placement="top">
+                  <button
+                    type="button"
+                    disabled={refreshingAnchor}
+                    onClick={() => void handleRefreshAnchor()}
+                    className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 disabled:opacity-45"
+                    style={{ color: "var(--ink-2)" }}
+                  >
+                    <span className={refreshingAnchor ? "animate-spin" : ""}>
+                      <RefreshIcon size={11} />
+                    </span>
+                    <span>{refreshingAnchor ? "提炼中" : "提炼锚点"}</span>
+                  </button>
+                </HudTooltip>
               )}
 
-              <button
-                type="button"
-                onClick={() => void handleCopySummary()}
-                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] transition-colors hover:bg-[var(--hover)]"
-                style={{
-                  color: copiedSummary ? "var(--st-done)" : "var(--ink-2)",
-                  background: copiedSummary
-                    ? "var(--st-done-soft)"
-                    : "transparent",
-                }}
-                title="复制脱敏 Markdown 上下文摘要，便于粘贴给其他 Agent 延续任务"
+              <HudTooltip
+                content="复制脱敏 Markdown 上下文摘要，便于粘贴给其他 Agent 延续任务"
+                placement="top"
               >
-                {copiedSummary ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-                <span>{copiedSummary ? "已复制" : "复制摘要"}</span>
-              </button>
-
-              {!session.flags.archived && (
                 <button
                   type="button"
-                  onClick={() =>
-                    void invoke("cmd_archive_session", {
-                      sessionId: session.session_id,
-                    })
-                  }
-                  className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-                  style={{ color: "var(--ink-3)" }}
-                  title="归档会话"
-                  aria-label="归档会话"
+                  onClick={() => void handleCopySummary()}
+                  className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5"
+                  style={{
+                    color: copiedSummary ? "var(--st-done)" : "var(--ink-2)",
+                    background: copiedSummary
+                      ? "var(--st-done-soft)"
+                      : "transparent",
+                  }}
                 >
-                  <ArchiveIcon size={12} />
+                  {copiedSummary ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                  <span>{copiedSummary ? "已复制" : "复制摘要"}</span>
                 </button>
+              </HudTooltip>
+
+              {!session.flags.archived && (
+                <HudTooltip content="归档会话" placement="top">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void invoke("cmd_archive_session", {
+                        sessionId: session.session_id,
+                      })
+                    }
+                    className="hud-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
+                    style={{ color: "var(--ink-3)" }}
+                    aria-label="归档会话"
+                  >
+                    <ArchiveIcon size={13} />
+                  </button>
+                </HudTooltip>
               )}
             </div>
 
             <button
               type="button"
               onClick={(e) => void handleJump(e)}
-              className="hud-btn inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md px-2.5 text-[11px] font-medium hover:opacity-95"
+              className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 font-medium hover:opacity-95"
               style={{
                 background: "var(--accent-soft)",
                 border: "1px solid var(--accent-border)",
@@ -1398,7 +1457,7 @@ export function SessionCard({
               }}
             >
               <span>跳回窗口</span>
-              <JumpIcon size={11} />
+              <JumpIcon size={12} />
             </button>
           </div>
         </div>
@@ -1409,7 +1468,7 @@ export function SessionCard({
 
       {/* Collapsible Folded Subagents (collapsed by default, excluded from top-level counts) */}
       {childSessions.length > 0 && (
-        <div className="px-3.5 pb-2">
+        <div className="px-4 pb-2.5">
           <button
             type="button"
             aria-expanded={subagentsOpen}
@@ -1417,7 +1476,7 @@ export function SessionCard({
               e.stopPropagation();
               setSubagentsOpen((v) => !v);
             }}
-            className="hud-row-interactive flex h-6 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-[11px]"
+            className="hud-row-interactive text-hud-xs flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 text-left"
             style={{
               background: subagentsOpen ? "var(--well)" : "transparent",
               border: "1px solid var(--hairline)",
@@ -1425,13 +1484,13 @@ export function SessionCard({
             }}
           >
             <span className="flex min-w-0 items-center gap-1.5">
-              <SubagentBranchIcon size={11} className="shrink-0 text-[var(--ink-3)]" />
+              <SubagentBranchIcon size={12} className="shrink-0 text-[var(--ink-3)]" />
               <span className="font-mono-tabular">
                 {childSessions.length} 个子代理
               </span>
               {actionableChildCount > 0 && (
                 <span
-                  className="font-mono-tabular inline-flex items-center gap-1 text-[10.5px] font-medium"
+                  className="font-mono-tabular text-hud-2xs inline-flex items-center gap-1 font-medium"
                   style={{
                     color: hasHighSeverityChild ? "var(--st-error)" : "var(--st-wait)",
                   }}
@@ -1444,7 +1503,7 @@ export function SessionCard({
               )}
               {runningChildCount > 0 && (
                 <span
-                  className="font-mono-tabular inline-flex items-center gap-1 text-[10.5px]"
+                  className="font-mono-tabular text-hud-2xs inline-flex items-center gap-1"
                   style={{ color: "var(--st-running)" }}
                 >
                   <span className="led-dot led-running" />
@@ -1458,23 +1517,24 @@ export function SessionCard({
               style={{ color: "var(--ink-3)" }}
               aria-hidden="true"
             >
-              <ChevronDownIcon size={10} />
+              <ChevronDownIcon size={11} />
             </span>
           </button>
 
           <div className="accordion-shell" data-open={subagentsOpen ? "true" : "false"}>
             <div className="accordion-inner">
-              {subagentsOpen && (
+              {shouldRenderSubagents && (
                 <div
-                  className="mt-1.5 ml-2 space-y-1 pl-2.5"
+                  className="mt-1.5 ml-2 space-y-1.5 pl-2.5"
                   style={{ borderLeft: "1.5px solid var(--hairline)" }}
                 >
                   {childSessions.map((child) => {
                     const cMeta = getStatusMeta(child);
                     const cTitle =
-                      child.context.goal ??
-                      child.context.current_focus ??
-                      child.context.last_tool_call ??
+                      child.session_title?.trim() ||
+                      child.context.goal ||
+                      child.context.current_focus ||
+                      child.context.last_tool_call ||
                       "子代理任务";
                     const cSub =
                       child.context.last_agent_conclusion &&
@@ -1487,24 +1547,25 @@ export function SessionCard({
                     return (
                       <div
                         key={child.session_id}
-                        className="hud-row-interactive rounded-md px-2 py-1.5"
+                        className="hud-row-interactive rounded-md px-2.5 py-2"
                         style={{
                           background: "var(--well)",
                           border: "1px solid var(--hairline)",
                         }}
                       >
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="text-hud-xs flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span className={`led-dot ${cMeta.ledClass}`} />
-                            <span
-                              className="truncate font-medium"
-                              style={{ color: "var(--ink)" }}
-                              title={cTitle}
-                            >
-                              {cTitle}
-                            </span>
+                            <HudTooltip content={cTitle} placement="top" className="min-w-0">
+                              <span
+                                className="truncate font-medium"
+                                style={{ color: "var(--ink)" }}
+                              >
+                                {cTitle}
+                              </span>
+                            </HudTooltip>
                           </div>
-                          <div className="font-mono-tabular flex shrink-0 items-center gap-1.5 text-[10px]">
+                          <div className="font-mono-tabular text-hud-2xs flex shrink-0 items-center gap-1.5">
                             <span style={{ color: cMeta.textColor }}>
                               {child.status === "COMPLETED" ? "已完成" : cMeta.label}
                             </span>
@@ -1520,9 +1581,8 @@ export function SessionCard({
                         </div>
                         {cSub && (
                           <p
-                            className="mt-0.5 truncate pl-3 text-[10.5px]"
+                            className="text-hud-2xs mt-1 truncate pl-3"
                             style={{ color: "var(--ink-3)" }}
-                            title={cSub}
                           >
                             {cSub}
                           </p>

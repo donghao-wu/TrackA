@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   formatTokenCompact,
+  getSessionDisplayTitle,
   isActionableSession,
   isRunningSession,
   type AppSettings,
@@ -216,7 +217,11 @@ export function DrawerView({
       }
     });
     const unlistenShown = listen<number>("drawer:shown", () => {
-      if (motionLevelRef.current === "off") return;
+      const reduced =
+        motionLevelRef.current === "off" ||
+        (typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+      if (reduced) return;
       shellRef.current?.animate?.(
         [
           { opacity: 0.92, transform: "translate3d(0, -3px, 0) scale(0.992)" },
@@ -422,6 +427,49 @@ export function DrawerView({
         return;
       }
 
+      // Ctrl/Cmd + (= / - / 0) instant UI typography scale adjustment
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const isZoomIn = e.key === "=" || e.key === "+";
+        const isZoomOut = e.key === "-" || e.key === "_";
+        const isZoomReset = e.key === "0";
+        if (isZoomIn || isZoomOut || isZoomReset) {
+          e.preventDefault();
+          const order: Array<AppSettings["ui_scale"]> = [
+            "compact",
+            "comfortable",
+            "large",
+          ];
+          const curIdxScale = Math.max(
+            0,
+            order.indexOf(settings.ui_scale ?? "comfortable"),
+          );
+          const nextScale = isZoomReset
+            ? "comfortable"
+            : isZoomIn
+              ? order[Math.min(order.length - 1, curIdxScale + 1)]
+              : order[Math.max(0, curIdxScale - 1)];
+          const scaleLabel =
+            nextScale === "large"
+              ? "大字"
+              : nextScale === "compact"
+                ? "紧凑"
+                : "舒适";
+          if (nextScale !== settings.ui_scale) {
+            void invoke<AppSettings>("cmd_update_settings", {
+              settings: { ...settings, ui_scale: nextScale },
+            })
+              .then((saved) => {
+                onSettingsChange(saved);
+                flashKbdNotice(`界面字号已切换为：${scaleLabel}`);
+              })
+              .catch(() => {});
+          } else {
+            flashKbdNotice(`当前已是${scaleLabel}字号`);
+          }
+          return;
+        }
+      }
+
       // Ctrl+1..4 / Cmd+1..4 quick tab switching
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
         if (e.key === "1") {
@@ -464,8 +512,12 @@ export function DrawerView({
 
       if (e.key === "ArrowDown" || e.key === "j") {
         e.preventDefault();
-        // Release focus from any previously clicked filter/tab button so subsequent Enter/Space acts on the highlighted card (AUD-06)
-        if (document.activeElement instanceof HTMLButtonElement) {
+        // P0-11: Release focus from any previously clicked button OR `<div role="button">` SessionCard
+        // so subsequent Enter/Space strictly acts on the keyboard-highlighted session!
+        if (
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement !== document.body
+        ) {
           document.activeElement.blur();
         }
         if (!keyboardNavActive) {
@@ -480,7 +532,10 @@ export function DrawerView({
 
       if (e.key === "ArrowUp" || e.key === "k") {
         e.preventDefault();
-        if (document.activeElement instanceof HTMLButtonElement) {
+        if (
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement !== document.body
+        ) {
           document.activeElement.blur();
         }
         setKeyboardNavActive(true);
@@ -500,14 +555,16 @@ export function DrawerView({
             sessionId: target.session_id,
           }).then((outcome) => {
             if (outcome === "not_found") {
-              flashKbdNotice(`未找到 ${target.project_name} 原窗口`);
+              flashKbdNotice(`未找到 ${getSessionDisplayTitle(target)} 原窗口`);
             }
           });
         }
         return;
       }
 
-      const isButtonFocused = e.target instanceof HTMLButtonElement;
+      const isButtonFocused =
+        e.target instanceof HTMLButtonElement ||
+        (e.target instanceof HTMLElement && e.target.getAttribute("role") === "button");
       const activeSession = navigableSessions[curIdx];
       if (!activeSession) return;
 
@@ -518,7 +575,7 @@ export function DrawerView({
           sessionId: activeSession.session_id,
         }).then((outcome) => {
           if (outcome === "not_found") {
-            flashKbdNotice(`未找到 ${activeSession.project_name} 原窗口`);
+            flashKbdNotice(`未找到 ${getSessionDisplayTitle(activeSession)} 原窗口`);
           }
         });
         return;
@@ -545,7 +602,7 @@ export function DrawerView({
           .then((ok) => {
             flashKbdNotice(
               ok
-                ? `已复制 ${activeSession.project_name} 摘要`
+                ? `已复制 ${getSessionDisplayTitle(activeSession)} 摘要`
                 : "复制剪贴板失败",
             );
           })
@@ -561,6 +618,8 @@ export function DrawerView({
     effectiveSelectedId,
     keyboardNavActive,
     isFullscreen,
+    settings,
+    onSettingsChange,
   ]);
 
   const togglePillVisibility = async () => {
@@ -600,7 +659,7 @@ export function DrawerView({
   };
 
   const isWideFloating =
-    !isFullscreen && (settings.drawer_width ?? 444) >= 720;
+    !isFullscreen && (settings.drawer_width ?? 488) >= 720;
 
   const toggleSizePreset = async () => {
     const nextPreset = isWideFloating ? "compact" : "wide";
@@ -689,24 +748,24 @@ export function DrawerView({
           color: "var(--ink)",
         }}
       >
-        {/* Compact 40px Header */}
+        {/* Header */}
         <header
           data-tauri-drag-region={dragAttr}
           onDoubleClick={handleHeaderDoubleClick}
-          className="flex h-10 shrink-0 select-none items-center justify-between px-3.5"
+          className="flex h-11 shrink-0 select-none items-center justify-between px-4"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
           <div data-tauri-drag-region={dragAttr} className="flex items-center gap-2">
-            <TrackaRadarIcon size={15} />
+            <TrackaRadarIcon size={16} />
             <h1
               data-tauri-drag-region={dragAttr}
-              className="text-[13px] font-semibold tracking-tight"
+              className="text-hud-lg font-semibold tracking-tight"
               style={{ color: "var(--ink)" }}
             >
               TrackA
             </h1>
             <span
-              className="font-mono-tabular rounded px-1.5 py-px text-[11px]"
+              className="font-mono-tabular text-hud-xs rounded px-1.5 py-px"
               style={{
                 background: "var(--well)",
                 border: "1px solid var(--hairline)",
@@ -722,22 +781,22 @@ export function DrawerView({
               placement="bottom"
               content={
                 isWideFloating
-                  ? "恢复紧凑尺寸 (444×584)，也可拖拽任意边框自由调节"
-                  : "切换双栏宽屏看板 (860×680)，也可拖拽任意边框自由调节"
+                  ? "恢复舒适单栏 (488×628)，也可拖拽任意边框自由调节"
+                  : "切换双栏宽屏看板 (900×700)，也可拖拽任意边框自由调节"
               }
             >
               <button
                 type="button"
                 onClick={() => void toggleSizePreset()}
-                className="hud-btn font-mono-tabular h-6.5 cursor-pointer rounded-md px-1.5 text-[10.5px]"
+                className="hud-btn font-mono-tabular text-hud-xs h-7 cursor-pointer rounded-md px-2"
                 style={{
                   color: isWideFloating ? "var(--accent)" : "var(--ink-2)",
                   background: isWideFloating ? "var(--accent-soft)" : "transparent",
                   border: `1px solid ${isWideFloating ? "var(--accent-border)" : "var(--hairline)"}`,
                 }}
-                aria-label={isWideFloating ? "恢复紧凑尺寸" : "切换宽屏看板"}
+                aria-label={isWideFloating ? "恢复舒适单栏" : "切换宽屏看板"}
               >
-                {isWideFloating ? "紧凑" : "宽屏"}
+                {isWideFloating ? "单栏" : "宽屏"}
               </button>
             </HudTooltip>
             <HudTooltip
@@ -820,7 +879,7 @@ export function DrawerView({
               <button
                 type="button"
                 onClick={() => void invoke("cmd_hide_drawer")}
-                className="hud-btn font-mono-tabular cursor-pointer rounded px-1.5 py-0.5 text-[10.5px]"
+                className="hud-btn font-mono-tabular text-hud-xs cursor-pointer rounded px-2 py-0.5"
                 style={{
                   background: "var(--well)",
                   border: "1px solid var(--hairline)",
@@ -835,7 +894,7 @@ export function DrawerView({
 
         {/* Segmented 4-Tab Navigation with Smooth Sliding Inkbar */}
         <nav
-          className="flex h-9 shrink-0 items-center justify-between px-3.5"
+          className="flex h-10 shrink-0 items-center justify-between px-4"
           style={{ borderBottom: "1px solid var(--hairline)" }}
           aria-label="主导航"
         >
@@ -851,7 +910,7 @@ export function DrawerView({
           />
 
           <span
-            className="font-mono-tabular text-[10.5px]"
+            className="font-mono-tabular text-hud-xs"
             style={{ color: "var(--ink-3)" }}
           >
             {tab === "sessions"
@@ -868,13 +927,13 @@ export function DrawerView({
           <>
             {/* Search + List/Repo Toggle + Compact Filter Chips */}
             <div
-              className="shrink-0 space-y-2 px-3.5 py-2"
+              className="shrink-0 space-y-2.5 px-4 py-2.5"
               style={{ borderBottom: "1px solid var(--hairline)" }}
             >
               <div className="flex items-center gap-2">
                 <div className="relative flex min-w-0 flex-1 items-center">
                   <SearchIcon
-                    size={12}
+                    size={13}
                     className="pointer-events-none absolute left-2.5 text-[var(--ink-3)]"
                   />
                   <input
@@ -883,7 +942,7 @@ export function DrawerView({
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="搜索会话名、项目、分支、目标... (按 / 聚焦)"
-                    className="h-7 w-full rounded-md pl-7 pr-2.5 text-[11.5px] outline-none transition-colors focus:border-[var(--accent-border)]"
+                    className="text-hud-sm h-8 w-full rounded-md pl-8 pr-2.5 outline-none transition-colors focus:border-[var(--accent-border)]"
                     style={{
                       background: "var(--well)",
                       border: "1px solid var(--hairline)",
@@ -902,7 +961,7 @@ export function DrawerView({
                 />
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <div className="text-hud-xs flex flex-wrap items-center gap-1.5">
                 {(
                   [
                     ["all", "全部", rootSessions.length, null],
@@ -918,7 +977,7 @@ export function DrawerView({
                       key={key}
                       type="button"
                       onClick={() => setFilter(key)}
-                      className="hud-chip inline-flex h-5.5 cursor-pointer items-center gap-1.5 rounded px-2"
+                      className="hud-chip inline-flex h-6.5 cursor-pointer items-center gap-1.5 rounded px-2.5"
                       style={{
                         background: active ? "var(--accent-soft)" : "transparent",
                         border: `1px solid ${active ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -930,7 +989,7 @@ export function DrawerView({
                       <span>{label}</span>
                       {num !== null && (
                         <span
-                          className="font-mono-tabular text-[10.5px]"
+                          className="font-mono-tabular text-hud-2xs"
                           style={{ color: active ? "var(--ink)" : "var(--ink-3)" }}
                         >
                           {num}
@@ -946,7 +1005,7 @@ export function DrawerView({
             <main className="hud-scroller min-h-0 flex-1">
               {filteredSessions.length === 0 ? (
                 <div
-                  className="flex h-full flex-col items-center justify-center px-6 text-center text-[12px]"
+                  className="text-hud-sm flex h-full flex-col items-center justify-center px-6 text-center"
                   style={{ color: "var(--ink-2)" }}
                 >
                   <p style={{ color: "var(--ink)" }}>
@@ -956,7 +1015,7 @@ export function DrawerView({
                     <button
                       type="button"
                       onClick={() => setTab("settings")}
-                      className="mt-2.5 cursor-pointer rounded-md px-3 py-1 text-[11.5px] transition-opacity hover:opacity-90"
+                      className="text-hud-xs mt-2.5 cursor-pointer rounded-md px-3.5 py-1.5 transition-opacity hover:opacity-90"
                       style={{
                         background: "var(--accent-soft)",
                         border: "1px solid var(--accent-border)",
@@ -1062,7 +1121,7 @@ export function DrawerView({
 
         {/* Terse Technical Telemetry Footer */}
         <footer
-          className="font-mono-tabular flex h-7 shrink-0 items-center justify-between gap-2 px-3.5 text-[10px]"
+          className="font-mono-tabular text-hud-2xs flex h-8 shrink-0 items-center justify-between gap-2 px-4"
           style={{
             background: "var(--well)",
             borderTop: "1px solid var(--hairline)",
@@ -1085,29 +1144,31 @@ export function DrawerView({
             )}
           </span>
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setTab("usage")}
-              className="shrink-0 cursor-pointer transition-colors hover:text-[var(--ink)]"
-              title="点击查看跨平台 Token 消耗与缓存效率"
-            >
-              {todayUsage && todayUsage.total_tokens > 0
-                ? `今日 ${formatTokenCompact(todayUsage.total_tokens, todayUsage.has_estimated)} tok · 缓 ${Math.round(todayUsage.cache_hit_pct)}%`
-                : "今日 0 tok · 用量"}
-            </button>
-            {!isFullscreen && (
-              <span
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  beginResize("SouthEast");
-                }}
-                className="flex h-4 w-4 cursor-nwse-resize items-center justify-center opacity-55 transition-opacity hover:opacity-100"
-                style={{ color: "var(--ink-3)" }}
-                title="按住拖拽调整看板尺寸"
-                aria-hidden="true"
+            <HudTooltip content="点击查看跨平台 Token 消耗与缓存效率" placement="top">
+              <button
+                type="button"
+                onClick={() => setTab("usage")}
+                className="shrink-0 cursor-pointer transition-colors hover:text-[var(--ink)]"
               >
-                <ResizeGripIcon size={11} />
-              </span>
+                {todayUsage && todayUsage.total_tokens > 0
+                  ? `今日 ${formatTokenCompact(todayUsage.total_tokens, todayUsage.has_estimated)} tok · 缓 ${Math.round(todayUsage.cache_hit_pct)}%`
+                  : "今日 0 tok · 用量"}
+              </button>
+            </HudTooltip>
+            {!isFullscreen && (
+              <HudTooltip content="按住拖拽调整看板尺寸" placement="top">
+                <span
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    beginResize("SouthEast");
+                  }}
+                  className="flex h-4 w-4 cursor-nwse-resize items-center justify-center opacity-55 transition-opacity hover:opacity-100"
+                  style={{ color: "var(--ink-3)" }}
+                  aria-hidden="true"
+                >
+                  <ResizeGripIcon size={11} />
+                </span>
+              </HudTooltip>
             )}
           </div>
         </footer>

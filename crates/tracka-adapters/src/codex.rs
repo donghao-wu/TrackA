@@ -176,6 +176,7 @@ impl AgentAdapter for CodexAdapter {
         let home = self.resolve_home(env)?;
         let codex_dir = home.join(".codex");
         let cfg = codex_config_path(&home);
+        #[allow(unused_mut)]
         let mut installed = codex_dir.exists() || cfg.exists();
         #[cfg(target_os = "macos")]
         if !installed && self.home_override.is_none() && !matches!(env, EnvContext::Wsl { .. }) {

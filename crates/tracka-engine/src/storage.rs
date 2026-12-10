@@ -1176,6 +1176,8 @@ impl SessionStore {
                         )
                     };
 
+                let eff_updates_ctx =
+                    t.updates_main_context || (t.is_cumulative_total && eff_ctx > 0);
                 stmt.execute(params![
                     session_id,
                     t.turn_uid,
@@ -1190,7 +1192,7 @@ impl SessionStore {
                     eff_out as i64,
                     eff_ctx as i64,
                     t.is_estimated as i32,
-                    t.updates_main_context as i32,
+                    eff_updates_ctx as i32,
                     ts,
                 ])?;
             }

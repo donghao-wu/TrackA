@@ -31,10 +31,18 @@ export interface FontPreset {
 }
 
 export type MotionLevelId = "full" | "subtle" | "off";
+export type UiScaleId = "compact" | "comfortable" | "large";
 
 export const DEFAULT_THEME: ThemeId = "mono";
 export const DEFAULT_FONT_PRESET: FontPresetId = "editorial";
 export const DEFAULT_MOTION_LEVEL: MotionLevelId = "full";
+export const DEFAULT_UI_SCALE: UiScaleId = "comfortable";
+
+export const UI_SCALE_PRESETS: readonly { id: UiScaleId; label: string; hint: string }[] = [
+  { id: "compact", label: "紧凑", hint: "偏密高信息量" },
+  { id: "comfortable", label: "舒适", hint: "推荐桌面阅读" },
+  { id: "large", label: "大字", hint: "高分屏护眼放大" },
+] as const;
 
 export const THEME_PRESETS: readonly ThemePreset[] = [
   {
@@ -119,10 +127,12 @@ export const FONT_PRESETS: readonly FontPreset[] = [
 const THEME_IDS = new Set<string>(THEME_PRESETS.map((t) => t.id));
 const FONT_IDS = new Set<string>(FONT_PRESETS.map((f) => f.id));
 const MOTION_IDS = new Set<string>(["full", "subtle", "off"]);
+const UI_SCALE_IDS = new Set<string>(["compact", "comfortable", "large"]);
 
 const STORAGE_THEME_KEY = "tracka.appearance.theme";
 const STORAGE_FONT_KEY = "tracka.appearance.font";
 const STORAGE_MOTION_KEY = "tracka.appearance.motion";
+const STORAGE_UI_SCALE_KEY = "tracka.appearance.ui_scale";
 
 export function sanitizeTheme(raw?: string | null): ThemeId {
   if (raw && THEME_IDS.has(raw)) return raw as ThemeId;
@@ -139,20 +149,28 @@ export function sanitizeMotionLevel(raw?: string | null): MotionLevelId {
   return DEFAULT_MOTION_LEVEL;
 }
 
+export function sanitizeUiScale(raw?: string | null): UiScaleId {
+  if (raw && UI_SCALE_IDS.has(raw)) return raw as UiScaleId;
+  return DEFAULT_UI_SCALE;
+}
+
 export function applyAppearance(
   themeRaw?: string | null,
   fontRaw?: string | null,
   motionRaw?: string | null,
+  uiScaleRaw?: string | null,
 ): void {
   const theme = sanitizeTheme(themeRaw);
   const font = sanitizeFontPreset(fontRaw);
   const motion = sanitizeMotionLevel(motionRaw);
+  const uiScale = sanitizeUiScale(uiScaleRaw);
   const preset = THEME_PRESETS.find((t) => t.id === theme) ?? THEME_PRESETS[0];
 
   const root = document.documentElement;
   root.dataset.theme = theme;
   root.dataset.font = font;
   root.dataset.motion = motion;
+  root.dataset.uiScale = uiScale;
   // IMPORTANT: Never set `color-scheme: dark` on `:root` (`<html>`) in WebView2/Chromium!
   // Blink paints an opaque `#121212` rectangular root canvas when `:root` has `color-scheme: dark`,
   // breaking window transparency behind the rounded capsule. Keep `:root` `normal` and scope
@@ -164,6 +182,7 @@ export function applyAppearance(
     localStorage.setItem(STORAGE_THEME_KEY, theme);
     localStorage.setItem(STORAGE_FONT_KEY, font);
     localStorage.setItem(STORAGE_MOTION_KEY, motion);
+    localStorage.setItem(STORAGE_UI_SCALE_KEY, uiScale);
   } catch {
     // Ignore storage quota/privacy errors
   }
@@ -173,23 +192,26 @@ export function getCachedAppearance(): {
   theme: ThemeId;
   font_preset: FontPresetId;
   motion_level: MotionLevelId;
+  ui_scale: UiScaleId;
 } {
   try {
     return {
       theme: sanitizeTheme(localStorage.getItem(STORAGE_THEME_KEY)),
       font_preset: sanitizeFontPreset(localStorage.getItem(STORAGE_FONT_KEY)),
       motion_level: sanitizeMotionLevel(localStorage.getItem(STORAGE_MOTION_KEY)),
+      ui_scale: sanitizeUiScale(localStorage.getItem(STORAGE_UI_SCALE_KEY)),
     };
   } catch {
     return {
       theme: DEFAULT_THEME,
       font_preset: DEFAULT_FONT_PRESET,
       motion_level: DEFAULT_MOTION_LEVEL,
+      ui_scale: DEFAULT_UI_SCALE,
     };
   }
 }
 
 export function initAppearanceFromCache(): void {
   const cached = getCachedAppearance();
-  applyAppearance(cached.theme, cached.font_preset, cached.motion_level);
+  applyAppearance(cached.theme, cached.font_preset, cached.motion_level, cached.ui_scale);
 }

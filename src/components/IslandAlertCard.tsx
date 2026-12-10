@@ -8,6 +8,7 @@ import {
   type SessionRecord,
 } from "../types";
 import { AgentLogo, CheckIcon, CloseIcon, JumpIcon } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 
 function statusShortLabel(status: SessionRecord["status"] | null): string {
   switch (status) {
@@ -88,6 +89,7 @@ interface IslandAlertCardProps {
   onSelectIndex: (index: number) => void;
   onDismissCurrent: () => void;
   autoDismissSecs: number;
+  persistApproval?: boolean;
   paused: boolean;
   progressRatio: number;
 }
@@ -98,6 +100,7 @@ export function IslandAlertCard({
   onSelectIndex,
   onDismissCurrent,
   autoDismissSecs,
+  persistApproval = false,
   paused,
   progressRatio,
 }: IslandAlertCardProps) {
@@ -127,12 +130,22 @@ export function IslandAlertCard({
   })();
 
   const primaryLine =
-    s.status_reason ||
-    s.context.last_agent_conclusion ||
-    s.context.last_tool_call ||
-    s.context.current_focus ||
-    s.context.goal ||
-    `${formatAgentLabel(s.agent)} 状态已更新`;
+    s.status === "COMPLETED"
+      ? s.memory_anchor?.progress ||
+        s.context.last_agent_conclusion ||
+        s.status_reason ||
+        s.context.goal ||
+        `${formatAgentLabel(s.agent)} 已完成本轮任务`
+      : s.status_reason ||
+        s.memory_anchor?.next_action ||
+        s.context.last_agent_conclusion ||
+        s.context.last_tool_call ||
+        s.context.current_focus ||
+        s.context.goal ||
+        `${formatAgentLabel(s.agent)} 状态已更新`;
+  const isApprovalCommand =
+    s.status === "WAITING_APPROVAL" &&
+    Boolean(s.status_reason || s.context.last_tool_call);
 
   const secondaryMeta = (() => {
     if (item.is_simulation && simNotice) return simNotice;
@@ -193,13 +206,15 @@ export function IslandAlertCard({
     onDismissCurrent();
   };
 
-  const showCountdown = autoDismissSecs > 0 && !tone.isHighRisk;
+  const isPersistentAlert =
+    tone.isHighRisk || (persistApproval && s.status === "WAITING_APPROVAL");
+  const showCountdown = autoDismissSecs > 0 && !isPersistentAlert;
   const displayTitle = getSessionDisplayTitle(s);
   const showProjectChip = hasDistinctProjectBadge(s, displayTitle);
 
   return (
     <div
-      key={item.event_id}
+      key={s.session_id}
       onWheel={handleWheel}
       className="island-content-enter relative flex h-full w-full flex-col justify-between px-3.5 pb-2.5 pt-2.5"
     >
@@ -207,38 +222,48 @@ export function IslandAlertCard({
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className={`led-dot ${tone.ledClass}`} />
-          <AgentLogo agent={s.agent} size={14} />
-          <span
-            className="max-w-[136px] truncate text-[12.5px] font-semibold tracking-tight"
-            style={{ color: "var(--ink)" }}
-            title={showProjectChip ? `${displayTitle} (${s.project_name})` : displayTitle}
+          <AgentLogo agent={s.agent} size={15} />
+          <HudTooltip
+            content={
+              showProjectChip ? `${displayTitle} (${s.project_name})` : displayTitle
+            }
+            placement="bottom"
           >
-            {displayTitle}
-          </span>
-          {(showProjectChip || s.git_branch) && (
             <span
-              className="font-mono-tabular hidden max-w-[82px] truncate rounded px-1 py-0.5 text-[10px] sm:inline-block"
-              style={{
-                background: "var(--well)",
-                color: "var(--ink-3)",
-              }}
-              title={
+              className="text-hud-md max-w-[144px] truncate font-semibold tracking-tight"
+              style={{ color: "var(--ink)" }}
+            >
+              {displayTitle}
+            </span>
+          </HudTooltip>
+          {(showProjectChip || s.git_branch) && (
+            <HudTooltip
+              content={
                 showProjectChip && s.git_branch
                   ? `${s.project_name} · ${s.git_branch}`
                   : showProjectChip
                     ? s.project_name
                     : (s.git_branch ?? "")
               }
+              placement="bottom"
             >
-              {showProjectChip ? s.project_name : s.git_branch}
-            </span>
+              <span
+                className="font-mono-tabular text-hud-2xs inline-block max-w-[96px] truncate rounded px-1.5 py-0.5"
+                style={{
+                  background: "var(--well)",
+                  color: "var(--ink-2)",
+                }}
+              >
+                {showProjectChip ? s.project_name : s.git_branch}
+              </span>
+            </HudTooltip>
           )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
           {tone.isHighRisk && (
             <span
-              className="rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+              className="text-hud-2xs rounded px-1.5 py-0.5 font-semibold leading-none"
               style={{
                 background: "var(--st-error-soft)",
                 color: "var(--st-error)",
@@ -249,7 +274,7 @@ export function IslandAlertCard({
             </span>
           )}
           <span
-            className="rounded-full px-2 py-0.5 text-[10px] font-medium leading-none"
+            className="text-hud-2xs rounded-full px-2 py-0.5 font-medium leading-none"
             style={{
               background: tone.soft,
               color: tone.accent,
@@ -258,36 +283,48 @@ export function IslandAlertCard({
           >
             {transitionChip}
           </span>
-          <button
-            type="button"
-            data-pill-no-drag
-            onClick={(e) => {
-              e.stopPropagation();
-              onDismissCurrent();
-            }}
-            className="hud-icon-btn flex h-5 w-5 cursor-pointer items-center justify-center rounded-full"
-            style={{ color: "var(--ink-3)" }}
-            title="收起提醒"
-            aria-label="收起提醒"
-          >
-            <CloseIcon size={10} />
-          </button>
+          <HudTooltip content="收起提醒" placement="bottom">
+            <button
+              type="button"
+              data-pill-no-drag
+              onClick={(e) => {
+                e.stopPropagation();
+                onDismissCurrent();
+              }}
+              className="hud-icon-btn flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded-full"
+              style={{ color: "var(--ink-3)" }}
+              aria-label="收起提醒"
+            >
+              <CloseIcon size={11} />
+            </button>
+          </HudTooltip>
         </div>
       </div>
 
       {/* Row 2: Actionable summary + secondary file/tool metadata */}
-      <div className="my-1.5 min-w-0 space-y-0.5">
+      <div className="my-1.5 min-w-0 space-y-1">
+        {isApprovalCommand ? (
+          <p
+            className="font-mono-tabular text-hud-xs line-clamp-2 rounded px-2 py-1"
+            style={{
+              background: "var(--well)",
+              color: "var(--ink)",
+              border: `1px solid ${tone.border}`,
+            }}
+          >
+            {primaryLine}
+          </p>
+        ) : (
+          <p
+            className="text-hud-sm line-clamp-2"
+            style={{ color: "var(--ink)" }}
+          >
+            {primaryLine}
+          </p>
+        )}
         <p
-          className="line-clamp-2 text-[12px] leading-[1.4]"
-          style={{ color: "var(--ink)" }}
-          title={primaryLine}
-        >
-          {primaryLine}
-        </p>
-        <p
-          className="truncate text-[10.5px]"
+          className="text-hud-xs truncate"
           style={{ color: simNotice ? tone.accent : "var(--ink-3)" }}
-          title={secondaryMeta}
         >
           {secondaryMeta}
         </p>
@@ -303,14 +340,14 @@ export function IslandAlertCard({
               e.stopPropagation();
               handleJump();
             }}
-            className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium"
+            className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium"
             style={{
               background: tone.soft,
               color: tone.accent,
               border: `1px solid ${tone.border}`,
             }}
           >
-            <JumpIcon size={11} />
+            <JumpIcon size={12} />
             <span>秒跳窗口</span>
           </button>
 
@@ -321,7 +358,7 @@ export function IslandAlertCard({
               e.stopPropagation();
               handleOpenDrawer();
             }}
-            className="hud-btn inline-flex h-6 cursor-pointer items-center rounded-md px-2 text-[11px] font-medium"
+            className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 font-medium"
             style={{
               background: "var(--well)",
               color: "var(--ink-2)",
@@ -331,24 +368,26 @@ export function IslandAlertCard({
             展开详情
           </button>
 
-          <button
-            type="button"
-            data-pill-no-drag
-            onClick={(e) => {
-              e.stopPropagation();
-              handleMarkRead();
-            }}
-            className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px]"
-            style={{
-              background: "transparent",
-              color: "var(--ink-3)",
-              border: "1px solid transparent",
-            }}
-            title="标记已阅并收起"
-          >
-            <CheckIcon size={10} />
-            <span>已阅</span>
-          </button>
+          <HudTooltip content="标记已阅并收起" placement="top">
+            <button
+              type="button"
+              data-pill-no-drag
+              onClick={(e) => {
+                e.stopPropagation();
+                handleMarkRead();
+              }}
+              className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2"
+              style={{
+                background: "transparent",
+                color: "var(--ink-3)",
+                border: "1px solid transparent",
+              }}
+              aria-label="标记已阅并收起"
+            >
+              <CheckIcon size={11} />
+              <span>已阅</span>
+            </button>
+          </HudTooltip>
         </div>
 
         {total > 1 ? (
@@ -366,14 +405,14 @@ export function IslandAlertCard({
                 e.stopPropagation();
                 onSelectIndex((safeIdx - 1 + total) % total);
               }}
-              className="hud-icon-btn flex h-4 w-4 cursor-pointer items-center justify-center rounded text-[10px]"
+              className="hud-icon-btn text-hud-2xs flex h-5 w-5 cursor-pointer items-center justify-center rounded"
               style={{ color: "var(--ink-2)" }}
               aria-label="上一条提醒"
             >
               &lsaquo;
             </button>
             <span
-              className="font-mono-tabular px-0.5 text-[10px]"
+              className="font-mono-tabular text-hud-2xs px-0.5"
               style={{ color: "var(--ink-2)" }}
             >
               {safeIdx + 1}/{total}
@@ -384,7 +423,7 @@ export function IslandAlertCard({
                 e.stopPropagation();
                 onSelectIndex((safeIdx + 1) % total);
               }}
-              className="hud-icon-btn flex h-4 w-4 cursor-pointer items-center justify-center rounded text-[10px]"
+              className="hud-icon-btn text-hud-2xs flex h-5 w-5 cursor-pointer items-center justify-center rounded"
               style={{ color: "var(--ink-2)" }}
               aria-label="下一条提醒"
             >
@@ -392,12 +431,12 @@ export function IslandAlertCard({
             </button>
           </div>
         ) : (
-          tone.isHighRisk && (
+          isPersistentAlert && (
             <span
-              className="shrink-0 text-[10px]"
+              className="text-hud-2xs shrink-0"
               style={{ color: "var(--ink-3)" }}
             >
-              需手动确认
+              {tone.isHighRisk ? "需手动确认" : "待处理常驻"}
             </span>
           )
         )}
