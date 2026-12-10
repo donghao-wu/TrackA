@@ -14,8 +14,10 @@ use tracka_engine::{
     ProcessSnapshot, QuickReplyManager, TrackaEngine,
 };
 use tracka_platform::{
+    build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
     parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
-    select_unique_session_match, MemoryVault, WindowCandidate,
+    select_best_session_ui_candidate, select_unique_session_match, IdeUiZone, MemoryVault,
+    SessionUiCandidate, WindowCandidate,
 };
 use tracka_protocol::{
     now_epoch_ms, read_runtime_from, AgentKind, ApprovalConfidence, ApprovalGateDecision,
@@ -609,6 +611,118 @@ fn gate14_session_accurate_jump_window_scoring_tabs_and_unique_uia_match() {
         "Ambiguous matches MUST abort click!"
     );
     assert_eq!(select_unique_session_match(&unique_list, "abc"), None);
+
+    // v0.4.1 Electron/IDE UIA sidebar zone classification, parent/child deduplication,
+    // ellipsis truncation (Latin + CJK), and chat-body collision immunity!
+    assert_eq!(build_uia_search_needle("Dongbao").as_deref(), Some("Dongbao"));
+    assert_eq!(
+        build_uia_search_needle("Bank Finance Questions Answers").as_deref(),
+        Some("Bank Finance")
+    );
+    assert_eq!(
+        build_uia_search_needle("即梦短剧工作室功能解析").as_deref(),
+        Some("即梦短剧工作")
+    );
+    assert_eq!(build_uia_search_needle("abc"), None);
+
+    let win_rect = (0, 0, 1920, 1040);
+    // Left sidebar item in Antigravity -> SidebarOrTab
+    assert_eq!(
+        classify_ide_ui_zone("antigravity.exe", win_rect, (16, 220, 280, 256)),
+        Some(IdeUiZone::SidebarOrTab)
+    );
+    // Chat transcript mention in center -> Content
+    assert_eq!(
+        classify_ide_ui_zone("antigravity.exe", win_rect, (520, 410, 1180, 440)),
+        Some(IdeUiZone::Content)
+    );
+    // Oversized container pane -> rejected (None)
+    assert_eq!(
+        classify_ide_ui_zone("antigravity.exe", win_rect, (0, 40, 320, 960)),
+        None
+    );
+
+    // Ellipsis-truncated sidebar labels match full session titles cleanly
+    assert_eq!(
+        classify_session_label_match("Bank Finance Questions…", "Bank Finance Questions Answers"),
+        2
+    );
+    assert_eq!(
+        classify_session_label_match("即梦短剧工作室...", "即梦短剧工作室功能解析"),
+        2
+    );
+    assert_eq!(
+        classify_session_label_match("Dongbao\nfde · 3m ago", "Dongbao"),
+        3
+    );
+
+    // Real-world Antigravity DOM: <button><span>Dongbao</span></button> in left sidebar
+    // PLUS a mention of "Dongbao" in the center chat body AND inside a textbox editor!
+    // Must cluster the parent+child sidebar hit into ONE unique match, pick the interactive button,
+    // and completely ignore the center chat mention & editor textbox!
+    let antigravity_dom = vec![
+        SessionUiCandidate {
+            label: "Dongbao".to_string(),
+            zone: IdeUiZone::Content,
+            rect: (540, 420, 620, 444),
+            is_interactive: false,
+            is_editor: false,
+        },
+        SessionUiCandidate {
+            label: "Dongbao".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (32, 226, 120, 246),
+            is_interactive: false, // inner <span> Text node
+            is_editor: false,
+        },
+        SessionUiCandidate {
+            label: "Dongbao\nfde · 2m".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (12, 218, 280, 258),
+            is_interactive: true, // outer <button> / row
+            is_editor: false,
+        },
+        SessionUiCandidate {
+            label: "Dongbao".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (12, 920, 280, 956),
+            is_interactive: true,
+            is_editor: true, // search input box — MUST be ignored!
+        },
+    ];
+    assert_eq!(
+        select_best_session_ui_candidate(&antigravity_dom, "Dongbao", Some("fde")),
+        Some(2),
+        "Must cluster parent+child sidebar row, pick interactive button (idx 2), ignore content & editor!"
+    );
+
+    // Two distinct sidebar rows with the same title prefix break tie via workspace_matcher,
+    // and still abort safely (`None`) when genuinely ambiguous!
+    let two_rows = vec![
+        SessionUiCandidate {
+            label: "Refactor auth · fde".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (12, 200, 280, 236),
+            is_interactive: true,
+            is_editor: false,
+        },
+        SessionUiCandidate {
+            label: "Refactor auth · my_project".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (12, 260, 280, 296),
+            is_interactive: true,
+            is_editor: false,
+        },
+    ];
+    assert_eq!(
+        select_best_session_ui_candidate(&two_rows, "Refactor auth", Some("fde")),
+        Some(0)
+    );
+    assert_eq!(
+        select_best_session_ui_candidate(&two_rows, "Refactor auth", None),
+        None,
+        "Genuinely ambiguous distinct sidebar rows must abort safely!"
+    );
 }
 
 #[test]

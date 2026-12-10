@@ -1,8 +1,9 @@
 use crate::{
-    parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
-    select_unique_session_match, FocusOutcome, ForegroundCallback, ForegroundInfo,
-    MonitorChangeCallback, MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge,
-    PlatformError, WindowCandidate,
+    build_uia_search_needle, classify_ide_ui_zone, parse_valid_terminal_pane,
+    score_terminal_tab_title, score_window_candidate, select_best_session_ui_candidate,
+    FocusOutcome, ForegroundCallback, ForegroundInfo, IdeUiZone, MonitorChangeCallback,
+    MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
+    SessionUiCandidate, WindowCandidate,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -12,9 +13,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracka_protocol::HostWindowRef;
-use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::core::{BOOL, BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Graphics::Dwm::{
@@ -43,30 +44,35 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, SetWinEventHook, TreeScope_Descendants, HWINEVENTHOOK,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
+    PropertyConditionFlags, PropertyConditionFlags_IgnoreCase,
+    PropertyConditionFlags_MatchSubstring, SetWinEventHook, TreeScope_Descendants, HWINEVENTHOOK,
     UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
-    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_ScrollItemPatternId, UIA_SelectionItemPatternId,
+    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_V,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_V,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
-    MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SW_HIDE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, SetCursorPos, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint, EVENT_SYSTEM_FOREGROUND,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
@@ -733,6 +739,282 @@ fn uia_select_or_invoke(elem: &IUIAutomationElement) -> bool {
     }
 }
 
+fn is_direct_interactive_ctrl_type(ctrl_type: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> bool {
+    ctrl_type == UIA_ListItemControlTypeId
+        || ctrl_type == UIA_TreeItemControlTypeId
+        || ctrl_type == UIA_TabItemControlTypeId
+        || ctrl_type == UIA_ButtonControlTypeId
+        || ctrl_type == UIA_HyperlinkControlTypeId
+        || ctrl_type == UIA_MenuItemControlTypeId
+}
+
+fn build_interactive_controls_condition(uia: &IUIAutomation) -> Option<IUIAutomationCondition> {
+    let types = [
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_ButtonControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_MenuItemControlTypeId,
+    ];
+    unsafe {
+        let mut acc = uia
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(types[0].0))
+            .ok()?;
+        for ct in &types[1..] {
+            let next = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct.0))
+                .ok()?;
+            acc = uia.CreateOrCondition(&acc, &next).ok()?;
+        }
+        Some(acc)
+    }
+}
+
+fn read_uia_element_label(elem: &IUIAutomationElement) -> String {
+    unsafe {
+        let primary = elem
+            .CurrentName()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        if !primary.trim().is_empty() {
+            return primary;
+        }
+        if let Ok(legacy) = elem
+            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            )
+        {
+            if let Ok(name) = legacy.CurrentName() {
+                let s = name.to_string();
+                if !s.trim().is_empty() {
+                    return s;
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+fn truncate_diag_label(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .replace(['\r', '\n', '\t'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        clean
+    } else {
+        let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        out.push('~');
+        out
+    }
+}
+
+fn write_last_jump_diag(lines: &[String]) {
+    let Some(home) = std::env::var_os("USERPROFILE") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(home).join(".tracka");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("last_jump_diag.txt");
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut body = format!("ts_ms={ts_ms}\n");
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    let _ = std::fs::write(path, body);
+}
+
+fn send_win32_left_click_at(cx: i32, cy: i32, expected_hwnd: HWND) -> bool {
+    unsafe {
+        if GetForegroundWindow() != expected_hwnd {
+            return false;
+        }
+        let hit = WindowFromPoint(POINT { x: cx, y: cy });
+        if hit.0.is_null() {
+            return false;
+        }
+        let root_hit = GetAncestor(hit, GA_ROOT);
+        if root_hit != expected_hwnd && hit != expected_hwnd {
+            return false;
+        }
+
+        let mut prev_pt = POINT::default();
+        let have_prev = GetCursorPos(&mut prev_pt).is_ok();
+        if SetCursorPos(cx, cy).is_err() {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(15));
+
+        if GetForegroundWindow() != expected_hwnd {
+            if have_prev {
+                let _ = SetCursorPos(prev_pt.x, prev_pt.y);
+            }
+            return false;
+        }
+
+        let down = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let up = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let sent_down = SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
+        thread::sleep(Duration::from_millis(12));
+        let sent_up = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        thread::sleep(Duration::from_millis(12));
+
+        if have_prev {
+            let _ = SetCursorPos(prev_pt.x, prev_pt.y);
+        }
+        sent_down == 1 && sent_up == 1
+    }
+}
+
+/// Activates a uniquely matched IDE conversation UIA element via:
+/// 1. `SelectionItemPattern::Select` on element or up to 3 compact ancestors
+/// 2. `InvokePattern::Invoke` on directly interactive controls (`Button`/`ListItem`/`TreeItem`/`TabItem`/`Hyperlink`/`MenuItem`)
+/// 3. `LegacyIAccessiblePattern::DoDefaultAction` ONLY when `CurrentDefaultAction` is non-empty
+/// 4. Foreground-verified, hit-tested left click at `GetClickablePoint` / rect center (with cursor restoration)
+fn activate_uia_session_element(
+    walker: &IUIAutomationTreeWalker,
+    hwnd: HWND,
+    win_rect: (i32, i32, i32, i32),
+    elem: &IUIAutomationElement,
+) -> Option<&'static str> {
+    unsafe {
+        // Scroll into view first if the sidebar item is scrolled outside the viewport
+        let offscreen = elem.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        if offscreen {
+            if let Ok(scroll) =
+                elem.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+            {
+                if scroll.ScrollIntoView().is_ok() {
+                    thread::sleep(Duration::from_millis(35));
+                }
+            }
+        }
+
+        // Collect self + up to 3 compact ancestors (stopping before Window / Document / huge panels)
+        let mut chain: Vec<IUIAutomationElement> = vec![elem.clone()];
+        let mut cur = elem.clone();
+        for _ in 0..3 {
+            let Ok(parent) = walker.GetParentElement(&cur) else {
+                break;
+            };
+            let pct = parent.CurrentControlType().unwrap_or_default();
+            if pct == UIA_WindowControlTypeId || pct == UIA_DocumentControlTypeId {
+                break;
+            }
+            if let Ok(pr) = parent.CurrentBoundingRectangle() {
+                if (pr.bottom - pr.top) > 150 {
+                    break;
+                }
+            }
+            chain.push(parent.clone());
+            cur = parent;
+        }
+
+        for node in &chain {
+            if let Ok(pat) = node
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            {
+                if pat.Select().is_ok() {
+                    return Some("SelectionItem::Select");
+                }
+            }
+        }
+
+        for node in &chain {
+            let ct = node.CurrentControlType().unwrap_or_default();
+            if is_direct_interactive_ctrl_type(ct) {
+                if let Ok(pat) =
+                    node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if pat.Invoke().is_ok() {
+                        return Some("InvokePattern::Invoke");
+                    }
+                }
+            }
+        }
+
+        for node in &chain {
+            if let Ok(pat) = node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                let def_act = pat
+                    .CurrentDefaultAction()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if !def_act.trim().is_empty() && pat.DoDefaultAction().is_ok() {
+                    return Some("LegacyIAccessible::DoDefaultAction");
+                }
+            }
+        }
+
+        // Fallback for React `<div onClick>` items without ARIA button roles:
+        // verify foreground window + non-occluded hit-test, click rect center, restore cursor.
+        let (wl, wt, wr, wb) = win_rect;
+        let mut click_pt: Option<(i32, i32)> = None;
+        let mut pt = POINT::default();
+        if elem
+            .GetClickablePoint(&mut pt)
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+            && pt.x > wl + 2
+            && pt.x < wr - 2
+            && pt.y > wt + 2
+            && pt.y < wb - 2
+        {
+            click_pt = Some((pt.x, pt.y));
+        } else if let Ok(r) = elem.CurrentBoundingRectangle() {
+            let ew = r.right - r.left;
+            let eh = r.bottom - r.top;
+            if ew >= 4 && eh >= 4 && eh <= 140 {
+                let cx = r.left + ew / 2;
+                let cy = r.top + eh / 2;
+                if cx > wl + 2 && cx < wr - 2 && cy > wt + 2 && cy < wb - 2 {
+                    click_pt = Some((cx, cy));
+                }
+            }
+        }
+
+        if let Some((cx, cy)) = click_pt {
+            if send_win32_left_click_at(cx, cy, hwnd) {
+                return Some("ForegroundVerifiedClick");
+            }
+        }
+
+        None
+    }
+}
+
 /// Uses native Win32 UI Automation (`IUIAutomation`) to find and select the exact matching
 /// `TabItem` across one or more open `WindowsTerminal.exe` windows (v0.4 Session-Accurate Jump).
 fn try_switch_windows_terminal_tab(
@@ -754,7 +1036,7 @@ fn try_switch_windows_terminal_tab(
     };
 
     let mut best: Option<(u32, HWND, IUIAutomationElement)> = None;
-    let deadline = Instant::now() + Duration::from_millis(140);
+    let deadline = Instant::now() + Duration::from_millis(250);
 
     for win in wt_windows {
         if Instant::now() >= deadline {
@@ -788,6 +1070,7 @@ fn try_switch_windows_terminal_tab(
 
     let (_score, hwnd, elem) = best?;
     activate_hwnd(hwnd);
+    thread::sleep(Duration::from_millis(25));
     if uia_select_or_invoke(&elem) {
         Some(hwnd)
     } else {
@@ -795,101 +1078,222 @@ fn try_switch_windows_terminal_tab(
     }
 }
 
-/// Strictly bounded (`<= 140ms`, max 550 nodes, non-editor subtrees only) UIA lookup for single-window
-/// multi-conversation IDEs (`Antigravity.exe` / `Cursor.exe` / `Code.exe`).
-/// Only clicks when `session_title_hint` matches a UNIQUE sidebar/tab element (`match_count == 1`).
-fn try_switch_ide_conversation_via_uia(hwnd: HWND, session_title_hint: &str) -> bool {
-    if session_title_hint.trim().chars().count() < 4 {
+/// Searches a single-window multi-conversation Electron/Chromium IDE (`Antigravity.exe`, `Cursor.exe`,
+/// `Code.exe`, `Windsurf.exe`) via in-process Win32 UI Automation `FindAll` (crossing the root
+/// `Document`/WebView boundary at arbitrary React DOM depth) and activates the uniquely matched
+/// sidebar/tab conversation item.
+fn try_switch_ide_conversation_via_uia(
+    hwnd: HWND,
+    exe_lower: &str,
+    session_title_hint: &str,
+    workspace_matcher: Option<&str>,
+    already_foreground: bool,
+    diag: &mut Vec<String>,
+) -> bool {
+    let Some(search_needle) = build_uia_search_needle(session_title_hint) else {
+        diag.push("uia_skip=hint_too_short".to_string());
+        return false;
+    };
+
+    let mut wr = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut wr).is_err() } {
+        diag.push("uia_skip=get_window_rect_failed".to_string());
         return false;
     }
+    let win_rect = (wr.left, wr.top, wr.right, wr.bottom);
+    diag.push(format!(
+        "uia_probe exe={} hwnd={} win_rect={:?} needle={}",
+        exe_lower,
+        hwnd.0 as usize,
+        win_rect,
+        truncate_diag_label(&search_needle, 24)
+    ));
+
     let _com = ComScope::enter();
     let Ok(uia) =
         (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
     else {
+        diag.push("uia_err=cocreate_failed".to_string());
         return false;
     };
     let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
+        diag.push("uia_err=walker_failed".to_string());
         return false;
     };
 
-    let deadline = Instant::now() + Duration::from_millis(140);
+    let name_cond = unsafe {
+        uia.CreatePropertyConditionEx(
+            UIA_NamePropertyId,
+            &VARIANT::from(BSTR::from(search_needle.as_str())),
+            PropertyConditionFlags(
+                PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0,
+            ),
+        )
+        .ok()
+    };
+    let interactive_cond = build_interactive_controls_condition(&uia);
 
-    let scan_once = |root: &IUIAutomationElement,
-                     budget_end: Instant|
-     -> (usize, Vec<(String, IUIAutomationElement)>) {
-        let mut stack: Vec<(IUIAutomationElement, u8)> = vec![(root.clone(), 0)];
-        let mut visited = 0usize;
-        let mut collected: Vec<(String, IUIAutomationElement)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(650);
 
-        while let Some((node, depth)) = stack.pop() {
-            if visited >= 550 || Instant::now() >= budget_end {
+    let collect_from_array = |arr: &windows::Win32::UI::Accessibility::IUIAutomationElementArray,
+                              max_items: i32,
+                              out_cands: &mut Vec<SessionUiCandidate>,
+                              out_elems: &mut Vec<IUIAutomationElement>| {
+        let len = unsafe { arr.Length().unwrap_or(0) }.min(max_items);
+        for i in 0..len {
+            if Instant::now() >= deadline {
                 break;
             }
-            visited += 1;
-
-            let ctrl_type = unsafe { node.CurrentControlType().unwrap_or_default() };
-            if depth > 0
-                && (ctrl_type == UIA_DocumentControlTypeId || ctrl_type == UIA_EditControlTypeId)
-            {
+            let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            let ctrl_type = unsafe { elem.CurrentControlType().unwrap_or_default() };
+            if ctrl_type == UIA_WindowControlTypeId || ctrl_type == UIA_DocumentControlTypeId {
                 continue;
             }
-
-            if depth > 0
-                && (ctrl_type == UIA_ListItemControlTypeId
-                    || ctrl_type == UIA_TreeItemControlTypeId
-                    || ctrl_type == UIA_TabItemControlTypeId
-                    || ctrl_type == UIA_ButtonControlTypeId)
-            {
-                let name = unsafe {
-                    node.CurrentName()
-                        .map(|b| b.to_string())
-                        .unwrap_or_default()
-                };
-                if name.trim().chars().count() >= 4 {
-                    collected.push((name, node.clone()));
-                }
-            }
-
-            if depth >= 12 {
+            let is_editor = ctrl_type == UIA_EditControlTypeId;
+            let label = read_uia_element_label(&elem);
+            if label.trim().chars().count() < 4 {
                 continue;
             }
+            let Ok(er) = (unsafe { elem.CurrentBoundingRectangle() }) else {
+                continue;
+            };
+            let rect = (er.left, er.top, er.right, er.bottom);
+            let is_offscreen = unsafe {
+                elem.CurrentIsOffscreen()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+            };
 
-            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
-                let mut siblings = 0usize;
-                loop {
-                    stack.push((child.clone(), depth + 1));
-                    siblings += 1;
-                    if siblings >= 80 || Instant::now() >= budget_end {
-                        break;
-                    }
-                    match unsafe { walker.GetNextSiblingElement(&child) } {
-                        Ok(next) => child = next,
-                        Err(_) => break,
-                    }
+            let zone = if let Some(z) = classify_ide_ui_zone(exe_lower, win_rect, rect) {
+                z
+            } else if is_offscreen {
+                // Allow vertically scrolled sidebar rows (still horizontally inside left sidebar)
+                let (wl, _, wr_x, _) = win_rect;
+                let ww = (wr_x - wl).max(1);
+                let ew = rect.2 - rect.0;
+                let eh = rect.3 - rect.1;
+                let cx = rect.0 + ew / 2;
+                if ew >= 4 && eh >= 4 && eh <= 140 && cx >= wl && cx <= wl + (ww * 42) / 100 {
+                    IdeUiZone::SidebarOrTab
+                } else {
+                    continue;
                 }
-            }
+            } else {
+                continue;
+            };
+
+            out_cands.push(SessionUiCandidate {
+                label,
+                zone,
+                rect,
+                is_interactive: is_direct_interactive_ctrl_type(ctrl_type),
+                is_editor,
+            });
+            out_elems.push(elem);
         }
-        (visited, collected)
     };
 
-    for attempt in 0..2 {
+    for attempt in 0..3 {
+        if Instant::now() >= deadline {
+            break;
+        }
         let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
+            diag.push(format!("attempt={attempt} err=element_from_handle"));
             return false;
         };
-        let (visited, items) = scan_once(&root, deadline);
-        let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
-        if let Some(idx) = select_unique_session_match(&names, session_title_hint) {
-            if uia_select_or_invoke(&items[idx].1) {
+
+        let mut cands: Vec<SessionUiCandidate> = Vec::new();
+        let mut elems: Vec<IUIAutomationElement> = Vec::new();
+        let mut name_raw_count: i32 = -1;
+        let mut inter_raw_count: i32 = -1;
+
+        // Pass 1: Fast in-process C++ substring match across ALL control types (including React Text/Group/Button)
+        if let Some(ref nc) = name_cond {
+            if let Ok(arr) = unsafe { root.FindAll(TreeScope_Descendants, nc) } {
+                name_raw_count = unsafe { arr.Length().unwrap_or(0) };
+                collect_from_array(&arr, 120, &mut cands, &mut elems);
+            }
+        }
+
+        // Pass 2: If Pass 1 produced no usable match, probe interactive controls (also detects Chromium lazy AXTree)
+        let mut selected =
+            select_best_session_ui_candidate(&cands, session_title_hint, workspace_matcher);
+
+        if selected.is_none() {
+            if let Some(ref ic) = interactive_cond {
+                if let Ok(arr) = unsafe { root.FindAll(TreeScope_Descendants, ic) } {
+                    inter_raw_count = unsafe { arr.Length().unwrap_or(0) };
+                    if inter_raw_count > 6 {
+                        collect_from_array(&arr, 350, &mut cands, &mut elems);
+                        selected = select_best_session_ui_candidate(
+                            &cands,
+                            session_title_hint,
+                            workspace_matcher,
+                        );
+                    }
+                }
+            }
+        }
+
+        diag.push(format!(
+            "attempt={attempt} name_raw={name_raw_count} inter_raw={inter_raw_count} cands={} selected={:?}",
+            cands.len(),
+            selected
+        ));
+
+        if let Some(idx) = selected {
+            let chosen = &cands[idx];
+            diag.push(format!(
+                "chosen zone={:?} interactive={} rect={:?} label={}",
+                chosen.zone,
+                chosen.is_interactive,
+                chosen.rect,
+                truncate_diag_label(&chosen.label, 36)
+            ));
+            if !already_foreground {
+                let was_iconic = unsafe { IsIconic(hwnd).as_bool() };
+                activate_hwnd(hwnd);
+                thread::sleep(Duration::from_millis(if was_iconic { 120 } else { 45 }));
+            }
+            if let Some(method) = activate_uia_session_element(&walker, hwnd, win_rect, &elems[idx])
+            {
+                diag.push(format!("activated={method}"));
                 return true;
             }
+            diag.push("activated=failed".to_string());
             return false;
         }
-        if attempt == 0 && visited <= 4 && Instant::now() + Duration::from_millis(55) < deadline {
-            thread::sleep(Duration::from_millis(55));
+
+        // Chromium lazy accessibility hydration check: if tree barely had any interactive controls yet,
+        // wait briefly for Chromium's AXTree to finish materializing and re-query.
+        let ax_still_hydrating = inter_raw_count >= 0 && inter_raw_count <= 6;
+        if ax_still_hydrating && attempt < 2 && Instant::now() + Duration::from_millis(150) < deadline
+        {
+            thread::sleep(Duration::from_millis(140));
             continue;
+        }
+
+        // Capture compact sample of visible sidebar labels on miss for instant diagnosis
+        let sample: Vec<String> = cands
+            .iter()
+            .filter(|c| c.zone == IdeUiZone::SidebarOrTab)
+            .take(12)
+            .map(|c| {
+                format!(
+                    "[{}@{:?}]",
+                    truncate_diag_label(&c.label, 24),
+                    (c.rect.0, c.rect.1)
+                )
+            })
+            .collect();
+        if !sample.is_empty() {
+            diag.push(format!("sidebar_sample={}", sample.join(" ")));
         }
         break;
     }
+
     false
 }
 
@@ -1127,6 +1531,17 @@ impl PlatformBridge for Win32PlatformBridge {
     }
 
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError> {
+        let mut diag: Vec<String> = vec![format!(
+            "target host_app={:?} ws={:?} hint={:?} last_hwnd={:?}",
+            target.host_app,
+            target.workspace_matcher,
+            target
+                .session_title_hint
+                .as_deref()
+                .map(|s| truncate_diag_label(s, 32)),
+            target.last_window_hwnd
+        )];
+
         let pane_switched = target
             .terminal_pane_id
             .as_deref()
@@ -1156,14 +1571,17 @@ impl PlatformBridge for Win32PlatformBridge {
                     || target.workspace_matcher.is_some()
                     || !target.workspace_ancestors.is_empty())
             {
-                if try_switch_windows_terminal_tab(&wt_windows, target).is_some() {
+                if let Some(wt_hwnd) = try_switch_windows_terminal_tab(&wt_windows, target) {
+                    diag.push(format!("wt_tab_switched hwnd={}", wt_hwnd.0 as usize));
+                    diag.push("outcome=FocusedExactSession".to_string());
+                    write_last_jump_diag(&diag);
                     return Ok(FocusOutcome::FocusedExactSession);
                 }
             }
         }
 
         // Tier 2: Score EVERY visible window deterministically (HWND > Ancestor PID > Session Title > Workspace > Ancestor Folder > App Fallback)
-        let mut best_win: Option<(u32, &EnumWindowEntry)> = None;
+        let mut scored_windows: Vec<(u32, &EnumWindowEntry)> = Vec::new();
         for w in &windows {
             let cand = WindowCandidate {
                 hwnd: w.hwnd.0 as usize,
@@ -1173,58 +1591,131 @@ impl PlatformBridge for Win32PlatformBridge {
             };
             let sc = score_window_candidate(&cand, target, &ancestors);
             if sc > 0 {
-                let better = best_win.map(|(b, _)| sc > b).unwrap_or(true);
-                if better {
-                    best_win = Some((sc, w));
-                }
+                scored_windows.push((sc, w));
             }
         }
+        scored_windows.sort_by(|a, b| b.0.cmp(&a.0));
 
-        if let Some((score, win)) = best_win {
+        if let Some(&(score, win)) = scored_windows.first() {
+            diag.push(format!(
+                "best_win exe={} hwnd={} score={} title={}",
+                win.exe_lower,
+                win.hwnd.0 as usize,
+                score,
+                truncate_diag_label(&win.title, 40)
+            ));
+
             if score < 300 {
                 if let Some(ref uri) = target.deep_link_uri {
                     if open_uri_via_shell(uri) {
+                        diag.push("outcome=OpenedViaDeepLink".to_string());
+                        write_last_jump_diag(&diag);
                         return Ok(FocusOutcome::OpenedViaDeepLink);
                     }
                 }
             }
 
+            let was_iconic = unsafe { IsIconic(win.hwnd).as_bool() };
             activate_hwnd(win.hwnd);
 
             if pane_switched {
+                diag.push("outcome=FocusedExactSession(pane)".to_string());
+                write_last_jump_diag(&diag);
                 return Ok(FocusOutcome::FocusedExactSession);
             }
 
-            // Tier 3: For single-window multi-conversation IDEs (Antigravity / Cursor / VS Code),
-            // try strict unique-match UIA sidebar selection using `session_title_hint`.
+            // Tier 3: For multi-conversation IDEs (Antigravity / Cursor / VS Code / Windsurf),
+            // switch to the exact conversation via Win32 UI Automation across the focused window
+            // (and up to 2 sibling windows of the same IDE in case the conversation lives in another window).
             let is_multi_conv_ide = matches!(
                 win.exe_lower.as_str(),
                 "antigravity.exe" | "cursor.exe" | "code.exe" | "windsurf.exe"
             );
             if is_multi_conv_ide {
                 if let Some(ref st) = target.session_title_hint {
-                    if try_switch_ide_conversation_via_uia(win.hwnd, st) {
+                    // Brief DWM settle after bringing the IDE to foreground so UIA rects & hit-test are current
+                    thread::sleep(Duration::from_millis(if was_iconic { 120 } else { 45 }));
+
+                    if try_switch_ide_conversation_via_uia(
+                        win.hwnd,
+                        &win.exe_lower,
+                        st,
+                        target.workspace_matcher.as_deref(),
+                        true,
+                        &mut diag,
+                    ) {
+                        diag.push("outcome=FocusedExactSession(uia)".to_string());
+                        write_last_jump_diag(&diag);
                         return Ok(FocusOutcome::FocusedExactSession);
                     }
+
+                    // Check up to 2 sibling windows of the same IDE (multi-window setups)
+                    let mut sibling_checked = 0usize;
+                    for &(_, sib) in scored_windows.iter().skip(1) {
+                        if sib.exe_lower != win.exe_lower || sib.hwnd == win.hwnd {
+                            continue;
+                        }
+                        if sibling_checked >= 2 {
+                            break;
+                        }
+                        sibling_checked += 1;
+                        if try_switch_ide_conversation_via_uia(
+                            sib.hwnd,
+                            &sib.exe_lower,
+                            st,
+                            target.workspace_matcher.as_deref(),
+                            false,
+                            &mut diag,
+                        ) {
+                            diag.push("outcome=FocusedExactSession(uia_sibling)".to_string());
+                            write_last_jump_diag(&diag);
+                            return Ok(FocusOutcome::FocusedExactSession);
+                        }
+                    }
+
+                    // Honest outcome: if window title literally contains the distinct session title,
+                    // that exact session is already active; otherwise report FocusedExactWindow.
+                    let win_title_has_hint = st.trim().chars().count() >= 4
+                        && win
+                            .title
+                            .to_ascii_lowercase()
+                            .contains(&st.trim().to_ascii_lowercase());
+                    let outcome = if win_title_has_hint {
+                        FocusOutcome::FocusedExactSession
+                    } else if score >= 300 {
+                        FocusOutcome::FocusedExactWindow
+                    } else {
+                        FocusOutcome::FocusedFallbackProcessWindow
+                    };
+                    diag.push(format!("outcome={outcome:?}(ide_no_uia_switch)"));
+                    write_last_jump_diag(&diag);
+                    return Ok(outcome);
                 }
             }
 
-            if score >= 740 {
-                return Ok(FocusOutcome::FocusedExactSession);
-            }
-            if score >= 300 {
-                return Ok(FocusOutcome::FocusedExactWindow);
-            }
-            return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+            let outcome = if score >= 740 {
+                FocusOutcome::FocusedExactSession
+            } else if score >= 300 {
+                FocusOutcome::FocusedExactWindow
+            } else {
+                FocusOutcome::FocusedFallbackProcessWindow
+            };
+            diag.push(format!("outcome={outcome:?}"));
+            write_last_jump_diag(&diag);
+            return Ok(outcome);
         }
 
         // Tier 4: No matching open window found — try workspace deep-link URI
         if let Some(ref uri) = target.deep_link_uri {
             if open_uri_via_shell(uri) {
+                diag.push("outcome=OpenedViaDeepLink(tier4)".to_string());
+                write_last_jump_diag(&diag);
                 return Ok(FocusOutcome::OpenedViaDeepLink);
             }
         }
 
+        diag.push("outcome=NotFound".to_string());
+        write_last_jump_diag(&diag);
         Ok(FocusOutcome::NotFound)
     }
 

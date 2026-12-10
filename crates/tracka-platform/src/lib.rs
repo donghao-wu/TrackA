@@ -810,6 +810,358 @@ fn normalize_accessible_label(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn first_nonempty_normalized_line(raw: &str) -> String {
+    raw.lines()
+        .map(normalize_accessible_label)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
+
+fn strip_trailing_ellipsis(s: &str) -> &str {
+    s.trim_end_matches(|c: char| c == '…' || c == '.')
+        .trim_end()
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+/// Computes a safe, compact pre-filter substring for Win32 UIA `PropertyConditionFlags_MatchSubstring`
+/// so ellipsis-truncated sidebar titles (both Latin and CJK) are still returned for full Rust scoring.
+pub fn build_uia_search_needle(session_title_hint: &str) -> Option<String> {
+    let trimmed = session_title_hint.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 4 {
+        return None;
+    }
+    let max_len = if contains_cjk(trimmed) { 6 } else { 12 };
+    if chars.len() <= max_len {
+        Some(trimmed.to_string())
+    } else {
+        let slice: String = chars[..max_len].iter().collect();
+        let clean = slice.trim();
+        if clean.chars().count() >= 4 {
+            Some(clean.to_string())
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn is_boundary_char(c: char) -> bool {
+    !c.is_ascii_alphanumeric()
+}
+
+fn contains_with_safe_boundary(haystack: &str, needle: &str) -> bool {
+    if needle.chars().count() >= 6 || contains_cjk(needle) {
+        return haystack.contains(needle);
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let abs = start + rel;
+        let left_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .map(is_boundary_char)
+            .unwrap_or(true);
+        let after = abs + needle.len();
+        let right_ok = haystack[after..]
+            .chars()
+            .next()
+            .map(is_boundary_char)
+            .unwrap_or(true);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+/// Classifies how strongly an accessible UI label matches `session_title_hint`:
+/// - `3`: exact full label or exact first line match
+/// - `2`: strong prefix match or ellipsis-truncated prefix match (`"Bank Finance Questions…"` vs `"Bank Finance Questions Answers"`)
+/// - `1`: safe substring match (e.g. `"Running · Dongbao · 2m"`)
+/// - `0`: no match
+pub fn classify_session_label_match(raw_label: &str, session_title_hint: &str) -> u8 {
+    let hint = normalize_accessible_label(session_title_hint);
+    let hint_chars = hint.chars().count();
+    if hint_chars < 4 {
+        return 0;
+    }
+    let label = normalize_accessible_label(raw_label);
+    let label_chars = label.chars().count();
+    if label_chars < 4 {
+        return 0;
+    }
+    let first_line = first_nonempty_normalized_line(raw_label);
+
+    if label == hint || first_line == hint {
+        return 3;
+    }
+
+    let min_trunc_chars = if contains_cjk(&hint) { 5 } else { 8 };
+    let label_has_ellipsis = label.ends_with('…') || label.ends_with("...");
+    let first_has_ellipsis = first_line.ends_with('…') || first_line.ends_with("...");
+    let stripped_label = strip_trailing_ellipsis(&label);
+    let stripped_first = strip_trailing_ellipsis(&first_line);
+
+    if label.starts_with(&hint) || first_line.starts_with(&hint) {
+        return 2;
+    }
+    if (label_has_ellipsis
+        && stripped_label.chars().count() >= min_trunc_chars
+        && hint.starts_with(stripped_label))
+        || (first_has_ellipsis
+            && stripped_first.chars().count() >= min_trunc_chars
+            && hint.starts_with(stripped_first))
+    {
+        return 2;
+    }
+    if !label_has_ellipsis && label_chars >= 10 && hint.starts_with(&label) {
+        return 2;
+    }
+
+    if contains_with_safe_boundary(&label, &hint) {
+        return 1;
+    }
+
+    0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdeUiZone {
+    /// Conversation sidebar or top tab strip (preferred session-switching surface)
+    SidebarOrTab,
+    /// Main chat/editor content region
+    Content,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionUiCandidate {
+    pub label: String,
+    pub zone: IdeUiZone,
+    /// Physical bounding rectangle `(left, top, right, bottom)`.
+    pub rect: (i32, i32, i32, i32),
+    /// True for directly interactive controls (`ListItem`/`TreeItem`/`TabItem`/`Button`/`Hyperlink`/`MenuItem`).
+    pub is_interactive: bool,
+    /// True for text editors / input boxes (excluded from session-switch clicking).
+    pub is_editor: bool,
+}
+
+/// Classifies an element's bounding rect into `SidebarOrTab` vs `Content` for multi-conversation IDEs.
+/// Returns `None` for degenerate/invisible or oversized container rects.
+pub fn classify_ide_ui_zone(
+    exe_lower: &str,
+    win_rect: (i32, i32, i32, i32),
+    elem_rect: (i32, i32, i32, i32),
+) -> Option<IdeUiZone> {
+    let (wl, wt, wr, wb) = win_rect;
+    let (el, et, er, eb) = elem_rect;
+    let ww = wr - wl;
+    let wh = wb - wt;
+    let ew = er - el;
+    let eh = eb - et;
+    if ww <= 0 || wh <= 0 || ew < 4 || eh < 4 || eh > 160 {
+        return None;
+    }
+    if er <= wl || el >= wr || eb <= wt || et >= wb {
+        return None;
+    }
+    let cx = el + ew / 2;
+    let cy = et + eh / 2;
+
+    if cy <= wt + 115 && eh <= 64 {
+        return Some(IdeUiZone::SidebarOrTab);
+    }
+
+    let norm = normalize_app_identity(exe_lower);
+    let in_left_sidebar = cx <= wl + (ww * 42) / 100 && er <= wl + (ww * 52) / 100;
+    let in_right_sidebar = cx >= wr - (ww * 42) / 100 && el >= wl + (ww * 48) / 100;
+
+    if norm == "antigravity" {
+        if in_left_sidebar {
+            return Some(IdeUiZone::SidebarOrTab);
+        }
+        return Some(IdeUiZone::Content);
+    }
+
+    if in_left_sidebar || in_right_sidebar {
+        Some(IdeUiZone::SidebarOrTab)
+    } else {
+        Some(IdeUiZone::Content)
+    }
+}
+
+fn rects_represent_same_ui_row(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    let (al, at, ar, ab) = a;
+    let (bl, bt, br, bb) = b;
+    let overlap_x = al.max(bl) < ar.min(br);
+    let overlap_y = at.max(bt) < ab.min(bb);
+    if overlap_x && overlap_y {
+        return true;
+    }
+    // Same visual row even when an icon/badge and text sit side-by-side in one sidebar item
+    let acy = (at + ab) / 2;
+    let bcy = (bt + bb) / 2;
+    let close_y = (acy - bcy).abs() <= 20;
+    let close_x = (al - br).abs() <= 48 || (bl - ar).abs() <= 48 || overlap_x;
+    close_y && close_x
+}
+
+/// Selects the best unique IDE UI element matching `session_title_hint`:
+/// 1. Excludes editor/textbox nodes.
+/// 2. Deduplicates overlapping parent/child matches (e.g. `<button><span>Dongbao</span></button>`) into one row cluster.
+/// 3. Strictly prioritizes `SidebarOrTab` matches so mentions/headers in the main chat body never cause ambiguity.
+/// 4. If multiple distinct sidebar rows match equally, attempts to break the tie via `workspace_matcher`, otherwise aborts (`None`).
+/// 5. Falls back to `Content` ONLY for a unique directly-interactive non-editor control (`height <= 96px`).
+pub fn select_best_session_ui_candidate(
+    candidates: &[SessionUiCandidate],
+    session_title_hint: &str,
+    workspace_matcher: Option<&str>,
+) -> Option<usize> {
+    if session_title_hint.trim().chars().count() < 4 {
+        return None;
+    }
+
+    #[derive(Clone)]
+    struct ScoredHit {
+        idx: usize,
+        tier: u8,
+        zone: IdeUiZone,
+        rect: (i32, i32, i32, i32),
+        is_interactive: bool,
+        ws_hit: bool,
+        area: i64,
+    }
+
+    let ws_norm = workspace_matcher
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut hits: Vec<ScoredHit> = Vec::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.is_editor {
+            continue;
+        }
+        let tier = classify_session_label_match(&c.label, session_title_hint);
+        if tier == 0 {
+            continue;
+        }
+        let w = (c.rect.2 - c.rect.0).max(1) as i64;
+        let h = (c.rect.3 - c.rect.1).max(1) as i64;
+        let ws_hit = ws_norm
+            .as_deref()
+            .is_some_and(|w| c.label.to_ascii_lowercase().contains(w));
+        hits.push(ScoredHit {
+            idx,
+            tier,
+            zone: c.zone,
+            rect: c.rect,
+            is_interactive: c.is_interactive,
+            ws_hit,
+            area: w * h,
+        });
+    }
+
+    if hits.is_empty() {
+        return None;
+    }
+
+    // Cluster overlapping parent/child UIA elements inside the same zone into distinct visual rows.
+    let pick_unique_in_zone = |zone_hits: &[ScoredHit], require_interactive: bool| -> Option<usize> {
+        let filtered: Vec<&ScoredHit> = zone_hits
+            .iter()
+            .filter(|h| {
+                if require_interactive {
+                    h.is_interactive && (h.rect.3 - h.rect.1) <= 96
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if filtered.is_empty() {
+            return None;
+        }
+
+        let mut clusters: Vec<Vec<&ScoredHit>> = Vec::new();
+        for h in filtered {
+            if let Some(cluster) = clusters
+                .iter_mut()
+                .find(|cl| cl.iter().any(|m| rects_represent_same_ui_row(m.rect, h.rect)))
+            {
+                cluster.push(h);
+            } else {
+                clusters.push(vec![h]);
+            }
+        }
+
+        let reps: Vec<(&ScoredHit, u8, bool)> = clusters
+            .iter()
+            .map(|cl| {
+                let rep = cl
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| {
+                        a.is_interactive
+                            .cmp(&b.is_interactive)
+                            .then_with(|| a.tier.cmp(&b.tier))
+                            .then_with(|| b.area.cmp(&a.area))
+                    })
+                    .unwrap();
+                let best_tier = cl.iter().map(|m| m.tier).max().unwrap_or(0);
+                let any_ws = cl.iter().any(|m| m.ws_hit);
+                (rep, best_tier, any_ws)
+            })
+            .collect();
+
+        let top_tier = reps.iter().map(|(_, t, _)| *t).max().unwrap_or(0);
+        let top_reps: Vec<(&ScoredHit, bool)> = reps
+            .into_iter()
+            .filter(|(_, t, _)| *t == top_tier)
+            .map(|(r, _, ws)| (r, ws))
+            .collect();
+
+        if top_reps.len() == 1 {
+            return Some(top_reps[0].0.idx);
+        }
+
+        // Tie-breaker: if workspace_matcher uniquely identifies one of the matching sidebar rows
+        let ws_only: Vec<&ScoredHit> = top_reps
+            .iter()
+            .filter(|(_, ws)| *ws)
+            .map(|(r, _)| *r)
+            .collect();
+        if ws_only.len() == 1 {
+            return Some(ws_only[0].idx);
+        }
+
+        None
+    };
+
+    let sidebar_hits: Vec<ScoredHit> = hits
+        .iter()
+        .filter(|h| h.zone == IdeUiZone::SidebarOrTab)
+        .cloned()
+        .collect();
+    if !sidebar_hits.is_empty() {
+        return pick_unique_in_zone(&sidebar_hits, false);
+    }
+
+    let content_hits: Vec<ScoredHit> = hits
+        .iter()
+        .filter(|h| h.zone == IdeUiZone::Content)
+        .cloned()
+        .collect();
+    pick_unique_in_zone(&content_hits, true)
+}
+
 /// Strictly selects a UNIQUE sidebar/tab element matching `session_title_hint` for single-window
 /// multi-conversation IDEs (Antigravity / Cursor / VS Code). Returns `None` if hint is too short
 /// (`< 4` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
@@ -824,19 +1176,10 @@ pub fn select_unique_session_match(candidates: &[String], session_title_hint: &s
     let mut strong_hits: Vec<usize> = Vec::new();
 
     for (idx, raw) in candidates.iter().enumerate() {
-        let label = normalize_accessible_label(raw);
-        let label_chars = label.chars().count();
-        if label_chars < 4 {
-            continue;
-        }
-        if label == hint {
-            exact_hits.push(idx);
-        } else if hint_chars >= 6
-            && (label.starts_with(&hint)
-                || label.contains(&hint)
-                || (label_chars >= 10 && hint.starts_with(&label)))
-        {
-            strong_hits.push(idx);
+        match classify_session_label_match(raw, session_title_hint) {
+            3 => exact_hits.push(idx),
+            2 | 1 => strong_hits.push(idx),
+            _ => {}
         }
     }
 
