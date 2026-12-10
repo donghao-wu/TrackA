@@ -193,6 +193,10 @@ pub fn apply_normalized_event(
                     host_app: ev.host_app.clone(),
                     workspace_matcher: Some(project_name.clone()),
                     deep_link_uri,
+                    session_title_hint: ev.native_summary_title.clone(),
+                    workspace_ancestors: workspace_ancestors_from_path(ev.workspace_path.as_deref()),
+                    last_window_hwnd: None,
+                    terminal_pane_id: None,
                 },
                 transcript_path: ev.transcript_path.clone(),
                 transcript_offset: 0,
@@ -245,6 +249,7 @@ pub fn apply_normalized_event(
         if rec.workspace_path.is_none() {
             rec.project_name = project_name_from_workspace(Some(&wp));
             rec.host_window.workspace_matcher = Some(rec.project_name.clone());
+            rec.host_window.workspace_ancestors = workspace_ancestors_from_path(Some(&wp));
             if rec.agent == AgentKind::Cursor {
                 rec.host_window.deep_link_uri = Some(build_cursor_deep_link(&wp));
             }
@@ -558,6 +563,15 @@ pub fn apply_normalized_event(
             rec.session_title = Some(native_title);
         }
     }
+    if let Some(ref st) = rec.session_title {
+        if !st.trim().is_empty() {
+            rec.host_window.session_title_hint = Some(st.clone());
+        }
+    }
+    if rec.host_window.workspace_ancestors.is_empty() {
+        rec.host_window.workspace_ancestors =
+            workspace_ancestors_from_path(rec.workspace_path.as_deref());
+    }
 
     let status_changed = previous_status != Some(rec.status);
     store.upsert_session(&rec)?;
@@ -583,4 +597,33 @@ fn relativize_file(file_path: &str, workspace_path: Option<&str>) -> String {
         }
     }
     norm_file
+}
+
+/// Extracts up to 3 trailing non-root folder names (most specific first, e.g. `["TrackA", "my_project"]`)
+/// so multi-window IDEs opened at a parent workspace still match nested sub-workspace sessions.
+pub fn workspace_ancestors_from_path(workspace_path: Option<&str>) -> Vec<String> {
+    let Some(raw) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let norm = raw.replace('\\', "/");
+    let parts: Vec<&str> = norm
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|seg| {
+            let s = seg.trim();
+            !s.is_empty()
+                && !s.ends_with(':')
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "users" | "home" | "mnt" | "var" | "tmp" | "opt"
+                )
+        })
+        .collect();
+    let mut out = Vec::with_capacity(3);
+    for seg in parts.iter().rev().take(3) {
+        if seg.len() >= 2 && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(seg)) {
+            out.push((*seg).to_string());
+        }
+    }
+    out
 }

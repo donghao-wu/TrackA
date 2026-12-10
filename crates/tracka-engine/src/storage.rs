@@ -10,10 +10,10 @@ static BACKUP_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 use thiserror::Error;
 use tracka_adapters::cleaner::scrub_secrets;
 use tracka_protocol::{
-    now_epoch_ms, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot, EnvContext,
-    GoalSource, HostWindowRef, MemoryAnchor, SessionFlags, SessionRecord, SessionStatus,
-    SessionSummaryCounts, StepItem, TokenTurnUsage, UsageAgentRow, UsageDailyBucket,
-    UsageProjectRow, UsageReportPayload, UsageTotals,
+    now_epoch_ms, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot,
+    CrossSessionSynthesis, EnvContext, FileCollision, GoalSource, HostWindowRef, MemoryAnchor,
+    SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts, StepItem, TokenTurnUsage,
+    UsageAgentRow, UsageDailyBucket, UsageProjectRow, UsageReportPayload, UsageTotals,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +174,25 @@ impl SessionStore {
                 provider_label          TEXT NOT NULL,
                 updated_at_ms           INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS cross_session_syntheses (
+                synthesis_id            TEXT PRIMARY KEY,
+                scope_kind              TEXT NOT NULL,
+                scope_key               TEXT NOT NULL,
+                title                   TEXT NOT NULL,
+                session_ids_json        TEXT NOT NULL,
+                source_hash             TEXT NOT NULL,
+                overview                TEXT NOT NULL,
+                completed_json          TEXT NOT NULL,
+                open_risks_json         TEXT NOT NULL,
+                next_steps_json         TEXT NOT NULL,
+                collisions_json         TEXT NOT NULL DEFAULT '[]',
+                provider_label          TEXT NOT NULL,
+                generated_at_ms         INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_syntheses_scope
+                ON cross_session_syntheses(scope_kind, scope_key, generated_at_ms DESC);
             ",
         )?;
         Self::ensure_column_exists(&conn, "sessions", "session_title", "TEXT")?;
@@ -995,7 +1014,200 @@ impl SessionStore {
             "DELETE FROM usage_ledger WHERE recorded_at_ms < ?1",
             params![ledger_cutoff],
         );
+        // Prune cross-session syntheses older than retention_days and cap table at newest 30 rows
+        let _ = conn.execute(
+            "DELETE FROM cross_session_syntheses WHERE generated_at_ms < ?1",
+            params![cutoff],
+        );
+        let _ = conn.execute(
+            "DELETE FROM cross_session_syntheses
+             WHERE synthesis_id NOT IN (
+                 SELECT synthesis_id FROM cross_session_syntheses
+                 ORDER BY generated_at_ms DESC
+                 LIMIT 30
+             )",
+            [],
+        );
         Ok(deleted)
+    }
+
+    pub fn upsert_cross_session_synthesis(
+        &self,
+        syn: &CrossSessionSynthesis,
+    ) -> Result<(), StorageError> {
+        let session_ids_json = serde_json::to_string(&syn.session_ids)?;
+        let completed_json = serde_json::to_string(&syn.completed_items)?;
+        let open_risks_json = serde_json::to_string(&syn.open_risks)?;
+        let next_steps_json = serde_json::to_string(&syn.next_steps)?;
+        let collisions_json = serde_json::to_string(&syn.file_collisions)?;
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        conn.execute(
+            "INSERT INTO cross_session_syntheses (
+                synthesis_id, scope_kind, scope_key, title, session_ids_json,
+                source_hash, overview, completed_json, open_risks_json, next_steps_json,
+                collisions_json, provider_label, generated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(synthesis_id) DO UPDATE SET
+                title = excluded.title,
+                session_ids_json = excluded.session_ids_json,
+                source_hash = excluded.source_hash,
+                overview = excluded.overview,
+                completed_json = excluded.completed_json,
+                open_risks_json = excluded.open_risks_json,
+                next_steps_json = excluded.next_steps_json,
+                collisions_json = excluded.collisions_json,
+                provider_label = excluded.provider_label,
+                generated_at_ms = excluded.generated_at_ms",
+            params![
+                syn.synthesis_id,
+                syn.scope_kind,
+                syn.scope_key,
+                syn.title,
+                session_ids_json,
+                syn.source_hash,
+                syn.overview,
+                completed_json,
+                open_risks_json,
+                next_steps_json,
+                collisions_json,
+                syn.provider_label,
+                syn.generated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn map_synthesis_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CrossSessionSynthesis> {
+        let sids_raw: String = r.get(4)?;
+        let comp_raw: String = r.get(7)?;
+        let risks_raw: String = r.get(8)?;
+        let steps_raw: String = r.get(9)?;
+        let coll_raw: String = r.get(10)?;
+        Ok(CrossSessionSynthesis {
+            synthesis_id: r.get(0)?,
+            scope_kind: r.get(1)?,
+            scope_key: r.get(2)?,
+            title: r.get(3)?,
+            session_ids: serde_json::from_str(&sids_raw).unwrap_or_default(),
+            source_hash: r.get(5)?,
+            overview: r.get(6)?,
+            completed_items: serde_json::from_str(&comp_raw).unwrap_or_default(),
+            open_risks: serde_json::from_str(&risks_raw).unwrap_or_default(),
+            next_steps: serde_json::from_str(&steps_raw).unwrap_or_default(),
+            file_collisions: serde_json::from_str::<Vec<FileCollision>>(&coll_raw)
+                .unwrap_or_default(),
+            provider_label: r.get(11)?,
+            generated_at_ms: r.get(12)?,
+        })
+    }
+
+    pub fn get_latest_synthesis_for_scope(
+        &self,
+        scope_kind: &str,
+        scope_key: &str,
+    ) -> Result<Option<CrossSessionSynthesis>, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let row = conn
+            .query_row(
+                "SELECT synthesis_id, scope_kind, scope_key, title, session_ids_json,
+                        source_hash, overview, completed_json, open_risks_json, next_steps_json,
+                        collisions_json, provider_label, generated_at_ms
+                 FROM cross_session_syntheses
+                 WHERE scope_kind = ?1 AND scope_key = ?2
+                 ORDER BY generated_at_ms DESC
+                 LIMIT 1",
+                params![scope_kind, scope_key],
+                Self::map_synthesis_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn list_recent_syntheses(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<CrossSessionSynthesis>, StorageError> {
+        let cap = limit.clamp(1, 30) as i64;
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT synthesis_id, scope_kind, scope_key, title, session_ids_json,
+                    source_hash, overview, completed_json, open_risks_json, next_steps_json,
+                    collisions_json, provider_label, generated_at_ms
+             FROM cross_session_syntheses
+             ORDER BY generated_at_ms DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cap], Self::map_synthesis_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Updates the captured native window handle (`HWND` / `CGWindowID`) on a session's `host_window_json`
+    /// so Jump-to-Session can deterministically return to the exact OS window.
+    pub fn update_session_window_hwnd(
+        &self,
+        session_id: &str,
+        hwnd: usize,
+    ) -> Result<bool, StorageError> {
+        if hwnd == 0 {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let host_raw: Option<String> = conn
+            .query_row(
+                "SELECT host_window_json FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = host_raw else {
+            return Ok(false);
+        };
+        let mut hw: HostWindowRef = serde_json::from_str(&raw).unwrap_or_default();
+        if hw.last_window_hwnd == Some(hwnd) {
+            return Ok(false);
+        }
+        hw.last_window_hwnd = Some(hwnd);
+        let updated_json = serde_json::to_string(&hw)?;
+        conn.execute(
+            "UPDATE sessions SET host_window_json = ?2 WHERE session_id = ?1",
+            params![session_id, updated_json],
+        )?;
+        Ok(true)
+    }
+
+    pub fn update_session_terminal_pane(
+        &self,
+        session_id: &str,
+        pane_id: &str,
+    ) -> Result<bool, StorageError> {
+        let trimmed = pane_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let host_raw: Option<String> = conn
+            .query_row(
+                "SELECT host_window_json FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = host_raw else {
+            return Ok(false);
+        };
+        let mut hw: HostWindowRef = serde_json::from_str(&raw).unwrap_or_default();
+        if hw.terminal_pane_id.as_deref() == Some(trimmed) {
+            return Ok(false);
+        }
+        hw.terminal_pane_id = Some(trimmed.to_string());
+        let updated_json = serde_json::to_string(&hw)?;
+        conn.execute(
+            "UPDATE sessions SET host_window_json = ?2 WHERE session_id = ?1",
+            params![session_id, updated_json],
+        )?;
+        Ok(true)
     }
 
     pub fn get_scan_cursor(&self, file_path: &str) -> Result<Option<ScanCursorRecord>, StorageError> {

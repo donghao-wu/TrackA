@@ -85,7 +85,7 @@ fn is_windows_reserved_device_segment(seg: &str) -> bool {
     )
 }
 
-fn normalize_wsl_linux_workspace(distro: &str, raw_workspace: &str) -> Option<String> {
+pub(crate) fn normalize_wsl_linux_workspace(distro: &str, raw_workspace: &str) -> Option<String> {
     if !is_valid_identifier(distro) {
         return None;
     }

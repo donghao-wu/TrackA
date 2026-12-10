@@ -11,7 +11,8 @@ use std::time::Duration;
 use tracka_protocol::{
     enqueue_spool_envelope_in, hook_stdout_contract, is_safe_desktop_executable_path,
     is_valid_identifier, now_epoch_ms, read_launcher_config_from, read_runtime, tracka_data_dir,
-    try_acquire_wake_slot_in, AgentKind, EnvContext, RawHookEnvelope, INGEST_EVENTS_PATH,
+    try_acquire_wake_slot_in, AgentKind, ApprovalGateDecision, ApprovalGateResponse, EnvContext,
+    RawHookEnvelope, APPROVAL_GATE_PATH, INGEST_EVENTS_PATH,
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
@@ -19,6 +20,7 @@ const STDIN_READ_TIMEOUT_MS: u64 = 15;
 const CONNECT_TIMEOUT_MS: u64 = 8;
 const WRITE_TIMEOUT_MS: u64 = 8;
 const READ_TIMEOUT_MS: u64 = 8;
+const APPROVAL_GATE_READ_TIMEOUT_SECS: u64 = 58;
 const AUTO_WAKE_LOCK_WINDOW_MS: i64 = 4_000;
 
 struct CliArgs {
@@ -690,6 +692,121 @@ fn best_effort_send(envelope: &RawHookEnvelope) -> bool {
     false
 }
 
+fn detect_terminal_pane_tag() -> Option<String> {
+    if let Ok(p) = env::var("WEZTERM_PANE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 12
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(format!("wezterm:{trimmed}"));
+        }
+    }
+    if let Ok(p) = env::var("TMUX_PANE") {
+        let trimmed = p.trim();
+        if let Some(num) = trimmed.strip_prefix('%') {
+            if !num.is_empty() && num.len() <= 12 && num.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(format!("tmux:{trimmed}"));
+            }
+        }
+    }
+    None
+}
+
+/// Sends a Claude Code `PermissionRequest` envelope to `POST /v1/approval-gate`.
+/// Returns `None` only when TrackA Desktop is offline/unreachable (so caller can spool/auto-wake).
+/// When TrackA has remote approval disabled or classifies the command as High risk, returns
+/// `Some(ApprovalGateDecision::Fallback)` in <5ms so Claude Code shows its standard terminal prompt.
+fn best_effort_approval_gate(envelope: &RawHookEnvelope) -> Option<ApprovalGateResponse> {
+    let runtime = read_runtime().ok()?;
+    let body = serde_json::to_vec(envelope).ok()?;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), runtime.port);
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(CONNECT_TIMEOUT_MS)).ok()?;
+
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(25)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(APPROVAL_GATE_READ_TIMEOUT_SECS)));
+
+    let header = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        APPROVAL_GATE_PATH,
+        runtime.port,
+        runtime.token,
+        body.len()
+    );
+
+    let mut packet = Vec::with_capacity(header.len() + body.len());
+    packet.extend_from_slice(header.as_bytes());
+    packet.extend_from_slice(&body);
+
+    stream.write_all(&packet).ok()?;
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+
+    let mut resp_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    while resp_buf.len() < 4096 {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => resp_buf.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    if resp_buf.is_empty() {
+        return Some(ApprovalGateResponse {
+            decision: ApprovalGateDecision::Fallback,
+            message: None,
+        });
+    }
+    let body_pos = resp_buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)?;
+    let parsed = serde_json::from_slice::<ApprovalGateResponse>(&resp_buf[body_pos..]).unwrap_or(
+        ApprovalGateResponse {
+            decision: ApprovalGateDecision::Fallback,
+            message: None,
+        },
+    );
+    Some(parsed)
+}
+
+fn format_claude_permission_output(resp: &ApprovalGateResponse) -> Option<Vec<u8>> {
+    match resp.decision {
+        ApprovalGateDecision::Allow => {
+            let v = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "allow"
+                    }
+                }
+            });
+            serde_json::to_vec(&v).ok()
+        }
+        ApprovalGateDecision::Deny => {
+            let msg = resp
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("已在 TrackA 拒绝此次操作");
+            let v = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "deny",
+                        "message": msg
+                    }
+                }
+            });
+            serde_json::to_vec(&v).ok()
+        }
+        ApprovalGateDecision::Fallback => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn extract_macos_app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
     // Matches `.../TrackA.app/Contents/MacOS/TrackA` -> returns `.../TrackA.app`
@@ -831,7 +948,7 @@ fn main() -> ExitCode {
         } else {
             hook_stdout_contract(&cli.agent, &cli.event)
         };
-        let (stdin_json, stdin_truncated) = if let Some(ref raw_arg) = cli.payload_arg {
+        let (mut stdin_json, stdin_truncated) = if let Some(ref raw_arg) = cli.payload_arg {
             let truncated = raw_arg.len() > MAX_STDIN_BYTES;
             let slice = if truncated {
                 &raw_arg.as_bytes()[..MAX_STDIN_BYTES]
@@ -849,11 +966,21 @@ fn main() -> ExitCode {
         } else {
             read_stdin_payload()
         };
+        if let Some(pane_tag) = detect_terminal_pane_tag() {
+            if let Some(obj) = stdin_json.as_object_mut() {
+                obj.insert(
+                    "__tracka_terminal_pane".to_string(),
+                    serde_json::Value::String(pane_tag),
+                );
+            }
+        }
         let cwd = env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
 
         let is_wsl = matches!(cli.env_ctx, EnvContext::Wsl { .. });
+        let is_claude_permission_req = cli.agent == AgentKind::ClaudeCode
+            && cli.event.eq_ignore_ascii_case("PermissionRequest");
         let envelope = RawHookEnvelope {
             agent: cli.agent,
             raw_event_name: cli.event,
@@ -869,13 +996,27 @@ fn main() -> ExitCode {
             stdin_json,
         };
 
-        if !best_effort_send(&envelope) {
+        let mut custom_stdout: Option<Vec<u8>> = None;
+        if is_claude_permission_req {
+            match best_effort_approval_gate(&envelope) {
+                Some(resp) => {
+                    custom_stdout = format_claude_permission_output(&resp);
+                }
+                None => {
+                    try_spool_and_auto_wake(&envelope);
+                }
+            }
+        } else if !best_effort_send(&envelope) {
             try_spool_and_auto_wake(&envelope);
         }
         if let Some(ref chain) = cli.chain_file {
             spawn_chained_command(chain, &envelope.environment, cli.payload_arg.as_deref());
         }
-        emit_contract_stdout(contract);
+        if let Some(bytes) = custom_stdout {
+            emit_contract_stdout(&bytes);
+        } else {
+            emit_contract_stdout(contract);
+        }
     });
 
     if outcome.is_err() {

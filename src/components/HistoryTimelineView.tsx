@@ -89,6 +89,9 @@ function HistoryDayBucket({
   onCopySummary,
   onJump,
   onDelete,
+  selectable = false,
+  selectedIds,
+  onToggleCheck,
 }: {
   day: string;
   items: { rec: SessionRecord; flatIdx: number }[];
@@ -101,6 +104,9 @@ function HistoryDayBucket({
   onCopySummary: (sessionId: string) => void;
   onJump: (sessionId: string) => void;
   onDelete: (sessionId: string) => void;
+  selectable?: boolean;
+  selectedIds?: Set<string>;
+  onToggleCheck?: (sessionId: string) => void;
 }) {
   const isOpen = !isCollapsed;
   const shouldRenderBody = useDelayedUnmount(isOpen, 230);
@@ -146,14 +152,43 @@ function HistoryDayBucket({
                   s.context.goal!.trim().toLowerCase() !==
                     displayTitle.trim().toLowerCase();
 
+                const isChecked = Boolean(selectedIds?.has(s.session_id));
+
                 return (
                   <article
                     key={s.session_id}
-                    className={`hud-row-interactive group px-4 py-3 ${deferredClass}`}
-                    style={{ borderBottom: "1px solid var(--hairline)" }}
+                    onClick={(e) => {
+                      if ((e.target as HTMLElement).closest("button, a, input")) return;
+                      if ((selectable || e.shiftKey) && onToggleCheck) {
+                        onToggleCheck(s.session_id);
+                      }
+                    }}
+                    className={`hud-row-interactive group px-4 py-3 ${deferredClass} ${selectable ? "cursor-pointer" : ""}`}
+                    style={{
+                      borderBottom: "1px solid var(--hairline)",
+                      background: isChecked ? "var(--accent-soft)" : undefined,
+                    }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-1.5">
+                        {selectable && onToggleCheck && (
+                          <button
+                            type="button"
+                            aria-label={isChecked ? "取消选择会话" : "选择会话参与跨会话综合"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleCheck(s.session_id);
+                            }}
+                            className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded transition-colors"
+                            style={{
+                              background: isChecked ? "var(--accent)" : "var(--well)",
+                              border: `1px solid ${isChecked ? "var(--accent)" : "var(--rim)"}`,
+                              color: "var(--accent-fg)",
+                            }}
+                          >
+                            {isChecked && <CheckIcon size={10} />}
+                          </button>
+                        )}
                         <span
                           className="font-mono-tabular text-hud-xs shrink-0"
                           style={{ color: "var(--ink-3)" }}
@@ -359,11 +394,19 @@ export function HistoryTimelineView({
   llmEnabled = false,
   externalProjectFilter = null,
   onConsumeExternalProject,
+  selectable = false,
+  selectedIds,
+  onToggleCheck,
+  onToggleMultiSelect,
 }: {
   liveSignal: number;
   llmEnabled?: boolean;
   externalProjectFilter?: string | null;
   onConsumeExternalProject?: () => void;
+  selectable?: boolean;
+  selectedIds?: Set<string>;
+  onToggleCheck?: (sessionId: string) => void;
+  onToggleMultiSelect?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
@@ -575,6 +618,22 @@ export function HistoryTimelineView({
             )}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
+            {onToggleMultiSelect && (
+              <HudTooltip content="多选历史会话合成全景摘要或合并接力 Prompt" placement="top">
+                <button
+                  type="button"
+                  onClick={onToggleMultiSelect}
+                  className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2 font-medium"
+                  style={{
+                    background: selectable ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selectable ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selectable ? "var(--accent)" : "var(--ink-2)",
+                  }}
+                >
+                  {selectable ? "退出多选" : "多选合成"}
+                </button>
+              </HudTooltip>
+            )}
             <select
               value={digestRange}
               onChange={(e) =>
@@ -650,6 +709,9 @@ export function HistoryTimelineView({
               onCopySummary={(sid) => void handleCopySummary(sid)}
               onJump={(sid) => void handleJump(sid)}
               onDelete={(sid) => void handleDelete(sid)}
+              selectable={selectable}
+              selectedIds={selectedIds}
+              onToggleCheck={onToggleCheck}
             />
           ))
         )}

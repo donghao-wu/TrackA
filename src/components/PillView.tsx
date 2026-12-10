@@ -23,6 +23,7 @@ import {
   type IslandStageMode,
   type IslandStageResponse,
   type IslandTransitionPayload,
+  type PendingApprovalView,
   type PillDockInfo,
   type SessionRecord,
   type SessionSummaryCounts,
@@ -46,8 +47,9 @@ import {
 const DRAG_THRESHOLD_PX = 4;
 const MAX_PILL_AGENT_BADGES = 4;
 const MAX_ALERT_QUEUE = 8;
-const ALERT_STAGE_W = 388;
+const ALERT_STAGE_W = 392;
 const ALERT_STAGE_H = 180;
+const ALERT_STAGE_EXPANDED_H = 264;
 const PEEK_STAGE_W = 344;
 const EDGE_EXPANDED_W = 216;
 const EDGE_EXPANDED_H = 42;
@@ -129,6 +131,9 @@ export function PillView({
   const [alertQueue, setAlertQueue] = useState<IslandTransitionPayload[]>([]);
   const [activeAlertIdx, setActiveAlertIdx] = useState(0);
   const [countdownRatio, setCountdownRatio] = useState(1);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalView[]>([]);
+  const [islandExtraExpanded, setIslandExtraExpanded] = useState(false);
+  const [islandInputActive, setIslandInputActive] = useState(false);
 
   // Rim flash state on any incoming transition (including focus-suppressed pulse)
   const [isRimFlashing, setIsRimFlashing] = useState(false);
@@ -333,6 +338,11 @@ export function PillView({
     void invoke<string | null>("cmd_load_pill_avatar")
       .then((url) => setCustomAvatarUrl(url))
       .catch(() => {});
+    void invoke<PendingApprovalView[]>("cmd_list_pending_approvals")
+      .then((list) => {
+        if (Array.isArray(list)) setPendingApprovals(list);
+      })
+      .catch(() => {});
   }, []);
 
   // Reset dock info & collapse smoothly whenever user switches pill_style or pill_density
@@ -478,6 +488,8 @@ export function PillView({
         clearCollapseTimer();
         stageReqIdRef.current += 1;
         setExpandedVisually(false);
+        setIslandExtraExpanded(false);
+        setIslandInputActive(false);
         setStageMode("resting");
         setStageGeo(null);
       });
@@ -486,6 +498,17 @@ export function PillView({
         return;
       }
       unlisteners.push(u6);
+
+      const u7 = await listen<PendingApprovalView[]>("approvals:updated", (ev) => {
+        if (Array.isArray(ev.payload)) {
+          setPendingApprovals(ev.payload);
+        }
+      });
+      if (cancelled) {
+        u7();
+        return;
+      }
+      unlisteners.push(u7);
     };
 
     void bind();
@@ -539,6 +562,41 @@ export function PillView({
       ? alertQueue[Math.min(activeAlertIdx, alertQueue.length - 1)]
       : null;
 
+  const activePendingApproval = useMemo(() => {
+    if (!activeAlert || activeAlert.is_simulation) return null;
+    return (
+      pendingApprovals.find((p) => p.session_id === activeAlert.session.session_id) ??
+      null
+    );
+  }, [activeAlert, pendingApprovals]);
+
+  const handleResolveApproval = useCallback(
+    (
+      approvalId: string,
+      decision: "allow" | "deny" | "fallback",
+      reason?: string,
+    ) => {
+      void invoke("cmd_resolve_pending_approval", {
+        approvalId,
+        decision,
+        reason: reason ?? null,
+      }).catch(() => {});
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (stageMode !== "alert") {
+      if (islandExtraExpanded) setIslandExtraExpanded(false);
+      if (islandInputActive) setIslandInputActive(false);
+      return;
+    }
+    const targetH = islandExtraExpanded ? ALERT_STAGE_EXPANDED_H : ALERT_STAGE_H;
+    if (stageGeoRef.current && Math.abs(stageGeoRef.current.stage_h - targetH) > 4) {
+      void expandStage("alert", ALERT_STAGE_W, targetH);
+    }
+  }, [stageMode, islandExtraExpanded, islandInputActive, expandStage]);
+
   useEffect(() => {
     if (stageMode !== "alert" || !activeAlert) {
       setCountdownRatio(1);
@@ -547,6 +605,8 @@ export function PillView({
     const tone = islandAlertTone(activeAlert);
     const isPersistent =
       tone.isHighRisk ||
+      Boolean(activePendingApproval) ||
+      islandInputActive ||
       (settings.island_persist_approval &&
         activeAlert.session.status === "WAITING_APPROVAL");
     if (isPersistent) {
@@ -566,6 +626,8 @@ export function PillView({
   }, [
     stageMode,
     activeAlert?.event_id,
+    activePendingApproval,
+    islandInputActive,
     settings.island_auto_dismiss_secs,
     settings.island_persist_approval,
   ]);
@@ -593,13 +655,15 @@ export function PillView({
     const tone = islandAlertTone(activeAlert);
     const isPersistent =
       tone.isHighRisk ||
+      Boolean(activePendingApproval) ||
+      islandInputActive ||
       (settings.island_persist_approval &&
         activeAlert.session.status === "WAITING_APPROVAL");
     if (isPersistent) return;
 
     const tickMs = 100;
     const id = window.setInterval(() => {
-      if (isHovered) return;
+      if (isHovered || islandInputActive) return;
       if (countdownTotalRef.current <= 0) return;
       countdownRemainingRef.current = Math.max(
         0,
@@ -615,7 +679,9 @@ export function PillView({
   }, [
     stageMode,
     activeAlert,
+    activePendingApproval,
     isHovered,
+    islandInputActive,
     settings.island_persist_approval,
     dismissCurrentAlert,
   ]);
@@ -1483,8 +1549,13 @@ export function PillView({
               onDismissCurrent={dismissCurrentAlert}
               autoDismissSecs={settings.island_auto_dismiss_secs}
               persistApproval={settings.island_persist_approval}
-              paused={isHovered}
+              paused={isHovered || islandInputActive}
               progressRatio={countdownRatio}
+              pendingApproval={activePendingApproval}
+              quickReplyPresets={settings.quick_reply_presets}
+              onResolveApproval={handleResolveApproval}
+              onExpandedHeightNeeded={setIslandExtraExpanded}
+              onInputActiveChange={setIslandInputActive}
             />
           ) : stageMode === "peek" && expandedVisually ? (
             <IslandPeekCard

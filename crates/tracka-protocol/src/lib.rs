@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DEFAULT_PORT_START: u16 = 43115;
 pub const DEFAULT_PORT_END: u16 = 43125;
 pub const INGEST_EVENTS_PATH: &str = "/v1/events";
+pub const APPROVAL_GATE_PATH: &str = "/v1/approval-gate";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const DATA_DIR_ENV: &str = "TRACKA_DATA_DIR";
 
@@ -310,6 +311,14 @@ pub struct HostWindowRef {
     pub host_app: Option<String>,
     pub workspace_matcher: Option<String>,
     pub deep_link_uri: Option<String>,
+    #[serde(default)]
+    pub session_title_hint: Option<String>,
+    #[serde(default)]
+    pub workspace_ancestors: Vec<String>,
+    #[serde(default)]
+    pub last_window_hwnd: Option<usize>,
+    #[serde(default)]
+    pub terminal_pane_id: Option<String>,
 }
 
 /// 3-second context recovery snapshot persisted per session.
@@ -529,6 +538,173 @@ pub struct LlmTestResult {
     pub latency_ms: u64,
     pub message: String,
     pub model: Option<String>,
+}
+
+/// Session reference participating in a cross-session file collision (v0.4 M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCollisionSessionRef {
+    pub session_id: String,
+    pub title: String,
+    pub agent: AgentKind,
+    pub status: SessionStatus,
+    pub updated_at_ms: i64,
+}
+
+/// Multi-agent / multi-session file modification collision warning (v0.4 M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCollision {
+    pub rel_path: String,
+    pub sessions: Vec<FileCollisionSessionRef>,
+}
+
+/// Per-agent session breakdown inside a workspace situation brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAgentCount {
+    pub agent: AgentKind,
+    pub active: u32,
+    pub waiting: u32,
+    pub completed: u32,
+    pub total: u32,
+}
+
+/// Actionable blocker / decision item bubbled up to the workspace situation card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDecisionItem {
+    pub session_id: String,
+    pub title: String,
+    pub agent: AgentKind,
+    pub status: SessionStatus,
+    #[serde(default)]
+    pub risk_level: Option<CommandRiskLevel>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub status_changed_at_ms: i64,
+}
+
+/// Structured cross-session synthesis cached in SQLite by composite `source_hash` (v0.4 M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSessionSynthesis {
+    pub synthesis_id: String,
+    pub scope_kind: String,
+    pub scope_key: String,
+    pub title: String,
+    pub session_ids: Vec<String>,
+    pub source_hash: String,
+    pub overview: String,
+    pub completed_items: Vec<String>,
+    pub open_risks: Vec<String>,
+    pub next_steps: Vec<String>,
+    #[serde(default)]
+    pub file_collisions: Vec<FileCollision>,
+    pub provider_label: String,
+    pub generated_at_ms: i64,
+}
+
+/// Zero-token live workspace situation snapshot aggregated across all agents (v0.4 M1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceBriefSnapshot {
+    pub workspace_key: String,
+    pub project_name: String,
+    pub workspace_path: Option<String>,
+    pub environment: EnvContext,
+    pub branches: Vec<String>,
+    pub agent_counts: Vec<WorkspaceAgentCount>,
+    pub active_count: u32,
+    pub waiting_count: u32,
+    pub completed_count: u32,
+    pub total_sessions: u32,
+    pub merged_files_count: u32,
+    pub git_dirty_files: u32,
+    pub git_insertions: u64,
+    pub git_deletions: u64,
+    pub file_collisions: Vec<FileCollision>,
+    pub decision_queue: Vec<WorkspaceDecisionItem>,
+    pub session_ids: Vec<String>,
+    pub cached_synthesis: Option<CrossSessionSynthesis>,
+}
+
+/// Delivery route selected by TrackA's Quick Reply Smart Delivery Router (v0.4 M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickReplyRoute {
+    HeadlessResume,
+    FocusAndStage,
+    HighRiskJumpOnly,
+}
+
+impl QuickReplyRoute {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HeadlessResume => "headless_resume",
+            Self::FocusAndStage => "focus_and_stage",
+            Self::HighRiskJumpOnly => "high_risk_jump_only",
+        }
+    }
+}
+
+/// Inspectable quick-reply routing capabilities for a specific session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickReplyCapability {
+    pub session_id: String,
+    pub default_route: QuickReplyRoute,
+    pub supports_headless_resume: bool,
+    pub live_tui_attached: bool,
+    pub is_headless_running: bool,
+    pub reason_hint: String,
+}
+
+/// Result returned to the HUD after dispatching a quick reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickReplyOutcome {
+    pub ok: bool,
+    pub route_used: QuickReplyRoute,
+    pub copied_to_clipboard: bool,
+    pub focused_window: bool,
+    pub auto_pasted: bool,
+    pub headless_started: bool,
+    pub message: String,
+}
+
+/// Real-time status update emitted while a background `--resume` quick reply executes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickReplyStatusEvent {
+    pub session_id: String,
+    pub state: String,
+    pub route: QuickReplyRoute,
+    pub message: String,
+}
+
+/// Decision returned by `POST /v1/approval-gate` back to `tracka-hook` (v0.4 M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGateDecision {
+    Allow,
+    Deny,
+    Fallback,
+}
+
+/// Wire response payload for `POST /v1/approval-gate`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalGateResponse {
+    pub decision: ApprovalGateDecision,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Active remote-approvable pending tool permission request exposed to the HUD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalView {
+    pub approval_id: String,
+    pub session_id: String,
+    pub project_name: String,
+    #[serde(default)]
+    pub session_title: Option<String>,
+    pub agent: AgentKind,
+    pub tool_name: String,
+    pub command_summary: String,
+    pub risk_level: CommandRiskLevel,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 /// Local daemon discovery metadata persisted at `~/.tracka/runtime.json`.

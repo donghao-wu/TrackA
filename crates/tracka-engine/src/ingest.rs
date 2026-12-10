@@ -12,16 +12,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracka_protocol::{
     now_epoch_ms, read_runtime_from, runtime_file_path_in, tracka_data_dir,
-    write_runtime_atomic_in, RawHookEnvelope, RuntimeDiscovery, DEFAULT_PORT_END,
-    DEFAULT_PORT_START, HEALTH_PATH, INGEST_EVENTS_PATH,
+    write_runtime_atomic_in, ApprovalGateDecision, ApprovalGateResponse, RawHookEnvelope,
+    RuntimeDiscovery, APPROVAL_GATE_PATH, DEFAULT_PORT_END, DEFAULT_PORT_START, HEALTH_PATH,
+    INGEST_EVENTS_PATH,
 };
 
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_CONCURRENT_APPROVAL_GATES: usize = 8;
 const MAX_CONN_DURATION_MS: u64 = 250;
 
 pub type EventSubscriber = Arc<dyn Fn(&RawHookEnvelope) + Send + Sync + 'static>;
+pub type ApprovalGateHandler =
+    Arc<dyn Fn(&RawHookEnvelope) -> ApprovalGateResponse + Send + Sync + 'static>;
 
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
@@ -59,10 +63,12 @@ struct SharedState {
     ring_capacity: usize,
     recent_events: Mutex<VecDeque<RawHookEnvelope>>,
     subscribers: Mutex<Vec<EventSubscriber>>,
+    approval_gate_handler: Mutex<Option<ApprovalGateHandler>>,
     events_accepted: AtomicU64,
     auth_failures: AtomicU64,
     malformed_requests: AtomicU64,
     active_conns: AtomicUsize,
+    active_gate_conns: AtomicUsize,
     shutdown: AtomicBool,
 }
 
@@ -94,10 +100,12 @@ impl IngestServer {
             ring_capacity: config.ring_capacity.max(16),
             recent_events: Mutex::new(VecDeque::with_capacity(config.ring_capacity.max(16))),
             subscribers: Mutex::new(Vec::new()),
+            approval_gate_handler: Mutex::new(None),
             events_accepted: AtomicU64::new(0),
             auth_failures: AtomicU64::new(0),
             malformed_requests: AtomicU64::new(0),
             active_conns: AtomicUsize::new(0),
+            active_gate_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
 
@@ -147,6 +155,12 @@ impl IngestServer {
     pub fn subscribe(&self, callback: EventSubscriber) {
         if let Ok(mut subs) = self.shared.subscribers.lock() {
             subs.push(callback);
+        }
+    }
+
+    pub fn set_approval_gate_handler(&self, handler: ApprovalGateHandler) {
+        if let Ok(mut slot) = self.shared.approval_gate_handler.lock() {
+            *slot = Some(handler);
         }
     }
 
@@ -281,10 +295,13 @@ fn run_accept_loop(
             let spawned = thread::Builder::new()
                 .name("tracka-ingest-conn".to_string())
                 .spawn(move || {
+                    let mut conn_slot_held = true;
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        handle_connection(stream, &st, &tx_c);
+                        handle_connection(stream, &st, &tx_c, &mut conn_slot_held);
                     }));
-                    st.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    if conn_slot_held {
+                        st.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    }
                 });
             if spawned.is_err() {
                 state.active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -297,6 +314,7 @@ fn handle_connection(
     mut stream: TcpStream,
     state: &Arc<SharedState>,
     tx: &Sender<RawHookEnvelope>,
+    conn_slot_held: &mut bool,
 ) {
     let deadline = Instant::now() + Duration::from_millis(MAX_CONN_DURATION_MS);
     let _ = stream.set_nodelay(true);
@@ -387,7 +405,8 @@ fn handle_connection(
         return;
     }
 
-    if method != "POST" || path != INGEST_EVENTS_PATH {
+    let is_approval_gate = method == "POST" && path == APPROVAL_GATE_PATH;
+    if !(method == "POST" && path == INGEST_EVENTS_PATH) && !is_approval_gate {
         let _ = write_http_response(&mut stream, "404 Not Found", b"{\"ok\":false}");
         return;
     }
@@ -432,12 +451,61 @@ fn handle_connection(
     let body_slice = &buf[body_start..body_start + content_len];
     match serde_json::from_slice::<RawHookEnvelope>(body_slice) {
         Ok(envelope) => {
-            // Reply immediately and hand off to async worker thread so accept() never blocks!
-            let _ = write_http_response(&mut stream, "202 Accepted", b"{\"ok\":true}");
-            drop(stream);
+            if is_approval_gate {
+                // Immediately release normal `/v1/events` slot and switch to isolated approval-gate pool
+                // so up to 8 concurrent long-polled approvals can NEVER starve regular hook ingestion!
+                if *conn_slot_held {
+                    state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    *conn_slot_held = false;
+                }
+                let prev_gate = state.active_gate_conns.fetch_add(1, Ordering::AcqRel);
+                if prev_gate >= MAX_CONCURRENT_APPROVAL_GATES {
+                    state.active_gate_conns.fetch_sub(1, Ordering::AcqRel);
+                    let fb = serde_json::to_vec(&ApprovalGateResponse {
+                        decision: ApprovalGateDecision::Fallback,
+                        message: None,
+                    })
+                    .unwrap_or_else(|_| b"{\"decision\":\"fallback\"}".to_vec());
+                    let _ = write_http_response(&mut stream, "200 OK", &fb);
+                    return;
+                }
 
-            state.events_accepted.fetch_add(1, Ordering::Relaxed);
-            let _ = tx.send(envelope);
+                struct GateSlotGuard<'a>(&'a AtomicUsize);
+                impl Drop for GateSlotGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _gate_guard = GateSlotGuard(&state.active_gate_conns);
+
+                // Always emit the event into the FSM first so the HUD shows `WaitingApproval` immediately
+                state.events_accepted.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(envelope.clone());
+
+                let handler_opt = state
+                    .approval_gate_handler
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let resp = match handler_opt {
+                    Some(handler) => handler(&envelope),
+                    None => ApprovalGateResponse {
+                        decision: ApprovalGateDecision::Fallback,
+                        message: None,
+                    },
+                };
+                let body = serde_json::to_vec(&resp)
+                    .unwrap_or_else(|_| b"{\"decision\":\"fallback\"}".to_vec());
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                let _ = write_http_response(&mut stream, "200 OK", &body);
+            } else {
+                // Reply immediately and hand off to async worker thread so accept() never blocks!
+                let _ = write_http_response(&mut stream, "202 Accepted", b"{\"ok\":true}");
+                drop(stream);
+
+                state.events_accepted.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(envelope);
+            }
         }
         Err(_) => {
             state.malformed_requests.fetch_add(1, Ordering::Relaxed);

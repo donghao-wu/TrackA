@@ -21,9 +21,9 @@ use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{
-    AppSettings, CommunityPresetStatus, DetectReport, EngineConfig, HookBackupRecord,
-    IngestStatsSnapshot, InstantJumpDecision, PingPongJumpTracker, StatusTransitionEvent,
-    TrackaEngine,
+    build_enriched_focus_target, AppSettings, CommunityPresetStatus, DetectReport, EngineConfig,
+    HookBackupRecord, IngestStatsSnapshot, InstantJumpDecision, PingPongJumpTracker,
+    StatusTransitionEvent, TrackaEngine,
 };
 use tracka_platform::{
     create_platform_bridge, foreground_matches_session_ex, DockSide, FocusOutcome, ForegroundInfo,
@@ -31,10 +31,12 @@ use tracka_platform::{
 };
 use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
-    write_launcher_config_in, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot,
-    EnvContext, GitDiffSnapshot, GoalSource, HostWindowRef, LauncherConfig, LlmKeyStatus,
-    LlmTestResult, MemoryAnchor, RawHookEnvelope, SessionFlags, SessionRecord, SessionStatus,
-    SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
+    write_launcher_config_in, AgentKind, ApprovalConfidence, ApprovalGateDecision,
+    CommandRiskLevel, ContextSnapshot, CrossSessionSynthesis, EnvContext, GitDiffSnapshot,
+    GoalSource, HostWindowRef, LauncherConfig, LlmKeyStatus, LlmTestResult, MemoryAnchor,
+    PendingApprovalView, QuickReplyCapability, QuickReplyOutcome, QuickReplyStatusEvent,
+    RawHookEnvelope, SessionFlags, SessionRecord, SessionStatus, SessionSummaryCounts,
+    StaleNagEvent, UsageReportPayload, WorkspaceBriefSnapshot,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -567,9 +569,10 @@ fn execute_instant_jump(app: &AppHandle, state: &AppState) -> InstantJumpResult 
                     let _ = app.emit("drawer:visibility_changed", false);
                 }
             }
+            let enriched = build_enriched_focus_target(&target);
             let outcome = state
                 .platform
-                .focus_session_window(&target.host_window)
+                .focus_session_window(&enriched)
                 .unwrap_or(FocusOutcome::NotFound);
             let _ = state.engine.mark_read(&target.session_id);
             InstantJumpResult {
@@ -909,7 +912,7 @@ fn cmd_set_hotkey_recording(app: AppHandle, state: State<'_, AppState>, recordin
 }
 
 #[tauri::command]
-fn cmd_jump_to_session(
+async fn cmd_jump_to_session(
     app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
@@ -918,18 +921,160 @@ fn cmd_jump_to_session(
         .engine
         .get_session(&session_id)
         .ok_or_else(|| "Session not found".to_string())?;
-    let outcome = state
-        .platform
-        .focus_session_window(&session.host_window)
-        .map_err(|e| e.to_string())?;
-    let _ = state.engine.mark_read(&session_id);
+    // Hide unpinned drawer BEFORE focusing target window so Windows DWM does not bounce
+    // foreground focus back to an unrelated window when closing an always-on-top drawer!
     if !state.drawer_pinned.load(Ordering::Relaxed) {
         if let Some(drawer) = app.get_webview_window("drawer") {
             let _ = drawer.hide();
             let _ = app.emit("drawer:visibility_changed", false);
         }
     }
+    let enriched = build_enriched_focus_target(&session);
+    let platform = Arc::clone(&state.platform);
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        platform
+            .focus_session_window(&enriched)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("窗口聚焦任务异常: {}", e))??;
+    let _ = state.engine.mark_read(&session_id);
     Ok(outcome)
+}
+
+#[tauri::command]
+async fn cmd_get_workspace_briefs(
+    state: State<'_, AppState>,
+) -> Result<Vec<WorkspaceBriefSnapshot>, String> {
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.get_workspace_briefs())
+        .await
+        .map_err(|e| format!("工作区态势计算异常: {}", e))
+}
+
+#[tauri::command]
+async fn cmd_synthesize_sessions(
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+    scope_kind: String,
+    scope_key: String,
+    use_llm: Option<bool>,
+    force_refresh: Option<bool>,
+) -> Result<CrossSessionSynthesis, String> {
+    let engine = Arc::clone(&state.engine);
+    let enable_llm = use_llm.unwrap_or(false);
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.synthesize_sessions(&session_ids, &scope_kind, &scope_key, enable_llm, force)
+    })
+    .await
+    .map_err(|e| format!("跨会话综合任务异常: {}", e))?
+}
+
+#[tauri::command]
+async fn cmd_export_multi_session_handoff(
+    state: State<'_, AppState>,
+    session_ids: Vec<String>,
+    use_llm: Option<bool>,
+) -> Result<String, String> {
+    let engine = Arc::clone(&state.engine);
+    let platform = Arc::clone(&state.platform);
+    let enable_llm = use_llm.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let md = engine.export_multi_session_handoff(&session_ids, enable_llm)?;
+        let _ = platform.copy_text_to_clipboard(&md);
+        Ok(md)
+    })
+    .await
+    .map_err(|e| format!("合并接力导出异常: {}", e))?
+}
+
+#[tauri::command]
+fn cmd_list_recent_syntheses(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Vec<CrossSessionSynthesis> {
+    state.engine.list_recent_syntheses(limit.unwrap_or(10))
+}
+
+#[tauri::command]
+fn cmd_get_quick_reply_capabilities(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<QuickReplyCapability, String> {
+    state.engine.get_quick_reply_capabilities(&session_id)
+}
+
+#[tauri::command]
+async fn cmd_send_quick_reply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    text: String,
+    route_override: Option<String>,
+) -> Result<QuickReplyOutcome, String> {
+    let cap = state.engine.get_quick_reply_capabilities(&session_id)?;
+    let will_focus_window = match route_override
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("headless_resume") => false,
+        Some("focus_and_stage") => true,
+        _ => cap.default_route != tracka_protocol::QuickReplyRoute::HeadlessResume,
+    };
+    if will_focus_window && !state.drawer_pinned.load(Ordering::Relaxed) {
+        if let Some(drawer) = app.get_webview_window("drawer") {
+            let _ = drawer.hide();
+            let _ = app.emit("drawer:visibility_changed", false);
+        }
+    }
+
+    let engine = Arc::clone(&state.engine);
+    let platform = Arc::clone(&state.platform);
+    let emit_app = app.clone();
+    let status_cb = Arc::new(move |ev: &QuickReplyStatusEvent| {
+        let _ = emit_app.emit("quick_reply:status", ev);
+    });
+
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.dispatch_quick_reply(
+            &session_id,
+            &text,
+            route_override.as_deref(),
+            platform.as_ref(),
+            Some(status_cb),
+        )
+    })
+    .await
+    .map_err(|e| format!("快捷回复派发异常: {}", e))?
+}
+
+#[tauri::command]
+fn cmd_cancel_quick_reply(state: State<'_, AppState>, session_id: String) -> bool {
+    state.engine.cancel_quick_reply(&session_id)
+}
+
+#[tauri::command]
+fn cmd_list_pending_approvals(state: State<'_, AppState>) -> Vec<PendingApprovalView> {
+    state.engine.list_pending_approvals()
+}
+
+#[tauri::command]
+fn cmd_resolve_pending_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: String,
+    reason: Option<String>,
+) -> bool {
+    let parsed = match decision.trim().to_ascii_lowercase().as_str() {
+        "allow" => ApprovalGateDecision::Allow,
+        "deny" => ApprovalGateDecision::Deny,
+        _ => ApprovalGateDecision::Fallback,
+    };
+    state
+        .engine
+        .resolve_pending_approval(&approval_id, parsed, reason)
 }
 
 #[tauri::command]
@@ -3505,6 +3650,12 @@ pub fn run() {
                 }
             }));
 
+            // Remote Approval Gate updates -> broadcast live pending approvals to Pill & Drawer
+            let appr_handle = handle.clone();
+            engine.on_approvals_changed(Arc::new(move |pending: &[PendingApprovalView]| {
+                let _ = appr_handle.emit("approvals:updated", pending);
+            }));
+
             // Win32/macOS Foreground Hook:
             // (1) Optional fullscreen auto-hide/restore for pill
             // (2) Single-thread Condvar 3-second dwell Auto-Acknowledge (0 thread churn on rapid Alt+Tab!)
@@ -3587,6 +3738,22 @@ pub fn run() {
                     if let Ok(mut ext_guard) = fg_last_ext.lock() {
                         *ext_guard = Some(fg.clone());
                     }
+                    // Bind exact OS window handle (`HWND`) to matching active sessions so Jump-to-Session
+                    // deterministically returns to the exact IDE/terminal window even across multi-window setups!
+                    if let Some(eng) = fg_engine.upgrade() {
+                        for s in eng.list_sessions(false) {
+                            let is_wsl = matches!(s.environment, EnvContext::Wsl { .. });
+                            if foreground_matches_session_ex(
+                                &fg,
+                                s.host_window.host_app.as_deref(),
+                                &s.project_name,
+                                s.session_title.as_deref(),
+                                is_wsl,
+                            ) {
+                                let _ = eng.update_session_window_hwnd(&s.session_id, fg.hwnd);
+                            }
+                        }
+                    }
                 }
                 // (1) Optional fullscreen auto-hide (opt-in via `settings.hide_pill_in_fullscreen`,
                 // default false so pill floats non-actively over fullscreen videos without popping taskbar)
@@ -3650,6 +3817,15 @@ pub fn run() {
             cmd_export_daily_digest,
             cmd_set_hotkey_recording,
             cmd_jump_to_session,
+            cmd_get_workspace_briefs,
+            cmd_synthesize_sessions,
+            cmd_export_multi_session_handoff,
+            cmd_list_recent_syntheses,
+            cmd_get_quick_reply_capabilities,
+            cmd_send_quick_reply,
+            cmd_cancel_quick_reply,
+            cmd_list_pending_approvals,
+            cmd_resolve_pending_approval,
             cmd_get_settings,
             cmd_update_settings,
             cmd_get_autostart,

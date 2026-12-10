@@ -19,9 +19,11 @@ import {
   type FocusOutcome,
   type GitDiffSnapshot,
   type MemoryAnchor,
+  type PendingApprovalView,
   type SessionRecord,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { QuickReplyBar } from "./QuickReplyBar";
 import {
   AgentLogo,
   ArchiveIcon,
@@ -162,6 +164,12 @@ export function SessionCard({
   contextCriticalTokens = 160_000,
   llmEnabled = false,
   hideProjectBadge = false,
+  selectable = false,
+  checked = false,
+  onToggleCheck,
+  quickReplyPresets,
+  pendingApproval = null,
+  onResolveApproval,
 }: {
   session: SessionRecord;
   childSessions?: SessionRecord[];
@@ -177,10 +185,23 @@ export function SessionCard({
   contextCriticalTokens?: number;
   llmEnabled?: boolean;
   hideProjectBadge?: boolean;
+  selectable?: boolean;
+  checked?: boolean;
+  onToggleCheck?: (sessionId: string) => void;
+  quickReplyPresets?: string[];
+  pendingApproval?: PendingApprovalView | null;
+  onResolveApproval?: (
+    approvalId: string,
+    decision: "allow" | "deny" | "fallback",
+    reason?: string,
+  ) => void;
 }) {
   const [editingNote, setEditingNote] = useState(false);
   const [noteDraft, setNoteDraft] = useState(session.context.user_note ?? "");
   const [jumpFeedback, setJumpFeedback] = useState<string | null>(null);
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [denyReasonOpen, setDenyReasonOpen] = useState(false);
+  const [denyReason, setDenyReason] = useState("");
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [compressingHandoff, setCompressingHandoff] = useState(false);
   const [refreshingAnchor, setRefreshingAnchor] = useState(false);
@@ -375,6 +396,12 @@ export function SessionCard({
       if (outcome === "not_found") {
         setJumpFeedback("未找到原窗口，请手动切回对应终端或 IDE");
         setTimeout(() => setJumpFeedback(null), 3000);
+      } else if (
+        outcome === "focused_exact_window" ||
+        outcome === "focused_fallback_process_window"
+      ) {
+        setJumpFeedback(`已切到 ${session.project_name} 窗口 · 目标会话：${displayTitle}`);
+        setTimeout(() => setJumpFeedback(null), 3200);
       }
     } catch {
       setJumpFeedback("切窗失败");
@@ -515,6 +542,10 @@ export function SessionCard({
         aria-expanded={effectiveOpen}
         onClick={(e) => {
           if ((e.target as HTMLElement).closest("button, a, input")) return;
+          if ((selectable || e.shiftKey) && onToggleCheck) {
+            onToggleCheck(session.session_id);
+            return;
+          }
           toggleOpen();
         }}
         onKeyDown={(e) => {
@@ -528,6 +559,24 @@ export function SessionCard({
       >
         <div className="flex items-center justify-between gap-2">
           <div className="text-hud-sm flex min-w-0 items-center gap-1.5">
+            {selectable && onToggleCheck && (
+              <button
+                type="button"
+                aria-label={checked ? "取消选择会话" : "选择会话参与跨会话综合"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCheck(session.session_id);
+                }}
+                className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded transition-colors"
+                style={{
+                  background: checked ? "var(--accent)" : "var(--well)",
+                  border: `1px solid ${checked ? "var(--accent)" : "var(--rim)"}`,
+                  color: "var(--accent-fg)",
+                }}
+              >
+                {checked && <CheckIcon size={10} />}
+              </button>
+            )}
             <span className={`led-dot ${meta.ledClass}`} />
             <span
               className="text-hud-xs shrink-0 font-medium"
@@ -669,8 +718,25 @@ export function SessionCard({
                 </span>
               </HudTooltip>
             )}
-            {/* Hover-revealed secondary quick actions (PRD v0.3 §8.3) */}
+            {/* Hover-revealed secondary quick actions (PRD v0.3 §8.3 + v0.4 Quick Reply) */}
             <div className="hidden translate-x-1 items-center gap-0.5 opacity-0 transition-all duration-150 group-hover/row:flex group-hover/row:translate-x-0 group-hover/row:opacity-100 group-focus-within/row:flex group-focus-within/row:translate-x-0 group-focus-within/row:opacity-100">
+              <HudTooltip content="快捷回复" placement="top">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReplyOpen((v) => !v);
+                  }}
+                  className="hud-btn text-hud-2xs h-6 cursor-pointer rounded px-1.5 font-medium"
+                  style={{
+                    color: replyOpen ? "var(--accent)" : "var(--ink-2)",
+                    background: replyOpen ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${replyOpen ? "var(--accent-border)" : "var(--hairline)"}`,
+                  }}
+                >
+                  回复
+                </button>
+              </HudTooltip>
               <HudTooltip content="复制上下文摘要" placement="top">
                 <button
                   type="button"
@@ -731,6 +797,137 @@ export function SessionCard({
         >
           {summaryLine}
         </p>
+
+        {/* Inline Remote Approval Gate (Claude Code Low/Medium risk only, opt-in) */}
+        {pendingApproval && pendingApproval.risk_level !== "high" && onResolveApproval && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-2 space-y-1.5 rounded-md p-2"
+            style={{
+              background: "var(--st-wait-soft)",
+              border: "1px solid var(--st-wait-border)",
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="font-mono-tabular text-hud-xs truncate font-medium"
+                style={{ color: "var(--ink)" }}
+              >
+                {pendingApproval.command_summary}
+              </span>
+              <span
+                className="font-mono-tabular text-hud-2xs shrink-0"
+                style={{ color: "var(--st-wait)" }}
+              >
+                {Math.max(0, Math.ceil((pendingApproval.expires_at_ms - nowMs) / 1000))}s
+              </span>
+            </div>
+            {denyReasonOpen && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  value={denyReason}
+                  onChange={(e) => setDenyReason(e.target.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      onResolveApproval(
+                        pendingApproval.approval_id,
+                        "deny",
+                        denyReason.trim() || undefined,
+                      );
+                      setDenyReason("");
+                      setDenyReasonOpen(false);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      setDenyReasonOpen(false);
+                    }
+                  }}
+                  placeholder="可选：填写拒绝纠偏理由，回车拒绝..."
+                  className="text-hud-xs h-7 min-w-0 flex-1 rounded px-2 outline-none"
+                  style={{
+                    background: "var(--surface)",
+                    border: "1px solid var(--st-error-border)",
+                    color: "var(--ink)",
+                  }}
+                />
+              </div>
+            )}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  onResolveApproval(pendingApproval.approval_id, "allow")
+                }
+                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 font-medium"
+                style={{
+                  background: "var(--st-done-soft)",
+                  border: "1px solid var(--st-done-border)",
+                  color: "var(--st-done)",
+                }}
+              >
+                批准
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!denyReasonOpen) {
+                    setDenyReasonOpen(true);
+                  } else {
+                    onResolveApproval(
+                      pendingApproval.approval_id,
+                      "deny",
+                      denyReason.trim() || undefined,
+                    );
+                    setDenyReason("");
+                    setDenyReasonOpen(false);
+                  }
+                }}
+                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 font-medium"
+                style={{
+                  background: "var(--st-error-soft)",
+                  border: "1px solid var(--st-error-border)",
+                  color: "var(--st-error)",
+                }}
+              >
+                {denyReasonOpen ? "确认拒绝" : "拒绝"}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  onResolveApproval(pendingApproval.approval_id, "fallback");
+                  void handleJump(e);
+                }}
+                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2"
+                style={{
+                  background: "var(--surface)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-2)",
+                }}
+              >
+                前往终端
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline Quick Reply Bar (toggled from collapsed row or expanded actions) */}
+        {replyOpen && (
+          <QuickReplyBar
+            sessionId={session.session_id}
+            presets={quickReplyPresets}
+            autoFocus
+            onClose={() => setReplyOpen(false)}
+          />
+        )}
+
+        {!effectiveOpen && jumpFeedback && (
+          <p className="text-hud-2xs mt-1 truncate" style={{ color: "var(--st-wait)" }}>
+            {jumpFeedback}
+          </p>
+        )}
       </div>
 
       {/* Click-to-Expand 60fps Grid Accordion Detail Well (3-Second Full Context Recovery) */}
@@ -1446,19 +1643,33 @@ export function SessionCard({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={(e) => void handleJump(e)}
-              className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 font-medium hover:opacity-95"
-              style={{
-                background: "var(--accent-soft)",
-                border: "1px solid var(--accent-border)",
-                color: "var(--accent)",
-              }}
-            >
-              <span>跳回窗口</span>
-              <JumpIcon size={12} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setReplyOpen((v) => !v)}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium"
+                style={{
+                  background: replyOpen ? "var(--accent-soft)" : "var(--shell-solid)",
+                  border: `1px solid ${replyOpen ? "var(--accent-border)" : "var(--hairline)"}`,
+                  color: replyOpen ? "var(--accent)" : "var(--ink-2)",
+                }}
+              >
+                <span>快捷回复</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => void handleJump(e)}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md px-3 font-medium hover:opacity-95"
+                style={{
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--accent-border)",
+                  color: "var(--accent)",
+                }}
+              >
+                <span>跳回会话</span>
+                <JumpIcon size={12} />
+              </button>
+            </div>
           </div>
         </div>
             </div>

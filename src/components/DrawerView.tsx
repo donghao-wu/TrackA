@@ -8,14 +8,18 @@ import {
   isActionableSession,
   isRunningSession,
   type AppSettings,
+  type CrossSessionSynthesis,
   type FocusOutcome,
   type IngestStatsSnapshot,
+  type PendingApprovalView,
   type SessionRecord,
   type SessionSummaryCounts,
   type UsageReportPayload,
   type UsageTotals,
+  type WorkspaceBriefSnapshot,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { CrossSessionSynthesisPanel } from "./CrossSessionSynthesisPanel";
 import {
   createNativeHoverController,
   type NativeHoverPayload,
@@ -36,6 +40,7 @@ import {
   ResizeGripIcon,
   RestoreIcon,
   SearchIcon,
+  SparklesIcon,
   TrackaRadarIcon,
 } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
@@ -153,6 +158,13 @@ export function DrawerView({
   const [todayUsage, setTodayUsage] = useState<UsageTotals | null>(null);
   const [pulsedSessionId, setPulsedSessionId] = useState<string | null>(null);
   const [historyExternalProject, setHistoryExternalProject] = useState<string | null>(null);
+  const [workspaceBriefsList, setWorkspaceBriefsList] = useState<WorkspaceBriefSnapshot[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalView[]>([]);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedMultiIds, setSelectedMultiIds] = useState<Set<string>>(() => new Set());
+  const [activeSynthesis, setActiveSynthesis] = useState<CrossSessionSynthesis | null>(null);
+  const [synthesisLoading, setSynthesisLoading] = useState(false);
+  const [recentSyntheses, setRecentSyntheses] = useState<CrossSessionSynthesis[]>([]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -206,6 +218,21 @@ export function DrawerView({
     const unlistenFs = listen<boolean>("drawer:fullscreen_changed", (event) => {
       setIsFullscreen(Boolean(event.payload));
     });
+    void invoke<PendingApprovalView[]>("cmd_list_pending_approvals")
+      .then((list) => {
+        if (Array.isArray(list)) setPendingApprovals(list);
+      })
+      .catch(() => {});
+    const unlistenApprovals = listen<PendingApprovalView[]>("approvals:updated", (event) => {
+      if (Array.isArray(event.payload)) {
+        setPendingApprovals(event.payload);
+      }
+    });
+    void invoke<CrossSessionSynthesis[]>("cmd_list_recent_syntheses", { limit: 10 })
+      .then((list) => {
+        if (Array.isArray(list)) setRecentSyntheses(list);
+      })
+      .catch(() => {});
     const unlistenTab = listen<string>("drawer:switch_tab", (event) => {
       if (
         event.payload === "settings" ||
@@ -271,11 +298,145 @@ export function DrawerView({
     return () => {
       void unlistenPill.then((u) => u());
       void unlistenFs.then((u) => u());
+      void unlistenApprovals.then((u) => u());
       void unlistenTab.then((u) => u());
       void unlistenShown.then((u) => u());
       void unlistenFocusSession.then((u) => u());
     };
   }, []);
+
+  // Keep zero-token Workspace Situation Cards & File Collision Radar fresh as sessions evolve
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void invoke<WorkspaceBriefSnapshot[]>("cmd_get_workspace_briefs")
+        .then((briefs) => {
+          if (Array.isArray(briefs)) setWorkspaceBriefsList(briefs);
+        })
+        .catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [sessionsRev, tab]);
+
+  const workspaceBriefsMap = useMemo(() => {
+    const m = new Map<string, WorkspaceBriefSnapshot>();
+    for (const b of workspaceBriefsList) {
+      m.set(b.workspace_key, b);
+    }
+    return m;
+  }, [workspaceBriefsList]);
+
+  const approvalsBySession = useMemo(() => {
+    const m = new Map<string, PendingApprovalView>();
+    for (const a of pendingApprovals) {
+      m.set(a.session_id, a);
+    }
+    return m;
+  }, [pendingApprovals]);
+
+  const totalCollisionFiles = useMemo(
+    () =>
+      workspaceBriefsList.reduce(
+        (acc, b) => acc + (b.file_collisions?.length ?? 0),
+        0,
+      ),
+    [workspaceBriefsList],
+  );
+
+  const handleResolveApproval = (
+    approvalId: string,
+    decision: "allow" | "deny" | "fallback",
+    reason?: string,
+  ) => {
+    void invoke("cmd_resolve_pending_approval", {
+      approvalId,
+      decision,
+      reason: reason ?? null,
+    }).catch(() => {});
+  };
+
+  const handleToggleMultiCheck = (sessionId: string) => {
+    if (!multiSelectMode) setMultiSelectMode(true);
+    setSelectedMultiIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) {
+        next.delete(sessionId);
+      } else {
+        next.add(sessionId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleGroupCheck = (sessionIds: string[]) => {
+    if (!multiSelectMode) setMultiSelectMode(true);
+    setSelectedMultiIds((prev) => {
+      const next = new Set(prev);
+      const allChecked =
+        sessionIds.length > 0 && sessionIds.every((id) => next.has(id));
+      for (const id of sessionIds) {
+        if (allChecked) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const runSynthesis = async (
+    sessionIds: string[],
+    scopeKind: "workspace" | "selection",
+    scopeKey: string,
+    useLlm: boolean,
+    forceRefresh = false,
+  ) => {
+    if (sessionIds.length === 0 || synthesisLoading) return;
+    setSynthesisLoading(true);
+    try {
+      const res = await invoke<CrossSessionSynthesis>("cmd_synthesize_sessions", {
+        sessionIds,
+        scopeKind,
+        scopeKey,
+        useLlm,
+        forceRefresh,
+      });
+      setActiveSynthesis(res);
+      void invoke<CrossSessionSynthesis[]>("cmd_list_recent_syntheses", { limit: 10 })
+        .then((list) => {
+          if (Array.isArray(list)) setRecentSyntheses(list);
+        })
+        .catch(() => {});
+    } catch (err) {
+      flashKbdNotice(`跨会话综合失败: ${String(err)}`);
+    } finally {
+      setSynthesisLoading(false);
+    }
+  };
+
+  const handleCopyMultiHandoff = async (sessionIds: string[], useLlm: boolean) => {
+    if (sessionIds.length === 0) return;
+    try {
+      await invoke<string>("cmd_export_multi_session_handoff", {
+        sessionIds,
+        useLlm,
+      });
+      flashKbdNotice(
+        useLlm
+          ? `已复制 ${sessionIds.length} 会话 AI 压缩合并接力 Prompt`
+          : `已复制 ${sessionIds.length} 会话合并接力 Prompt`,
+      );
+    } catch (err) {
+      flashKbdNotice(`合并接力失败: ${String(err)}`);
+    }
+  };
+
+  const handleJumpById = (sessionId: string) => {
+    void invoke<FocusOutcome>("cmd_jump_to_session", { sessionId })
+      .then((outcome) => {
+        if (outcome === "not_found") {
+          flashKbdNotice("未找到目标窗口，请手动切回对应 IDE 或终端");
+        }
+      })
+      .catch(() => flashKbdNotice("切窗失败"));
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -414,6 +575,17 @@ export function DrawerView({
       if (e.key === "Escape") {
         if (isInputFocused) {
           (e.target as HTMLElement).blur();
+          return;
+        }
+        if (activeSynthesis) {
+          e.preventDefault();
+          setActiveSynthesis(null);
+          return;
+        }
+        if (multiSelectMode || selectedMultiIds.size > 0) {
+          e.preventDefault();
+          setMultiSelectMode(false);
+          setSelectedMultiIds(new Set());
           return;
         }
         if (isFullscreen) {
@@ -618,6 +790,9 @@ export function DrawerView({
     effectiveSelectedId,
     keyboardNavActive,
     isFullscreen,
+    activeSynthesis,
+    multiSelectMode,
+    selectedMultiIds,
     settings,
     onSettingsChange,
   ]);
@@ -959,9 +1134,53 @@ export function DrawerView({
                   value={viewMode}
                   onChange={changeViewMode}
                 />
+
+                <HudTooltip
+                  content="多选任意会话合成全景摘要或合并接力 Prompt（也可按住 Shift 点击会话行）"
+                  placement="bottom"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (multiSelectMode) {
+                        setMultiSelectMode(false);
+                        setSelectedMultiIds(new Set());
+                      } else {
+                        setMultiSelectMode(true);
+                      }
+                    }}
+                    className="hud-btn text-hud-xs h-8 shrink-0 cursor-pointer rounded-md px-2.5 font-medium"
+                    style={{
+                      background: multiSelectMode ? "var(--accent-soft)" : "var(--well)",
+                      border: `1px solid ${multiSelectMode ? "var(--accent-border)" : "var(--hairline)"}`,
+                      color: multiSelectMode ? "var(--accent)" : "var(--ink-2)",
+                    }}
+                  >
+                    {multiSelectMode ? "退出多选" : "多选"}
+                  </button>
+                </HudTooltip>
               </div>
 
               <div className="text-hud-xs flex flex-wrap items-center gap-1.5">
+                {totalCollisionFiles > 0 && (
+                  <HudTooltip
+                    content="有工作区存在多 Agent 同时修改相同文件，点击切换仓库视图查看碰撞雷达"
+                    placement="bottom"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => changeViewMode("grouped")}
+                      className="hud-chip inline-flex h-6.5 cursor-pointer items-center gap-1 rounded px-2 font-medium"
+                      style={{
+                        background: "var(--st-wait-soft)",
+                        border: "1px solid var(--st-wait-border)",
+                        color: "var(--st-wait)",
+                      }}
+                    >
+                      <span>碰撞 · {totalCollisionFiles}</span>
+                    </button>
+                  </HudTooltip>
+                )}
                 {(
                   [
                     ["all", "全部", rootSessions.length, null],
@@ -1001,6 +1220,33 @@ export function DrawerView({
               </div>
             </div>
 
+            {/* Cross-Session Synthesis Panel (Workspace Situation / Multi-Select Synthesis) */}
+            {activeSynthesis && (
+              <div className="shrink-0">
+                <CrossSessionSynthesisPanel
+                  synthesis={activeSynthesis}
+                  loading={synthesisLoading}
+                  llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                  nowMs={nowMs}
+                  recentList={recentSyntheses}
+                  onSelectRecent={(item) => setActiveSynthesis(item)}
+                  onRefresh={(useLlm, force) =>
+                    void runSynthesis(
+                      activeSynthesis.session_ids,
+                      activeSynthesis.scope_kind === "workspace"
+                        ? "workspace"
+                        : "selection",
+                      activeSynthesis.scope_key,
+                      useLlm,
+                      force,
+                    )
+                  }
+                  onJumpSession={handleJumpById}
+                  onClose={() => setActiveSynthesis(null)}
+                />
+              </div>
+            )}
+
             {/* Session List or Workspace Grouped View */}
             <main className="hud-scroller min-h-0 flex-1">
               {filteredSessions.length === 0 ? (
@@ -1029,6 +1275,7 @@ export function DrawerView({
               ) : viewMode === "grouped" ? (
                 <WorkspaceGroupList
                   sessions={filteredSessions}
+                  workspaceBriefs={workspaceBriefsMap}
                   childrenByParent={currentChildrenByParent}
                   nowMs={nowMs}
                   selectedSessionId={
@@ -1054,6 +1301,17 @@ export function DrawerView({
                     settings.context_critical_tokens || 160_000
                   }
                   llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                  selectable={multiSelectMode}
+                  selectedIds={selectedMultiIds}
+                  onToggleCheck={handleToggleMultiCheck}
+                  onToggleGroupCheck={handleToggleGroupCheck}
+                  onSynthesizeWorkspace={(wsKey, sids, useLlm) =>
+                    void runSynthesis(sids, "workspace", wsKey, useLlm, false)
+                  }
+                  onJumpSession={handleJumpById}
+                  quickReplyPresets={settings.quick_reply_presets}
+                  approvalsBySession={approvalsBySession}
+                  onResolveApproval={handleResolveApproval}
                 />
               ) : (
                 <div className="session-grid">
@@ -1082,6 +1340,12 @@ export function DrawerView({
                         settings.context_critical_tokens || 160_000
                       }
                       llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                      selectable={multiSelectMode}
+                      checked={selectedMultiIds.has(s.session_id)}
+                      onToggleCheck={handleToggleMultiCheck}
+                      quickReplyPresets={settings.quick_reply_presets}
+                      pendingApproval={approvalsBySession.get(s.session_id) ?? null}
+                      onResolveApproval={handleResolveApproval}
                     />
                   ))}
                 </div>
@@ -1089,13 +1353,51 @@ export function DrawerView({
             </main>
           </>
         ) : tab === "history" ? (
-          <main className="min-h-0 flex-1 overflow-hidden">
-            <HistoryTimelineView
-              liveSignal={sessionsRev}
-              llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
-              externalProjectFilter={historyExternalProject}
-              onConsumeExternalProject={() => setHistoryExternalProject(null)}
-            />
+          <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {activeSynthesis && (
+              <div className="shrink-0">
+                <CrossSessionSynthesisPanel
+                  synthesis={activeSynthesis}
+                  loading={synthesisLoading}
+                  llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                  nowMs={nowMs}
+                  recentList={recentSyntheses}
+                  onSelectRecent={(item) => setActiveSynthesis(item)}
+                  onRefresh={(useLlm, force) =>
+                    void runSynthesis(
+                      activeSynthesis.session_ids,
+                      activeSynthesis.scope_kind === "workspace"
+                        ? "workspace"
+                        : "selection",
+                      activeSynthesis.scope_key,
+                      useLlm,
+                      force,
+                    )
+                  }
+                  onJumpSession={handleJumpById}
+                  onClose={() => setActiveSynthesis(null)}
+                />
+              </div>
+            )}
+            <div className="min-h-0 flex-1 overflow-hidden">
+              <HistoryTimelineView
+                liveSignal={sessionsRev}
+                llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+                externalProjectFilter={historyExternalProject}
+                onConsumeExternalProject={() => setHistoryExternalProject(null)}
+                selectable={multiSelectMode}
+                selectedIds={selectedMultiIds}
+                onToggleCheck={handleToggleMultiCheck}
+                onToggleMultiSelect={() => {
+                  if (multiSelectMode) {
+                    setMultiSelectMode(false);
+                    setSelectedMultiIds(new Set());
+                  } else {
+                    setMultiSelectMode(true);
+                  }
+                }}
+              />
+            </div>
           </main>
         ) : tab === "usage" ? (
           <main className="min-h-0 flex-1 overflow-hidden">
@@ -1117,6 +1419,98 @@ export function DrawerView({
               onSettingsChange={onSettingsChange}
             />
           </main>
+        )}
+
+        {/* Multi-Select Cross-Session Synthesis Floating Action Bar */}
+        {selectedMultiIds.size > 0 && (tab === "sessions" || tab === "history") && (
+          <div
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-2"
+            style={{
+              background: "var(--surface)",
+              borderTop: "1px solid var(--accent-border)",
+            }}
+          >
+            <span
+              className="font-mono-tabular text-hud-xs font-medium"
+              style={{ color: "var(--ink)" }}
+            >
+              已选 {selectedMultiIds.size} 个会话
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={synthesisLoading}
+                onClick={() =>
+                  void runSynthesis(
+                    Array.from(selectedMultiIds),
+                    "selection",
+                    "",
+                    false,
+                    false,
+                  )
+                }
+                className="hud-btn text-hud-xs h-7 cursor-pointer rounded px-2.5 font-medium disabled:opacity-50"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink)",
+                }}
+              >
+                {synthesisLoading ? "合成中..." : "全景摘要"}
+              </button>
+              {Boolean(settings.llm_mode && settings.llm_mode !== "off") && (
+                <button
+                  type="button"
+                  disabled={synthesisLoading}
+                  onClick={() =>
+                    void runSynthesis(
+                      Array.from(selectedMultiIds),
+                      "selection",
+                      "",
+                      true,
+                      false,
+                    )
+                  }
+                  className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded px-2.5 font-medium disabled:opacity-50"
+                  style={{
+                    background: "var(--accent-soft)",
+                    border: "1px solid var(--accent-border)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  <SparklesIcon size={11} />
+                  <span>AI 综合</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopyMultiHandoff(Array.from(selectedMultiIds), false)
+                }
+                className="hud-btn text-hud-xs h-7 cursor-pointer rounded px-2.5 font-medium"
+                style={{
+                  background: "var(--accent)",
+                  color: "var(--accent-fg)",
+                }}
+              >
+                合并接力
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedMultiIds(new Set());
+                  setMultiSelectMode(false);
+                }}
+                className="hud-btn text-hud-xs h-7 cursor-pointer rounded px-2"
+                style={{
+                  background: "transparent",
+                  color: "var(--ink-3)",
+                }}
+              >
+                清空
+              </button>
+            </div>
+          </div>
         )}
 
         {/* Terse Technical Telemetry Footer */}

@@ -64,6 +64,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   island_persist_approval: false,
   motion_level: DEFAULT_MOTION_LEVEL,
   sound_cues: false,
+  quick_reply_presets: [
+    "继续推进",
+    "跑测试并修复报错",
+    "先解释方案，暂不修改",
+    "总结改动并准备提交",
+  ],
+  quick_reply_headless_cli: true,
+  quick_reply_auto_paste: false,
+  remote_approval_enabled: false,
 };
 
 export default function App() {

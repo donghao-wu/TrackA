@@ -5,10 +5,12 @@ import {
   getSessionDisplayTitle,
   hasDistinctProjectBadge,
   type IslandTransitionPayload,
+  type PendingApprovalView,
   type SessionRecord,
 } from "../types";
 import { AgentLogo, CheckIcon, CloseIcon, JumpIcon } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
+import { QuickReplyBar } from "./QuickReplyBar";
 
 function statusShortLabel(status: SessionRecord["status"] | null): string {
   switch (status) {
@@ -92,6 +94,15 @@ interface IslandAlertCardProps {
   persistApproval?: boolean;
   paused: boolean;
   progressRatio: number;
+  pendingApproval?: PendingApprovalView | null;
+  quickReplyPresets?: string[];
+  onResolveApproval?: (
+    approvalId: string,
+    decision: "allow" | "deny" | "fallback",
+    reason?: string,
+  ) => void;
+  onExpandedHeightNeeded?: (expanded: boolean) => void;
+  onInputActiveChange?: (active: boolean) => void;
 }
 
 export function IslandAlertCard({
@@ -103,14 +114,38 @@ export function IslandAlertCard({
   persistApproval = false,
   paused,
   progressRatio,
+  pendingApproval = null,
+  quickReplyPresets,
+  onResolveApproval,
+  onExpandedHeightNeeded,
+  onInputActiveChange,
 }: IslandAlertCardProps) {
   const [simNotice, setSimNotice] = useState<string | null>(null);
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [denyReasonOpen, setDenyReasonOpen] = useState(false);
+  const [denyReason, setDenyReason] = useState("");
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const safeIdx = Math.min(Math.max(activeIndex, 0), Math.max(queue.length - 1, 0));
   const item = queue[safeIdx];
 
   useEffect(() => {
     setSimNotice(null);
+    setReplyOpen(false);
+    setDenyReasonOpen(false);
+    setDenyReason("");
   }, [item?.event_id]);
+
+  useEffect(() => {
+    const needExtra = replyOpen || denyReasonOpen;
+    onExpandedHeightNeeded?.(needExtra);
+    onInputActiveChange?.(needExtra);
+  }, [replyOpen, denyReasonOpen, onExpandedHeightNeeded, onInputActiveChange]);
+
+  useEffect(() => {
+    if (!pendingApproval) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pendingApproval]);
 
   if (!item) return null;
 
@@ -206,11 +241,30 @@ export function IslandAlertCard({
     onDismissCurrent();
   };
 
+  const canRemoteApprove =
+    !item.is_simulation &&
+    Boolean(pendingApproval) &&
+    pendingApproval?.session_id === s.session_id &&
+    pendingApproval?.risk_level !== "high" &&
+    Boolean(onResolveApproval);
+  const canQuickReply =
+    !item.is_simulation &&
+    !canRemoteApprove &&
+    !tone.isHighRisk &&
+    (s.status === "WAITING_INPUT" || s.status === "COMPLETED");
+
   const isPersistentAlert =
-    tone.isHighRisk || (persistApproval && s.status === "WAITING_APPROVAL");
+    tone.isHighRisk ||
+    canRemoteApprove ||
+    replyOpen ||
+    denyReasonOpen ||
+    (persistApproval && s.status === "WAITING_APPROVAL");
   const showCountdown = autoDismissSecs > 0 && !isPersistentAlert;
   const displayTitle = getSessionDisplayTitle(s);
   const showProjectChip = hasDistinctProjectBadge(s, displayTitle);
+  const approvalSecsLeft = pendingApproval
+    ? Math.max(0, Math.ceil((pendingApproval.expires_at_ms - nowTick) / 1000))
+    : 0;
 
   return (
     <div
@@ -330,64 +384,208 @@ export function IslandAlertCard({
         </p>
       </div>
 
-      {/* Row 3: Quick Actions + Queue Pager */}
-      <div className="flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            data-pill-no-drag
-            onClick={(e) => {
+      {/* Optional Deny Reason or Inline Quick Reply Composer */}
+      {canRemoteApprove && denyReasonOpen && pendingApproval && (
+        <div
+          data-pill-no-drag
+          onClick={(e) => e.stopPropagation()}
+          className="mb-1.5 flex items-center gap-1.5"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={denyReason}
+            onChange={(e) => setDenyReason(e.target.value)}
+            onKeyDown={(e) => {
               e.stopPropagation();
-              handleJump();
+              if (e.key === "Enter") {
+                e.preventDefault();
+                onResolveApproval?.(
+                  pendingApproval.approval_id,
+                  "deny",
+                  denyReason.trim() || undefined,
+                );
+                onDismissCurrent();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setDenyReasonOpen(false);
+              }
             }}
-            className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium"
-            style={{
-              background: tone.soft,
-              color: tone.accent,
-              border: `1px solid ${tone.border}`,
-            }}
-          >
-            <JumpIcon size={12} />
-            <span>秒跳窗口</span>
-          </button>
-
-          <button
-            type="button"
-            data-pill-no-drag
-            onClick={(e) => {
-              e.stopPropagation();
-              handleOpenDrawer();
-            }}
-            className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 font-medium"
+            placeholder="可选拒绝理由，回车发送给 Claude..."
+            className="text-hud-xs h-7 min-w-0 flex-1 rounded px-2 outline-none"
             style={{
               background: "var(--well)",
-              color: "var(--ink-2)",
-              border: "1px solid var(--hairline)",
+              border: "1px solid var(--st-error-border)",
+              color: "var(--ink)",
             }}
-          >
-            展开详情
-          </button>
+          />
+        </div>
+      )}
 
-          <HudTooltip content="标记已阅并收起" placement="top">
-            <button
-              type="button"
-              data-pill-no-drag
-              onClick={(e) => {
-                e.stopPropagation();
-                handleMarkRead();
-              }}
-              className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2"
-              style={{
-                background: "transparent",
-                color: "var(--ink-3)",
-                border: "1px solid transparent",
-              }}
-              aria-label="标记已阅并收起"
-            >
-              <CheckIcon size={11} />
-              <span>已阅</span>
-            </button>
-          </HudTooltip>
+      {canQuickReply && replyOpen && (
+        <div className="mb-1">
+          <QuickReplyBar
+            sessionId={s.session_id}
+            presets={quickReplyPresets}
+            compact
+            autoFocus
+            onClose={() => setReplyOpen(false)}
+            onSent={() => {
+              window.setTimeout(() => onDismissCurrent(), 450);
+            }}
+          />
+        </div>
+      )}
+
+      {/* Row 3: Quick Actions / Remote Approval Controls + Queue Pager */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5">
+          {canRemoteApprove && pendingApproval ? (
+            <>
+              <button
+                type="button"
+                data-pill-no-drag
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onResolveApproval?.(pendingApproval.approval_id, "allow");
+                  onDismissCurrent();
+                }}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium"
+                style={{
+                  background: "var(--st-done-soft)",
+                  color: "var(--st-done)",
+                  border: "1px solid var(--st-done-border)",
+                }}
+              >
+                <CheckIcon size={11} />
+                <span>批准</span>
+              </button>
+              <button
+                type="button"
+                data-pill-no-drag
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!denyReasonOpen) {
+                    setDenyReasonOpen(true);
+                  } else {
+                    onResolveApproval?.(
+                      pendingApproval.approval_id,
+                      "deny",
+                      denyReason.trim() || undefined,
+                    );
+                    onDismissCurrent();
+                  }
+                }}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 font-medium"
+                style={{
+                  background: "var(--st-error-soft)",
+                  color: "var(--st-error)",
+                  border: "1px solid var(--st-error-border)",
+                }}
+              >
+                {denyReasonOpen ? "确认拒绝" : "拒绝"}
+              </button>
+              <button
+                type="button"
+                data-pill-no-drag
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onResolveApproval?.(pendingApproval.approval_id, "fallback");
+                  handleJump();
+                }}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2"
+                style={{
+                  background: "var(--well)",
+                  color: "var(--ink-2)",
+                  border: "1px solid var(--hairline)",
+                }}
+              >
+                <JumpIcon size={11} />
+                <span>前往终端</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-pill-no-drag
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleJump();
+                }}
+                className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2.5 font-medium"
+                style={{
+                  background: tone.soft,
+                  color: tone.accent,
+                  border: `1px solid ${tone.border}`,
+                }}
+              >
+                <JumpIcon size={12} />
+                <span>{tone.isHighRisk ? "前往终端确认" : "秒跳会话"}</span>
+              </button>
+
+              {canQuickReply && (
+                <button
+                  type="button"
+                  data-pill-no-drag
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReplyOpen((v) => !v);
+                  }}
+                  className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 font-medium"
+                  style={{
+                    background: replyOpen ? "var(--accent-soft)" : "var(--well)",
+                    color: replyOpen ? "var(--accent)" : "var(--ink-2)",
+                    border: `1px solid ${replyOpen ? "var(--accent-border)" : "var(--hairline)"}`,
+                  }}
+                >
+                  {replyOpen ? "收起回复" : "快捷回复"}
+                </button>
+              )}
+
+              {!replyOpen && (
+                <button
+                  type="button"
+                  data-pill-no-drag
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleOpenDrawer();
+                  }}
+                  className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center rounded-md px-2.5 font-medium"
+                  style={{
+                    background: "var(--well)",
+                    color: "var(--ink-2)",
+                    border: "1px solid var(--hairline)",
+                  }}
+                >
+                  详情
+                </button>
+              )}
+
+              {!replyOpen && (
+                <HudTooltip content="标记已阅并收起" placement="top">
+                  <button
+                    type="button"
+                    data-pill-no-drag
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleMarkRead();
+                    }}
+                    className="hud-btn text-hud-xs inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-2"
+                    style={{
+                      background: "transparent",
+                      color: "var(--ink-3)",
+                      border: "1px solid transparent",
+                    }}
+                    aria-label="标记已阅并收起"
+                  >
+                    <CheckIcon size={11} />
+                    <span>已阅</span>
+                  </button>
+                </HudTooltip>
+              )}
+            </>
+          )}
         </div>
 
         {total > 1 ? (
@@ -433,10 +631,16 @@ export function IslandAlertCard({
         ) : (
           isPersistentAlert && (
             <span
-              className="text-hud-2xs shrink-0"
-              style={{ color: "var(--ink-3)" }}
+              className="font-mono-tabular text-hud-2xs shrink-0"
+              style={{ color: canRemoteApprove ? "var(--st-wait)" : "var(--ink-3)" }}
             >
-              {tone.isHighRisk ? "需手动确认" : "待处理常驻"}
+              {canRemoteApprove
+                ? `远程审批 ${approvalSecsLeft}s`
+                : tone.isHighRisk
+                  ? "需手动确认"
+                  : replyOpen
+                    ? "回复已暂停"
+                    : "待处理常驻"}
             </span>
           )
         )}

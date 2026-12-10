@@ -33,6 +33,7 @@ pub struct ForegroundInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FocusOutcome {
+    FocusedExactSession,
     FocusedExactWindow,
     OpenedViaDeepLink,
     FocusedFallbackProcessWindow,
@@ -630,6 +631,224 @@ pub fn is_terminal_exe(exe_lower: &str) -> bool {
     )
 }
 
+/// Validates a captured terminal pane tag (`wezterm:<digits>` or `tmux:%<digits>`) against shell/arg injection.
+pub fn parse_valid_terminal_pane(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    if let Some(id) = trimmed.strip_prefix("wezterm:") {
+        if !id.is_empty() && id.len() <= 12 && id.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(("wezterm", id));
+        }
+    } else if let Some(id) = trimmed.strip_prefix("tmux:") {
+        if let Some(num) = id.strip_prefix('%') {
+            if !num.is_empty() && num.len() <= 12 && num.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(("tmux", id));
+            }
+        }
+    }
+    None
+}
+
+/// OS-agnostic visible window candidate used for deterministic multi-window scoring (v0.4 Bug Fix).
+pub struct WindowCandidate<'a> {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub exe_lower: &'a str,
+    pub title: &'a str,
+}
+
+fn app_identity_compatible(cand_exe: &str, expected_host: &str) -> bool {
+    let c = normalize_app_identity(cand_exe);
+    let e = normalize_app_identity(expected_host);
+    if c.is_empty() || e.is_empty() {
+        return false;
+    }
+    c == e || (is_terminal_exe(&c) && is_terminal_exe(&e))
+}
+
+/// Deterministically scores a visible OS window against a session's `HostWindowRef`.
+/// Higher score = stronger match (`>= 500` exact window/session match, `100` app-only fallback, `0` unrelated).
+pub fn score_window_candidate(
+    cand: &WindowCandidate<'_>,
+    target: &HostWindowRef,
+    ancestor_pids: &[u32],
+) -> u32 {
+    let host_opt = target
+        .host_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cand_norm = normalize_app_identity(cand.exe_lower);
+    let app_compat = host_opt
+        .map(|h| app_identity_compatible(cand.exe_lower, h))
+        .unwrap_or(false);
+    let is_dev_or_term = is_integrated_terminal_ide(&cand_norm) || is_terminal_exe(&cand_norm);
+    let title_lower = cand.title.to_ascii_lowercase();
+
+    let mut score = 0u32;
+
+    if let Some(expected_hwnd) = target.last_window_hwnd {
+        if expected_hwnd != 0
+            && cand.hwnd == expected_hwnd
+            && (host_opt.is_none() || app_compat)
+        {
+            score = score.max(1000);
+        }
+    }
+
+    if !ancestor_pids.is_empty() && ancestor_pids.contains(&cand.pid) {
+        score = score.max(820);
+    }
+
+    let session_title_hit = target
+        .session_title_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 4)
+        .is_some_and(|st| title_lower.contains(&st.to_ascii_lowercase()));
+
+    let ws_hit = target
+        .workspace_matcher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+        .is_some_and(|ws| title_lower.contains(&ws.to_ascii_lowercase()));
+
+    let mut ancestor_rank: Option<usize> = None;
+    for (idx, seg) in target.workspace_ancestors.iter().enumerate() {
+        let s = seg.trim();
+        if s.chars().count() >= 2 && title_lower.contains(&s.to_ascii_lowercase()) {
+            ancestor_rank = Some(idx);
+            break;
+        }
+    }
+
+    if app_compat {
+        if session_title_hit {
+            score = score.max(740);
+        }
+        if ws_hit {
+            score = score.max(580);
+        }
+        if let Some(idx) = ancestor_rank {
+            score = score.max(460u32.saturating_sub((idx as u32) * 35));
+        }
+        score = score.max(100);
+    } else if host_opt.is_none() && is_dev_or_term {
+        if session_title_hit {
+            score = score.max(400);
+        } else if ws_hit {
+            score = score.max(320);
+        } else if let Some(idx) = ancestor_rank {
+            score = score.max(240u32.saturating_sub((idx as u32) * 25));
+        }
+    } else if is_dev_or_term && host_opt.is_some_and(|h| is_terminal_exe(h)) {
+        // WSL2 CLI running inside IDE integrated terminal (e.g. VS Code / Cursor / Antigravity)
+        if session_title_hit {
+            score = score.max(380);
+        } else if ws_hit {
+            score = score.max(300);
+        }
+    }
+
+    // Small tie-breaker boost when BOTH exact HWND/ancestor AND title agree
+    if score >= 500 && session_title_hit {
+        score = score.saturating_add(40);
+    } else if score >= 500 && ws_hit {
+        score = score.saturating_add(20);
+    }
+
+    score
+}
+
+/// Scores a terminal tab title (Windows Terminal / iTerm2 / Terminal.app) against `HostWindowRef`.
+pub fn score_terminal_tab_title(tab_name: &str, target: &HostWindowRef) -> u32 {
+    let t = tab_name.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return 0;
+    }
+    if let Some(st) = target
+        .session_title_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 4)
+    {
+        let st_l = st.to_ascii_lowercase();
+        if t == st_l {
+            return 500;
+        }
+        if t.contains(&st_l) {
+            return 420;
+        }
+    }
+    if let Some(ws) = target
+        .workspace_matcher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.chars().count() >= 2)
+    {
+        let ws_l = ws.to_ascii_lowercase();
+        if t == ws_l {
+            return 360;
+        }
+        if t.contains(&ws_l) {
+            return 300;
+        }
+    }
+    for (idx, seg) in target.workspace_ancestors.iter().enumerate() {
+        let s = seg.trim();
+        if s.chars().count() >= 2 && t.contains(&s.to_ascii_lowercase()) {
+            return 220u32.saturating_sub((idx as u32) * 30);
+        }
+    }
+    0
+}
+
+fn normalize_accessible_label(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Strictly selects a UNIQUE sidebar/tab element matching `session_title_hint` for single-window
+/// multi-conversation IDEs (Antigravity / Cursor / VS Code). Returns `None` if hint is too short
+/// (`< 4` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
+pub fn select_unique_session_match(candidates: &[String], session_title_hint: &str) -> Option<usize> {
+    let hint = normalize_accessible_label(session_title_hint);
+    let hint_chars = hint.chars().count();
+    if hint_chars < 4 {
+        return None;
+    }
+
+    let mut exact_hits: Vec<usize> = Vec::new();
+    let mut strong_hits: Vec<usize> = Vec::new();
+
+    for (idx, raw) in candidates.iter().enumerate() {
+        let label = normalize_accessible_label(raw);
+        let label_chars = label.chars().count();
+        if label_chars < 4 {
+            continue;
+        }
+        if label == hint {
+            exact_hits.push(idx);
+        } else if hint_chars >= 6
+            && (label.starts_with(&hint)
+                || label.contains(&hint)
+                || (label_chars >= 10 && hint.starts_with(&label)))
+        {
+            strong_hits.push(idx);
+        }
+    }
+
+    if exact_hits.len() == 1 {
+        return Some(exact_hits[0]);
+    }
+    if exact_hits.is_empty() && strong_hits.len() == 1 {
+        return Some(strong_hits[0]);
+    }
+    None
+}
+
 /// OS native windowing, foreground hook, and multi-monitor safety abstraction.
 pub trait PlatformBridge: Send + Sync {
     fn configure_non_activating_pill(&self, raw_window_handle: usize) -> Result<(), PlatformError>;
@@ -732,6 +951,16 @@ pub trait PlatformBridge: Send + Sync {
 
     /// Native OS clipboard write fallback (e.g. `/usr/bin/pbcopy` on macOS when WKWebView blocks async clipboard).
     fn copy_text_to_clipboard(&self, _text: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    /// Safely sends Ctrl+V (Windows) / Cmd+V (macOS) ONLY after verifying the active foreground
+    /// window matches `expected_host_app` or `expected_hwnd`. Never sends Enter.
+    fn send_paste_shortcut_if_foreground(
+        &self,
+        _expected_host_app: Option<&str>,
+        _expected_hwnd: Option<usize>,
+    ) -> Result<bool, PlatformError> {
         Ok(false)
     }
 

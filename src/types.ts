@@ -191,6 +191,10 @@ export interface AppSettings {
   island_persist_approval: boolean;
   motion_level: MotionLevelId;
   sound_cues: boolean;
+  quick_reply_presets: string[];
+  quick_reply_headless_cli: boolean;
+  quick_reply_auto_paste: boolean;
+  remote_approval_enabled: boolean;
 }
 
 export interface UsageTotals {
@@ -299,10 +303,123 @@ export interface CommunityPresetStatus {
 }
 
 export type FocusOutcome =
+  | "focused_exact_session"
   | "focused_exact_window"
   | "opened_via_deep_link"
   | "focused_fallback_process_window"
   | "not_found";
+
+export interface FileCollisionSessionRef {
+  session_id: string;
+  title: string;
+  agent: string | { custom: string };
+  status: SessionRecord["status"];
+  updated_at_ms: number;
+}
+
+export interface FileCollision {
+  rel_path: string;
+  sessions: FileCollisionSessionRef[];
+}
+
+export interface WorkspaceAgentCount {
+  agent: string | { custom: string };
+  active: number;
+  waiting: number;
+  completed: number;
+  total: number;
+}
+
+export interface WorkspaceDecisionItem {
+  session_id: string;
+  title: string;
+  agent: string | { custom: string };
+  status: SessionRecord["status"];
+  risk_level?: "low" | "medium" | "high" | null;
+  reason?: string | null;
+  status_changed_at_ms: number;
+}
+
+export interface CrossSessionSynthesis {
+  synthesis_id: string;
+  scope_kind: string;
+  scope_key: string;
+  title: string;
+  session_ids: string[];
+  source_hash: string;
+  overview: string;
+  completed_items: string[];
+  open_risks: string[];
+  next_steps: string[];
+  file_collisions: FileCollision[];
+  provider_label: string;
+  generated_at_ms: number;
+}
+
+export interface WorkspaceBriefSnapshot {
+  workspace_key: string;
+  project_name: string;
+  workspace_path: string | null;
+  environment: { type: string; distro?: string };
+  branches: string[];
+  agent_counts: WorkspaceAgentCount[];
+  active_count: number;
+  waiting_count: number;
+  completed_count: number;
+  total_sessions: number;
+  merged_files_count: number;
+  git_dirty_files: number;
+  git_insertions: number;
+  git_deletions: number;
+  file_collisions: FileCollision[];
+  decision_queue: WorkspaceDecisionItem[];
+  session_ids: string[];
+  cached_synthesis: CrossSessionSynthesis | null;
+}
+
+export type QuickReplyRoute =
+  | "headless_resume"
+  | "focus_and_stage"
+  | "high_risk_jump_only";
+
+export interface QuickReplyCapability {
+  session_id: string;
+  default_route: QuickReplyRoute;
+  supports_headless_resume: boolean;
+  live_tui_attached: boolean;
+  is_headless_running: boolean;
+  reason_hint: string;
+}
+
+export interface QuickReplyOutcome {
+  ok: boolean;
+  route_used: QuickReplyRoute;
+  copied_to_clipboard: boolean;
+  focused_window: boolean;
+  auto_pasted: boolean;
+  headless_started: boolean;
+  message: string;
+}
+
+export interface QuickReplyStatusEvent {
+  session_id: string;
+  state: string;
+  route: QuickReplyRoute;
+  message: string;
+}
+
+export interface PendingApprovalView {
+  approval_id: string;
+  session_id: string;
+  project_name: string;
+  session_title?: string | null;
+  agent: string | { custom: string };
+  tool_name: string;
+  command_summary: string;
+  risk_level: "low" | "medium" | "high";
+  created_at_ms: number;
+  expires_at_ms: number;
+}
 
 export function agentKey(agent: string | { custom: string }): string {
   return typeof agent === "string" ? agent : agent.custom ?? "custom";

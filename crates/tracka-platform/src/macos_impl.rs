@@ -1992,26 +1992,102 @@ impl PlatformBridge for MacosPlatformBridge {
     }
 
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError> {
+        let pane_switched = target
+            .terminal_pane_id
+            .as_deref()
+            .and_then(crate::parse_valid_terminal_pane)
+            .is_some_and(|(kind, id)| match kind {
+                "wezterm" => Command::new("wezterm")
+                    .args(["cli", "activate-pane", "--pane-id", id])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false),
+                "tmux" => {
+                    let ok1 = Command::new("tmux")
+                        .args(["select-window", "-t", id])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let ok2 = Command::new("tmux")
+                        .args(["select-pane", "-t", id])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    ok1 || ok2
+                }
+                _ => false,
+            });
+
         let app_hint = target
             .host_app
             .as_deref()
             .map(normalize_macos_app_name)
             .unwrap_or("");
-        let ws_needle_lower = target
+
+        // Build prioritized search needles: session_title_hint first, then exact workspace, then ancestor folders
+        let mut needles: Vec<String> = Vec::new();
+        if let Some(st) = target
+            .session_title_hint
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.chars().count() >= 4)
+        {
+            needles.push(st);
+        }
+        if let Some(ws) = target
             .workspace_matcher
             .as_deref()
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() >= 2);
+            .filter(|s| s.len() >= 2)
+        {
+            if !needles.contains(&ws) {
+                needles.push(ws);
+            }
+        }
+        for anc in &target.workspace_ancestors {
+            let a = anc.trim().to_ascii_lowercase();
+            if a.len() >= 2 && !needles.contains(&a) {
+                needles.push(a);
+            }
+        }
+
+        // iTerm2 / Terminal.app multi-tab selection via safe AppleScript argv (zero string interpolation!)
+        if (app_hint.eq_ignore_ascii_case("iTerm2") || app_hint.eq_ignore_ascii_case("Terminal"))
+            && !needles.is_empty()
+        {
+            let needle = &needles[0];
+            let script = if app_hint.eq_ignore_ascii_case("iTerm2") {
+                "on run argv\nset q to item 1 of argv\ntell application \"iTerm2\"\nrepeat with w in windows\nrepeat with t in tabs of w\nrepeat with s in sessions of t\nif (name of s) contains q then\nselect t\nselect w\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
+            } else {
+                "on run argv\nset q to item 1 of argv\ntell application \"Terminal\"\nrepeat with w in windows\nrepeat with t in tabs of w\nif (custom title of t) contains q or (name of w) contains q then\nset selected of t to true\nset index of w to 1\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
+            };
+            if let Ok(out) = Command::new("/usr/bin/osascript")
+                .args(["-e", script, "--", needle])
+                .output()
+            {
+                if out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+                {
+                    return Ok(FocusOutcome::FocusedExactSession);
+                }
+            }
+        }
+
         let running = list_running_regular_apps();
 
-        // Tier 1: Exact workspace window match via in-process AXUIElement (`AXRaise`)
-        if let Some(ref needle) = ws_needle_lower {
+        // Tier 1: Exact session/workspace window match via in-process AXUIElement (`AXRaise`)
+        for (idx, needle) in needles.iter().enumerate() {
+            let is_session_needle = idx == 0 && target.session_title_hint.is_some();
             if !app_hint.is_empty() {
                 for app in &running {
                     if app_matches_hint(&app.name, &app.bundle_id, app_hint)
                         && try_raise_ax_window_for_pid(app.pid, needle)
                     {
-                        return Ok(FocusOutcome::FocusedExactWindow);
+                        return Ok(if pane_switched || is_session_needle {
+                            FocusOutcome::FocusedExactSession
+                        } else {
+                            FocusOutcome::FocusedExactWindow
+                        });
                     }
                 }
             }
@@ -2019,7 +2095,11 @@ impl PlatformBridge for MacosPlatformBridge {
                 if is_known_dev_app(&app.name, &app.bundle_id)
                     && try_raise_ax_window_for_pid(app.pid, needle)
                 {
-                    return Ok(FocusOutcome::FocusedExactWindow);
+                    return Ok(if pane_switched || is_session_needle {
+                        FocusOutcome::FocusedExactSession
+                    } else {
+                        FocusOutcome::FocusedExactWindow
+                    });
                 }
             }
         }
@@ -2040,13 +2120,21 @@ impl PlatformBridge for MacosPlatformBridge {
             let ancestors = collect_ancestor_pids_libproc(agent_pid);
             for anc_pid in ancestors {
                 if let Some(app) = running.iter().find(|a| a.pid as u32 == anc_pid) {
-                    if let Some(ref needle) = ws_needle_lower {
+                    for needle in &needles {
                         if try_raise_ax_window_for_pid(app.pid, needle) {
-                            return Ok(FocusOutcome::FocusedExactWindow);
+                            return Ok(if pane_switched {
+                                FocusOutcome::FocusedExactSession
+                            } else {
+                                FocusOutcome::FocusedExactWindow
+                            });
                         }
                     }
                     if activate_running_app_by_pid(app.pid) {
-                        return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+                        return Ok(if pane_switched {
+                            FocusOutcome::FocusedExactSession
+                        } else {
+                            FocusOutcome::FocusedFallbackProcessWindow
+                        });
                     }
                 }
             }
@@ -2059,17 +2147,63 @@ impl PlatformBridge for MacosPlatformBridge {
                 .find(|a| app_matches_hint(&a.name, &a.bundle_id, app_hint))
             {
                 if activate_running_app_by_pid(app.pid) {
-                    return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+                    return Ok(if pane_switched {
+                        FocusOutcome::FocusedExactSession
+                    } else {
+                        FocusOutcome::FocusedFallbackProcessWindow
+                    });
                 }
             }
             if let Ok(st) = Command::new("/usr/bin/open").arg("-a").arg(app_hint).status() {
                 if st.success() {
-                    return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+                    return Ok(if pane_switched {
+                        FocusOutcome::FocusedExactSession
+                    } else {
+                        FocusOutcome::FocusedFallbackProcessWindow
+                    });
                 }
             }
         }
 
         Ok(FocusOutcome::NotFound)
+    }
+
+    fn send_paste_shortcut_if_foreground(
+        &self,
+        expected_host_app: Option<&str>,
+        _expected_hwnd: Option<usize>,
+    ) -> Result<bool, PlatformError> {
+        if !self.macos_accessibility_trusted() {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let Some(fg) = self.get_foreground_window_info() else {
+            return Ok(false);
+        };
+        if fg.process_id == std::process::id() {
+            return Ok(false);
+        }
+        let app_ok = expected_host_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|exp| {
+                let fg_low = fg.app_name.to_ascii_lowercase();
+                let exp_low = normalize_macos_app_name(exp).to_ascii_lowercase();
+                fg_low == exp_low
+                    || (crate::is_terminal_exe(&fg_low) && crate::is_terminal_exe(&exp_low))
+            });
+        if !app_ok {
+            return Ok(false);
+        }
+        let ok = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "tell application \"System Events\" to keystroke \"v\" using command down",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        Ok(ok)
     }
 
     fn focus_foreground_window(&self, target: &ForegroundInfo) -> Result<bool, PlatformError> {

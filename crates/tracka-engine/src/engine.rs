@@ -10,7 +10,11 @@ use crate::llm::{
     build_session_sampling_context, generate_memory_anchor, generate_smart_handoff_prompt,
     is_forbidden_cloud_ip, parse_http_url, should_auto_summarize_status, test_llm_connection,
 };
+use crate::quick_reply::{QuickReplyManager, QuickReplyStatusCallback};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
+use crate::synthesis::{
+    build_multi_session_handoff, build_workspace_briefs, synthesize_sessions,
+};
 use crate::telemetry::{
     current_local_tz_offset_ms, default_telemetry_roots, scan_recent_local_transcripts,
     PricingCatalog,
@@ -24,24 +28,28 @@ use std::fs;
 use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracka_adapters::{
-    builtin_community_presets, discover_wsl_distros, load_custom_adapters_from_dir,
-    sniff_antigravity_parent_and_role, validate_custom_adapter_spec, AgentAdapter,
-    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, CustomAdapterSpec,
-    DeclarativeCustomAdapter, DetectReport, GeminiCliAdapter,
+    builtin_community_presets, classify_approval_risk, discover_wsl_distros,
+    load_custom_adapters_from_dir, sniff_antigravity_parent_and_role, validate_custom_adapter_spec,
+    AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter,
+    CustomAdapterSpec, DeclarativeCustomAdapter, DetectReport, GeminiCliAdapter,
 };
+use tracka_adapters::cleaner::{scrub_secrets, truncate_chars};
 use tracka_platform::{
-    create_credential_vault, foreground_matches_session, mask_api_key, CredentialVault,
-    ForegroundInfo, LLM_API_KEY_SLOT,
+    create_credential_vault, foreground_matches_session, mask_api_key, parse_valid_terminal_pane,
+    CredentialVault, ForegroundInfo, PlatformBridge, LLM_API_KEY_SLOT,
 };
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
-    EnvContext, GitDiffSnapshot, LlmKeyStatus, LlmTestResult, MemoryAnchor, RawHookEnvelope,
-    SessionRecord, SessionStatus, SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
+    ApprovalGateDecision, ApprovalGateResponse, CommandRiskLevel, CrossSessionSynthesis,
+    EnvContext, GitDiffSnapshot, LlmKeyStatus, LlmTestResult, MemoryAnchor, PendingApprovalView,
+    QuickReplyCapability, QuickReplyOutcome, RawHookEnvelope, SessionRecord, SessionStatus,
+    SessionSummaryCounts, StaleNagEvent, UsageReportPayload, WorkspaceBriefSnapshot,
 };
 
 pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
@@ -152,6 +160,27 @@ pub struct AppSettings {
     /// Optional lightweight Web Audio acoustic feedback on key transitions (default `false`).
     #[serde(default)]
     pub sound_cues: bool,
+    /// Customizable quick-reply preset phrases (max 6 items, <= 60 chars each, zero emoji).
+    #[serde(default = "default_quick_reply_presets")]
+    pub quick_reply_presets: Vec<String>,
+    /// When true (default), idle/completed CLI sessions prefer background `--resume` headless reply.
+    #[serde(default = "default_true")]
+    pub quick_reply_headless_cli: bool,
+    /// When true (default `false`), Focus & Stage quick reply sends Ctrl+V / Cmd+V after verifying foreground target.
+    #[serde(default)]
+    pub quick_reply_auto_paste: bool,
+    /// Opt-in Claude Code `PermissionRequest` remote Approve/Deny from Dynamic Island (default `false`; High risk always forced to terminal).
+    #[serde(default)]
+    pub remote_approval_enabled: bool,
+}
+
+pub fn default_quick_reply_presets() -> Vec<String> {
+    vec![
+        "继续推进".to_string(),
+        "跑测试并修复报错".to_string(),
+        "先解释方案，暂不修改".to_string(),
+        "总结改动并准备提交".to_string(),
+    ]
 }
 
 fn default_ui_scale() -> String {
@@ -456,6 +485,22 @@ impl AppSettings {
             "off" => "off".to_string(),
             _ => default_motion_level(),
         };
+        let mut clean_presets: Vec<String> = Vec::with_capacity(6);
+        for item in &self.quick_reply_presets {
+            let trimmed: String = item
+                .replace(['\r', '\n', '\t'], " ")
+                .trim()
+                .chars()
+                .take(60)
+                .collect();
+            if !trimmed.is_empty() && !clean_presets.iter().any(|p| p == &trimmed) {
+                clean_presets.push(trimmed);
+                if clean_presets.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        self.quick_reply_presets = clean_presets;
     }
 
     /// Validates optional LLM URL configuration immediately when saving settings (BH2-07).
@@ -580,6 +625,10 @@ impl Default for AppSettings {
             island_persist_approval: false,
             motion_level: default_motion_level(),
             sound_cues: false,
+            quick_reply_presets: default_quick_reply_presets(),
+            quick_reply_headless_cli: true,
+            quick_reply_auto_paste: false,
+            remote_approval_enabled: false,
         }
     }
 }
@@ -778,6 +827,15 @@ pub struct StatusTransitionEvent {
 pub type SessionsChangedCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 pub type StaleNagCallback = Arc<dyn Fn(&StaleNagEvent) + Send + Sync + 'static>;
 pub type StatusTransitionCallback = Arc<dyn Fn(&StatusTransitionEvent) + Send + Sync + 'static>;
+pub type ApprovalsChangedCallback = Arc<dyn Fn(&[PendingApprovalView]) + Send + Sync + 'static>;
+
+const APPROVAL_GATE_TIMEOUT_SECS: u64 = 55;
+static APPROVAL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PendingApprovalEntry {
+    view: PendingApprovalView,
+    responder: mpsc::Sender<ApprovalGateResponse>,
+}
 
 pub struct EngineConfig {
     pub ingest: IngestConfig,
@@ -809,6 +867,9 @@ struct CoreShared {
     change_listeners: Mutex<Vec<SessionsChangedCallback>>,
     nag_listeners: Mutex<Vec<StaleNagCallback>>,
     transition_listeners: Mutex<Vec<StatusTransitionCallback>>,
+    approvals_listeners: Mutex<Vec<ApprovalsChangedCallback>>,
+    pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    quick_reply: QuickReplyManager,
     telemetry_scan_running: AtomicBool,
     git_diff_cache: Mutex<GitDiffCache>,
     llm_queue: (Mutex<VecDeque<(String, Instant)>>, Condvar),
@@ -981,6 +1042,222 @@ impl CoreShared {
         }
     }
 
+    fn snapshot_pending_approvals(&self) -> Vec<PendingApprovalView> {
+        let now = now_epoch_ms();
+        let mut list: Vec<PendingApprovalView> = self
+            .pending_approvals
+            .lock()
+            .map(|g| {
+                g.values()
+                    .filter(|e| e.view.expires_at_ms > now)
+                    .map(|e| e.view.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms));
+        list
+    }
+
+    fn notify_approvals_listeners(&self) {
+        let snapshot = self.snapshot_pending_approvals();
+        let cbs: Vec<ApprovalsChangedCallback> = self
+            .approvals_listeners
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for cb in cbs {
+            cb(&snapshot);
+        }
+    }
+
+    fn cancel_all_pending_approvals(&self) {
+        let drained: Vec<PendingApprovalEntry> = self
+            .pending_approvals
+            .lock()
+            .map(|mut g| g.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for entry in drained {
+            let _ = entry.responder.send(ApprovalGateResponse {
+                decision: ApprovalGateDecision::Fallback,
+                message: None,
+            });
+        }
+        self.notify_approvals_listeners();
+    }
+
+    /// Evaluates an incoming Claude Code `PermissionRequest` approval gate (v0.4 M2):
+    /// - If `remote_approval_enabled` is false OR risk level is `High` -> instant `Fallback` (<1ms).
+    /// - Otherwise holds the gate up to 55s awaiting HUD `[Allow]` / `[Deny]` / `[Fallback]`.
+    fn handle_approval_gate_request(&self, envelope: &RawHookEnvelope) -> ApprovalGateResponse {
+        let fallback = || ApprovalGateResponse {
+            decision: ApprovalGateDecision::Fallback,
+            message: None,
+        };
+        if envelope.agent != AgentKind::ClaudeCode
+            || !envelope
+                .raw_event_name
+                .eq_ignore_ascii_case("PermissionRequest")
+        {
+            return fallback();
+        }
+        let settings = self.load_settings_sanitized();
+        if !settings.remote_approval_enabled {
+            return fallback();
+        }
+
+        let j = &envelope.stdin_json;
+        let tool_name = j
+            .get("tool_name")
+            .or_else(|| j.get("toolName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Tool")
+            .trim()
+            .to_string();
+        let tool_input = j
+            .get("tool_input")
+            .or_else(|| j.get("toolInput"))
+            .unwrap_or(&serde_json::Value::Null);
+
+        let fallback_msg = j.get("message").and_then(|v| v.as_str());
+        let risk = classify_approval_risk(Some(&tool_name), tool_input, fallback_msg);
+        // Hard security invariant: NEVER allow remote 1-click approval of High-risk commands!
+        if risk == CommandRiskLevel::High {
+            return fallback();
+        }
+
+        let raw_sid = j
+            .get("session_id")
+            .or_else(|| j.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("pid-{}", envelope.client_pid));
+        let session_id = format!("claude:{raw_sid}");
+
+        let existing = self.store.get_session(&session_id).ok().flatten();
+        let project_name = existing
+            .as_ref()
+            .map(|s| s.project_name.clone())
+            .unwrap_or_else(|| {
+                j.get("cwd")
+                    .and_then(|v| v.as_str())
+                    .or(envelope.cwd.as_deref())
+                    .and_then(|p| p.replace('\\', "/").trim_end_matches('/').rsplit('/').next().map(str::to_string))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Claude Code".to_string())
+            });
+        let session_title = existing.as_ref().and_then(|s| s.session_title.clone());
+
+        let detail = match tool_name.as_str() {
+            "Bash" => tool_input
+                .get("command")
+                .or_else(|| tool_input.get("description"))
+                .and_then(|v| v.as_str()),
+            "Edit" | "MultiEdit" | "Write" | "Read" => {
+                tool_input.get("file_path").and_then(|v| v.as_str())
+            }
+            _ => tool_input
+                .get("command")
+                .or_else(|| tool_input.get("file_path"))
+                .or_else(|| tool_input.get("path"))
+                .or_else(|| tool_input.get("description"))
+                .and_then(|v| v.as_str()),
+        };
+        let raw_summary = match detail {
+            Some(d) if !d.trim().is_empty() => format!("{tool_name}: {}", d.trim()),
+            _ => tool_name.clone(),
+        };
+        let command_summary = scrub_secrets(&truncate_chars(&raw_summary, 140));
+
+        let now = now_epoch_ms();
+        let seq = APPROVAL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let approval_id = format!("appr-{now}-{seq}");
+        let view = PendingApprovalView {
+            approval_id: approval_id.clone(),
+            session_id: session_id.clone(),
+            project_name,
+            session_title,
+            agent: AgentKind::ClaudeCode,
+            tool_name,
+            command_summary,
+            risk_level: risk,
+            created_at_ms: now,
+            expires_at_ms: now + (APPROVAL_GATE_TIMEOUT_SECS as i64) * 1_000,
+        };
+
+        let (tx, rx) = mpsc::channel::<ApprovalGateResponse>();
+        if let Ok(mut map) = self.pending_approvals.lock() {
+            // Release any stale previous pending approval for the same session cleanly
+            let stale_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| e.view.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(old) = map.remove(&k) {
+                    let _ = old.responder.send(fallback());
+                }
+            }
+            map.insert(
+                approval_id.clone(),
+                PendingApprovalEntry {
+                    view,
+                    responder: tx,
+                },
+            );
+        }
+        self.notify_approvals_listeners();
+
+        let resp = rx
+            .recv_timeout(Duration::from_secs(APPROVAL_GATE_TIMEOUT_SECS))
+            .unwrap_or_else(|_| fallback());
+
+        if let Ok(mut map) = self.pending_approvals.lock() {
+            map.remove(&approval_id);
+        }
+        self.notify_approvals_listeners();
+        resp
+    }
+
+    fn resolve_pending_approval_inner(
+        &self,
+        approval_id: &str,
+        decision: ApprovalGateDecision,
+        reason: Option<String>,
+    ) -> bool {
+        let entry = self
+            .pending_approvals
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(approval_id));
+        let Some(entry) = entry else {
+            return false;
+        };
+        let clean_msg = reason
+            .map(|r| scrub_secrets(&truncate_chars(r.trim(), 200)))
+            .filter(|s| !s.is_empty());
+        let _ = entry.responder.send(ApprovalGateResponse {
+            decision,
+            message: clean_msg,
+        });
+        // Optimistically transition session back to Running when Allow is dispatched
+        if decision == ApprovalGateDecision::Allow {
+            if let Ok(Some(mut rec)) = self.store.get_session(&entry.view.session_id) {
+                if rec.status == SessionStatus::WaitingApproval {
+                    rec.status = SessionStatus::Running;
+                    rec.status_reason = None;
+                    rec.risk_level = None;
+                    rec.flags.unread = false;
+                    rec.status_changed_at_ms = now_epoch_ms();
+                    let _ = self.store.upsert_session(&rec);
+                    self.notify_listeners();
+                }
+            }
+        }
+        self.notify_approvals_listeners();
+        true
+    }
+
     fn handle_raw_envelope(&self, envelope: &RawHookEnvelope) {
         let Ok(adapters_guard) = self.adapters.read() else {
             return;
@@ -1025,10 +1302,21 @@ impl CoreShared {
             }
         }
 
+        let captured_pane = envelope
+            .stdin_json
+            .get("__tracka_terminal_pane")
+            .and_then(|v| v.as_str())
+            .filter(|p| parse_valid_terminal_pane(p).is_some())
+            .map(str::to_string);
+
         let mut any_changed = false;
         let mut transitions: Vec<StatusTransitionEvent> = Vec::new();
         for ev in events {
+            let sid_for_pane = ev.session_key.clone();
             if let Ok(outcome) = apply_normalized_event(&self.store, adapter.as_ref(), ev) {
+                if let Some(ref pane) = captured_pane {
+                    let _ = self.store.update_session_terminal_pane(&sid_for_pane, pane);
+                }
                 match outcome {
                     FsmApplyOutcome::Updated {
                         session,
@@ -1185,6 +1473,9 @@ impl TrackaEngine {
             change_listeners: Mutex::new(Vec::new()),
             nag_listeners: Mutex::new(Vec::new()),
             transition_listeners: Mutex::new(Vec::new()),
+            approvals_listeners: Mutex::new(Vec::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            quick_reply: QuickReplyManager::new(),
             telemetry_scan_running: AtomicBool::new(false),
             git_diff_cache: Mutex::new(GitDiffCache::default()),
             llm_queue: (Mutex::new(VecDeque::with_capacity(LLM_QUEUE_CAPACITY)), Condvar::new()),
@@ -1204,6 +1495,11 @@ impl TrackaEngine {
         let sub_core = Arc::clone(&core);
         ingest.subscribe(Arc::new(move |envelope: &RawHookEnvelope| {
             sub_core.handle_raw_envelope(envelope);
+        }));
+
+        let gate_core = Arc::clone(&core);
+        ingest.set_approval_gate_handler(Arc::new(move |envelope: &RawHookEnvelope| {
+            gate_core.handle_approval_gate_request(envelope)
         }));
 
         // Immediately replay any hook events spooled while TrackA Desktop was waking up
@@ -1730,6 +2026,133 @@ impl TrackaEngine {
         )
     }
 
+    /// Computes live zero-token Workspace Situation Snapshots with cross-agent file collision detection.
+    pub fn get_workspace_briefs(&self) -> Vec<WorkspaceBriefSnapshot> {
+        build_workspace_briefs(
+            &self.core.store,
+            Some(&self.core.git_diff_cache),
+            now_epoch_ms(),
+        )
+    }
+
+    /// Synthesizes selected sessions (or an entire workspace) into a structured 4-part brief cached in SQLite.
+    pub fn synthesize_sessions(
+        &self,
+        session_ids: &[String],
+        scope_kind: &str,
+        scope_key: &str,
+        use_llm: bool,
+        force_refresh: bool,
+    ) -> Result<CrossSessionSynthesis, String> {
+        let settings = self.get_settings();
+        synthesize_sessions(
+            &self.core.store,
+            Some(&self.core.git_diff_cache),
+            &settings,
+            self.core.vault.as_ref(),
+            session_ids,
+            scope_kind,
+            scope_key,
+            use_llm,
+            force_refresh,
+        )
+    }
+
+    /// Exports a merged, secret-scrubbed multi-session handoff prompt (optionally LLM-compressed).
+    pub fn export_multi_session_handoff(
+        &self,
+        session_ids: &[String],
+        use_llm: bool,
+    ) -> Result<String, String> {
+        let settings = self.get_settings();
+        build_multi_session_handoff(
+            &self.core.store,
+            Some(&self.core.git_diff_cache),
+            &settings,
+            self.core.vault.as_ref(),
+            session_ids,
+            use_llm,
+        )
+    }
+
+    pub fn list_recent_syntheses(&self, limit: usize) -> Vec<CrossSessionSynthesis> {
+        self.core
+            .store
+            .list_recent_syntheses(limit)
+            .unwrap_or_default()
+    }
+
+    pub fn update_session_window_hwnd(&self, session_id: &str, hwnd: usize) -> bool {
+        self.core
+            .store
+            .update_session_window_hwnd(session_id, hwnd)
+            .unwrap_or(false)
+    }
+
+    pub fn on_approvals_changed(&self, callback: ApprovalsChangedCallback) {
+        if let Ok(mut list) = self.core.approvals_listeners.lock() {
+            list.push(callback);
+        }
+    }
+
+    pub fn list_pending_approvals(&self) -> Vec<PendingApprovalView> {
+        self.core.snapshot_pending_approvals()
+    }
+
+    pub fn resolve_pending_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalGateDecision,
+        reason: Option<String>,
+    ) -> bool {
+        self.core
+            .resolve_pending_approval_inner(approval_id, decision, reason)
+    }
+
+    pub fn get_quick_reply_capabilities(
+        &self,
+        session_id: &str,
+    ) -> Result<QuickReplyCapability, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let settings = self.get_settings();
+        Ok(self.core.quick_reply.inspect_capabilities(
+            &session,
+            &settings,
+            self.core.inspector.as_ref(),
+        ))
+    }
+
+    pub fn dispatch_quick_reply(
+        &self,
+        session_id: &str,
+        text: &str,
+        route_override: Option<&str>,
+        platform: &dyn PlatformBridge,
+        status_cb: Option<QuickReplyStatusCallback>,
+    ) -> Result<QuickReplyOutcome, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        let settings = self.get_settings();
+        let outcome = self.core.quick_reply.dispatch(
+            &session,
+            text,
+            route_override,
+            &settings,
+            platform,
+            self.core.inspector.as_ref(),
+            status_cb,
+        )?;
+        let _ = self.mark_read(session_id);
+        Ok(outcome)
+    }
+
+    pub fn cancel_quick_reply(&self, session_id: &str) -> bool {
+        self.core.quick_reply.cancel(session_id)
+    }
+
     pub fn adapters_dir(&self) -> PathBuf {
         self.core.custom_adapters_dir()
     }
@@ -1948,6 +2371,8 @@ impl TrackaEngine {
     }
 
     pub fn shutdown(&mut self) {
+        self.core.cancel_all_pending_approvals();
+        self.core.quick_reply.cancel_all();
         self.watchdog_stop.store(true, Ordering::SeqCst);
         {
             // Hold `llm_queue` mutex while toggling `llm_stop` + calling `notify_all()`

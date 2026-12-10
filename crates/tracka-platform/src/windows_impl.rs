@@ -1,17 +1,22 @@
 use crate::{
-    FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorChangeCallback, MonitorRect,
-    NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
+    parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
+    select_unique_session_match, FocusOutcome, ForegroundCallback, ForegroundInfo,
+    MonitorChangeCallback, MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge,
+    PlatformError, WindowCandidate,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracka_protocol::HostWindowRef;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE,
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -21,6 +26,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint,
     MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -34,8 +42,18 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, SetWinEventHook, TreeScope_Descendants, HWINEVENTHOOK,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId,
+    UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_CONTROL, VK_V,
+};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -330,6 +348,7 @@ fn query_window_info(hwnd: HWND) -> Option<ForegroundInfo> {
     }
 }
 
+#[derive(Clone)]
 struct EnumWindowEntry {
     hwnd: HWND,
     pid: u32,
@@ -637,6 +656,272 @@ fn write_win32_clipboard_utf16(text: &str) -> Result<bool, PlatformError> {
     Ok(true)
 }
 
+const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+struct ComScope {
+    should_uninit: bool,
+}
+
+impl ComScope {
+    fn enter() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn try_activate_terminal_pane(pane_tag: &str) -> bool {
+    let Some((kind, id)) = parse_valid_terminal_pane(pane_tag) else {
+        return false;
+    };
+    match kind {
+        "wezterm" => {
+            let mut cmd = Command::new("wezterm");
+            cmd.args(["cli", "activate-pane", "--pane-id", id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW_FLAG);
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        }
+        "tmux" => {
+            let mut c1 = Command::new("tmux");
+            c1.args(["select-window", "-t", id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW_FLAG);
+            let ok1 = c1.status().map(|s| s.success()).unwrap_or(false);
+            let mut c2 = Command::new("tmux");
+            c2.args(["select-pane", "-t", id])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW_FLAG);
+            let ok2 = c2.status().map(|s| s.success()).unwrap_or(false);
+            ok1 || ok2
+        }
+        _ => false,
+    }
+}
+
+fn uia_select_or_invoke(elem: &IUIAutomationElement) -> bool {
+    unsafe {
+        if let Ok(pat) =
+            elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if pat.Select().is_ok() {
+                return true;
+            }
+        }
+        if let Ok(pat) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        {
+            if pat.Invoke().is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Uses native Win32 UI Automation (`IUIAutomation`) to find and select the exact matching
+/// `TabItem` across one or more open `WindowsTerminal.exe` windows (v0.4 Session-Accurate Jump).
+fn try_switch_windows_terminal_tab(
+    wt_windows: &[EnumWindowEntry],
+    target: &HostWindowRef,
+) -> Option<HWND> {
+    if wt_windows.is_empty() {
+        return None;
+    }
+    let _com = ComScope::enter();
+    let uia: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
+    let tab_cond = unsafe {
+        uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TabItemControlTypeId.0),
+        )
+        .ok()?
+    };
+
+    let mut best: Option<(u32, HWND, IUIAutomationElement)> = None;
+    let deadline = Instant::now() + Duration::from_millis(140);
+
+    for win in wt_windows {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(root) = (unsafe { uia.ElementFromHandle(win.hwnd) }) else {
+            continue;
+        };
+        let Ok(arr) = (unsafe { root.FindAll(TreeScope_Descendants, &tab_cond) }) else {
+            continue;
+        };
+        let len = unsafe { arr.Length().unwrap_or(0) };
+        for i in 0..len {
+            let Ok(item) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            let name = unsafe {
+                item.CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            };
+            let sc = score_terminal_tab_title(&name, target);
+            if sc >= 180 {
+                let replace = best.as_ref().map(|(b, _, _)| sc > *b).unwrap_or(true);
+                if replace {
+                    best = Some((sc, win.hwnd, item));
+                }
+            }
+        }
+    }
+
+    let (_score, hwnd, elem) = best?;
+    activate_hwnd(hwnd);
+    if uia_select_or_invoke(&elem) {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+/// Strictly bounded (`<= 140ms`, max 550 nodes, non-editor subtrees only) UIA lookup for single-window
+/// multi-conversation IDEs (`Antigravity.exe` / `Cursor.exe` / `Code.exe`).
+/// Only clicks when `session_title_hint` matches a UNIQUE sidebar/tab element (`match_count == 1`).
+fn try_switch_ide_conversation_via_uia(hwnd: HWND, session_title_hint: &str) -> bool {
+    if session_title_hint.trim().chars().count() < 4 {
+        return false;
+    }
+    let _com = ComScope::enter();
+    let Ok(uia) =
+        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return false;
+    };
+    let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
+        return false;
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(140);
+
+    let scan_once = |root: &IUIAutomationElement,
+                     budget_end: Instant|
+     -> (usize, Vec<(String, IUIAutomationElement)>) {
+        let mut stack: Vec<(IUIAutomationElement, u8)> = vec![(root.clone(), 0)];
+        let mut visited = 0usize;
+        let mut collected: Vec<(String, IUIAutomationElement)> = Vec::new();
+
+        while let Some((node, depth)) = stack.pop() {
+            if visited >= 550 || Instant::now() >= budget_end {
+                break;
+            }
+            visited += 1;
+
+            let ctrl_type = unsafe { node.CurrentControlType().unwrap_or_default() };
+            if depth > 0
+                && (ctrl_type == UIA_DocumentControlTypeId || ctrl_type == UIA_EditControlTypeId)
+            {
+                continue;
+            }
+
+            if depth > 0
+                && (ctrl_type == UIA_ListItemControlTypeId
+                    || ctrl_type == UIA_TreeItemControlTypeId
+                    || ctrl_type == UIA_TabItemControlTypeId
+                    || ctrl_type == UIA_ButtonControlTypeId)
+            {
+                let name = unsafe {
+                    node.CurrentName()
+                        .map(|b| b.to_string())
+                        .unwrap_or_default()
+                };
+                if name.trim().chars().count() >= 4 {
+                    collected.push((name, node.clone()));
+                }
+            }
+
+            if depth >= 12 {
+                continue;
+            }
+
+            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
+                let mut siblings = 0usize;
+                loop {
+                    stack.push((child.clone(), depth + 1));
+                    siblings += 1;
+                    if siblings >= 80 || Instant::now() >= budget_end {
+                        break;
+                    }
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        (visited, collected)
+    };
+
+    for attempt in 0..2 {
+        let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
+            return false;
+        };
+        let (visited, items) = scan_once(&root, deadline);
+        let names: Vec<String> = items.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(idx) = select_unique_session_match(&names, session_title_hint) {
+            if uia_select_or_invoke(&items[idx].1) {
+                return true;
+            }
+            return false;
+        }
+        if attempt == 0 && visited <= 4 && Instant::now() + Duration::from_millis(55) < deadline {
+            thread::sleep(Duration::from_millis(55));
+            continue;
+        }
+        break;
+    }
+    false
+}
+
+fn send_win32_ctrl_v() -> bool {
+    let make_key = |vk: VIRTUAL_KEY, key_up: bool| -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if key_up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
+    let inputs = [
+        make_key(VK_CONTROL, false),
+        make_key(VK_V, false),
+        make_key(VK_V, true),
+        make_key(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
+}
+
 impl PlatformBridge for Win32PlatformBridge {
     fn configure_transparent_undecorated_window(
         &self,
@@ -842,76 +1127,134 @@ impl PlatformBridge for Win32PlatformBridge {
     }
 
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError> {
+        let pane_switched = target
+            .terminal_pane_id
+            .as_deref()
+            .is_some_and(try_activate_terminal_pane);
+
         let windows = enumerate_visible_windows();
-        let host_lower = target
+        let ancestors = target
+            .agent_pid
+            .map(collect_ancestor_pids)
+            .unwrap_or_default();
+
+        // Tier 1: If target belongs to Windows Terminal (or a terminal with Windows Terminal open),
+        // search ALL open Windows Terminal tabs via Win32 UI Automation first so background tabs win!
+        let host_is_terminal = target
             .host_app
             .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let ws_lower = target
-            .workspace_matcher
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| s.len() >= 2);
-
-        // Tier 1: Exact App + Workspace Title Match (most accurate across multi-window IDEs & terminals)
-        if let Some(ref ws) = ws_lower {
-            if let Some(ref host) = host_lower {
-                if let Some(win) = windows.iter().find(|w| {
-                    (w.exe_lower == *host
-                        || (crate::is_terminal_exe(&w.exe_lower) && crate::is_terminal_exe(host)))
-                        && w.title.to_ascii_lowercase().contains(ws)
-                }) {
-                    activate_hwnd(win.hwnd);
-                    return Ok(FocusOutcome::FocusedExactWindow);
+            .map(|h| crate::is_terminal_exe(h))
+            .unwrap_or(false);
+        if host_is_terminal || target.host_app.is_none() {
+            let wt_windows: Vec<EnumWindowEntry> = windows
+                .iter()
+                .filter(|w| w.exe_lower == "windowsterminal.exe")
+                .cloned()
+                .collect();
+            if !wt_windows.is_empty()
+                && (target.session_title_hint.is_some()
+                    || target.workspace_matcher.is_some()
+                    || !target.workspace_ancestors.is_empty())
+            {
+                if try_switch_windows_terminal_tab(&wt_windows, target).is_some() {
+                    return Ok(FocusOutcome::FocusedExactSession);
                 }
-            }
-            // Also match title across known dev IDEs/terminals even if host_app was unknown
-            if let Some(win) = windows.iter().find(|w| {
-                let is_dev_app = matches!(
-                    w.exe_lower.as_str(),
-                    "cursor.exe" | "code.exe" | "antigravity.exe"
-                ) || crate::is_terminal_exe(&w.exe_lower);
-                is_dev_app && w.title.to_ascii_lowercase().contains(ws)
-            }) {
-                activate_hwnd(win.hwnd);
-                return Ok(FocusOutcome::FocusedExactWindow);
             }
         }
 
-        // Tier 2: IDE Deep-Link URI (e.g., `cursor://file/D:/Coding/App`)
+        // Tier 2: Score EVERY visible window deterministically (HWND > Ancestor PID > Session Title > Workspace > Ancestor Folder > App Fallback)
+        let mut best_win: Option<(u32, &EnumWindowEntry)> = None;
+        for w in &windows {
+            let cand = WindowCandidate {
+                hwnd: w.hwnd.0 as usize,
+                pid: w.pid,
+                exe_lower: &w.exe_lower,
+                title: &w.title,
+            };
+            let sc = score_window_candidate(&cand, target, &ancestors);
+            if sc > 0 {
+                let better = best_win.map(|(b, _)| sc > b).unwrap_or(true);
+                if better {
+                    best_win = Some((sc, w));
+                }
+            }
+        }
+
+        if let Some((score, win)) = best_win {
+            if score < 300 {
+                if let Some(ref uri) = target.deep_link_uri {
+                    if open_uri_via_shell(uri) {
+                        return Ok(FocusOutcome::OpenedViaDeepLink);
+                    }
+                }
+            }
+
+            activate_hwnd(win.hwnd);
+
+            if pane_switched {
+                return Ok(FocusOutcome::FocusedExactSession);
+            }
+
+            // Tier 3: For single-window multi-conversation IDEs (Antigravity / Cursor / VS Code),
+            // try strict unique-match UIA sidebar selection using `session_title_hint`.
+            let is_multi_conv_ide = matches!(
+                win.exe_lower.as_str(),
+                "antigravity.exe" | "cursor.exe" | "code.exe" | "windsurf.exe"
+            );
+            if is_multi_conv_ide {
+                if let Some(ref st) = target.session_title_hint {
+                    if try_switch_ide_conversation_via_uia(win.hwnd, st) {
+                        return Ok(FocusOutcome::FocusedExactSession);
+                    }
+                }
+            }
+
+            if score >= 740 {
+                return Ok(FocusOutcome::FocusedExactSession);
+            }
+            if score >= 300 {
+                return Ok(FocusOutcome::FocusedExactWindow);
+            }
+            return Ok(FocusOutcome::FocusedFallbackProcessWindow);
+        }
+
+        // Tier 4: No matching open window found — try workspace deep-link URI
         if let Some(ref uri) = target.deep_link_uri {
             if open_uri_via_shell(uri) {
                 return Ok(FocusOutcome::OpenedViaDeepLink);
             }
         }
 
-        // Tier 3: Process Ancestor Tree HWND or Host App fallback
-        if let Some(agent_pid) = target.agent_pid {
-            let ancestors = collect_ancestor_pids(agent_pid);
-            if let Some(win) = windows.iter().find(|w| ancestors.contains(&w.pid)) {
-                activate_hwnd(win.hwnd);
-                return Ok(FocusOutcome::FocusedFallbackProcessWindow);
-            }
-        }
-
-        if let Some(ref host) = host_lower {
-            if let Some(win) = windows.iter().find(|w| w.exe_lower == *host) {
-                activate_hwnd(win.hwnd);
-                return Ok(FocusOutcome::FocusedFallbackProcessWindow);
-            }
-            if crate::is_terminal_exe(host) {
-                if let Some(win) = windows
-                    .iter()
-                    .find(|w| crate::is_terminal_exe(&w.exe_lower))
-                {
-                    activate_hwnd(win.hwnd);
-                    return Ok(FocusOutcome::FocusedFallbackProcessWindow);
-                }
-            }
-        }
-
         Ok(FocusOutcome::NotFound)
+    }
+
+    fn send_paste_shortcut_if_foreground(
+        &self,
+        expected_host_app: Option<&str>,
+        expected_hwnd: Option<usize>,
+    ) -> Result<bool, PlatformError> {
+        // Brief settle delay after OS window activation before verifying active foreground window
+        thread::sleep(Duration::from_millis(170));
+        let Some(fg) = self.get_foreground_window_info() else {
+            return Ok(false);
+        };
+        if fg.process_id == std::process::id() {
+            return Ok(false);
+        }
+        let hwnd_ok = expected_hwnd.is_some_and(|h| h != 0 && fg.hwnd == h);
+        let app_ok = expected_host_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|exp| {
+                let fg_low = fg.app_name.to_ascii_lowercase();
+                let exp_low = exp.to_ascii_lowercase();
+                fg_low == exp_low
+                    || (crate::is_terminal_exe(&fg_low) && crate::is_terminal_exe(&exp_low))
+            });
+        if !hwnd_ok && !app_ok {
+            return Ok(false);
+        }
+        Ok(send_win32_ctrl_v())
     }
 
     fn focus_foreground_window(&self, target: &ForegroundInfo) -> Result<bool, PlatformError> {
