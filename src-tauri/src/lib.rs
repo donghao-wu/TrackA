@@ -1081,12 +1081,32 @@ fn cmd_toggle_drawer(app: AppHandle, state: State<'_, AppState>) {
     toggle_drawer_window(&app, state.platform.as_ref());
 }
 
-#[tauri::command]
-fn cmd_hide_drawer(app: AppHandle) {
+fn hide_drawer_and_restore_focus(app: &AppHandle) {
     if let Some(drawer) = app.get_webview_window("drawer") {
+        let was_visible = drawer.is_visible().unwrap_or(false);
         let _ = drawer.hide();
         let _ = app.emit("drawer:visibility_changed", false);
+        #[cfg(target_os = "macos")]
+        if was_visible {
+            if let Some(st) = app.try_state::<AppState>() {
+                let prev_fg = st
+                    .last_external_fg
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if let Some(fg) = prev_fg {
+                    let _ = st.platform.focus_foreground_window(&fg);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = was_visible;
     }
+}
+
+#[tauri::command]
+fn cmd_hide_drawer(app: AppHandle) {
+    hide_drawer_and_restore_focus(&app);
 }
 
 #[tauri::command]
@@ -1190,6 +1210,9 @@ fn cmd_set_pill_island_bounds(
     width: u32,
     height: u32,
 ) -> Result<IslandStageResponse, String> {
+    if state.user_hid_pill.load(Ordering::Relaxed) {
+        return Err("悬浮胶囊当前已隐藏".to_string());
+    }
     let Some(pill) = app.get_webview_window("pill") else {
         return Err("未找到胶囊窗口".to_string());
     };
@@ -1214,23 +1237,35 @@ fn cmd_set_pill_island_bounds(
     let stage_w = ((eff_logical_w as f64) * scale).round() as u32;
     let stage_h = ((eff_logical_h as f64) * scale).round() as u32;
 
+    // Query window & monitor geometry OUTSIDE `island_state.lock()` to prevent ABBA deadlock
+    // between `island_state` and macOS AppKit `_dispatch_main_q`.
+    let existing_resting = state
+        .island_state
+        .lock()
+        .map_err(|_| "island_state lock poisoned".to_string())?
+        .resting_rect;
+    let measured_rect = if let Some(saved) = existing_resting {
+        saved
+    } else {
+        let cur_pos = window_outer_pos_coords(&pill);
+        let cur_sz = window_outer_size_coords(&pill);
+        match (cur_pos, cur_sz) {
+            (Some((px, py)), Some((pw, ph))) => (px, py, pw, ph),
+            _ => compute_pill_initial_bounds(&pill, &state.engine, state.platform.as_ref()),
+        }
+    };
+
     let (resting_x, resting_y, resting_w, resting_h, dock_edge) = {
         let mut guard = state
             .island_state
             .lock()
             .map_err(|_| "island_state lock poisoned".to_string())?;
-        let base = if let Some(saved) = guard.resting_rect {
-            saved
-        } else {
-            let cur_pos = window_outer_pos_coords(&pill);
-            let cur_sz = window_outer_size_coords(&pill);
-            let fallback = compute_pill_initial_bounds(&pill, &state.engine, state.platform.as_ref());
-            let rect = match (cur_pos, cur_sz) {
-                (Some((px, py)), Some((pw, ph))) => (px, py, pw, ph),
-                _ => fallback,
-            };
-            guard.resting_rect = Some(rect);
-            rect
+        let base = match guard.resting_rect {
+            Some(saved) => saved,
+            None => {
+                guard.resting_rect = Some(measured_rect);
+                measured_rect
+            }
         };
         guard.mode = mode;
         guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
@@ -1330,14 +1365,21 @@ fn cmd_restore_pill_resting_bounds(
         }
         _ => {
             if let Some((ox, oy, ow, oh)) = saved_rect {
-                let (nx, ny) = if ow.abs_diff(target_w) > 2 || oh.abs_diff(target_h) > 2 {
-                    state
-                        .platform
-                        .compute_morphed_pill_pos(ox, oy, ow, oh, target_w, target_h)
-                } else {
+                let (nx, ny) = if ow.abs_diff(target_w) <= 2 && oh.abs_diff(target_h) <= 2 {
                     state
                         .platform
                         .clamp_to_visible_monitors(ox, oy, target_w, target_h)
+                } else if settings.pill_x.is_some() && settings.pill_y.is_some() {
+                    let (ix, iy, _, _) = compute_pill_initial_bounds(
+                        &pill,
+                        &state.engine,
+                        state.platform.as_ref(),
+                    );
+                    (ix, iy)
+                } else {
+                    state
+                        .platform
+                        .compute_morphed_pill_pos(ox, oy, ow, oh, target_w, target_h)
                 };
                 (nx, ny, None)
             } else {
@@ -1776,8 +1818,10 @@ fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, platform: &
         }
     };
 
+    let mut was_expanded = false;
     if let Some(st) = app.try_state::<AppState>() {
         if let Ok(mut guard) = st.island_state.lock() {
+            was_expanded = guard.mode != IslandStageMode::Resting;
             guard.mode = IslandStageMode::Resting;
             guard.resting_rect = None;
             guard.docked_side = next_side;
@@ -1793,8 +1837,75 @@ fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, platform: &
             set_window_size_coords(&pill, tw, th);
         }
     }
+    if was_expanded {
+        let _ = app.emit("pill:force_resting", ());
+    }
     let dock_info = build_pill_dock_info(&settings.pill_style, next_side, platform);
     let _ = app.emit("pill:dock_changed", &dock_info);
+}
+
+/// Handles monitor hot-plug / resolution / Dock changes safely even while the Dynamic Island
+/// is expanded: rescues off-screen pills onto active monitors without clipping open cards
+/// during benign macOS Dock hide/show `visibleFrame` updates.
+fn handle_monitor_reconfiguration(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    let settings = engine.get_settings();
+    let mode = app
+        .try_state::<AppState>()
+        .and_then(|st| st.island_state.lock().ok().map(|g| g.mode))
+        .unwrap_or(IslandStageMode::Resting);
+
+    if settings.pill_style == "notch_island" {
+        let scale = window_coord_scale(&pill);
+        let (tw, th) = desired_pill_physical_dims(scale, engine, platform);
+        let (nx, ny) = platform.compute_notch_island(tw, th);
+        if mode == IslandStageMode::Resting {
+            if let (Some((px, py)), Some((pw, ph))) = (
+                window_outer_pos_coords(&pill),
+                window_outer_size_coords(&pill),
+            ) {
+                if px.abs_diff(nx) > 2
+                    || py.abs_diff(ny) > 2
+                    || pw.abs_diff(tw) > 2
+                    || ph.abs_diff(th) > 2
+                {
+                    reposition_pill_for_style(app, engine, platform);
+                }
+            }
+        } else if let (Some((px, py)), Some((pw, _))) = (
+            window_outer_pos_coords(&pill),
+            window_outer_size_coords(&pill),
+        ) {
+            let cur_center_x = px + (pw as i32) / 2;
+            let expected_center_x = nx + (tw as i32) / 2;
+            if cur_center_x.abs_diff(expected_center_x) > 4 || py.abs_diff(ny) > 4 {
+                reposition_pill_for_style(app, engine, platform);
+            }
+        }
+        return;
+    }
+
+    if mode != IslandStageMode::Resting {
+        if let (Some((px, py)), Some((pw, ph))) = (
+            window_outer_pos_coords(&pill),
+            window_outer_size_coords(&pill),
+        ) {
+            let (cx, cy) = platform.clamp_to_visible_monitors(px, py, pw, ph);
+            if cx.abs_diff(px) > 2 || cy.abs_diff(py) > 2 {
+                // Secondary monitor was unplugged while expanded -> collapse cleanly onto remaining display
+                reposition_pill_for_style(app, engine, platform);
+            }
+        }
+        return;
+    }
+
+    snap_and_save_pill(app, engine, platform);
 }
 
 fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
@@ -1867,16 +1978,19 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
             }
         }
 
-        // Canonicalize saved coordinates to calm-pill dimensions so right-anchored
+        // Canonicalize saved coordinates to calm-pill dimensions for classic capsule mode so right-anchored
         // alert/multi-agent expansion never drifts leftward across app restarts or hide/show cycles.
-        let scale = window_coord_scale(&pill);
-        let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
-        let (canon_x, canon_y) =
+        let (canon_x, canon_y) = if settings_cur.pill_style == "orb" {
+            (cx, cy)
+        } else {
+            let scale = window_coord_scale(&pill);
+            let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
             if pw.abs_diff(calm_w) > 2 || ph.abs_diff(calm_h) > 2 {
                 platform.compute_morphed_pill_pos(cx, cy, pw, ph, calm_w, calm_h)
             } else {
                 (cx, cy)
-            };
+            }
+        };
 
         let mut settings = engine.get_settings();
         if settings.pill_x != Some(canon_x) || settings.pill_y != Some(canon_y) {
@@ -1921,6 +2035,19 @@ fn compute_pill_initial_bounds(
         });
         let (dx, dy, _) = platform.compute_edge_dock(bx, by, target_w, target_h, None);
         return (dx, dy, target_w, target_h);
+    }
+
+    if settings.pill_style == "orb" {
+        let (bx, by) = if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
+            platform.clamp_to_visible_monitors(sx, sy, target_w, target_h)
+        } else if let Some(primary) = platform.monitor_work_rects().first() {
+            let rx = (primary.right - (target_w as i32) - 24).max(primary.left + 16);
+            let ry = primary.top + 48;
+            (rx, ry)
+        } else {
+            (48, 64)
+        };
+        return (bx, by, target_w, target_h);
     }
 
     let (base_x, base_y) = if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
@@ -1984,9 +2111,16 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
             let (dx, dy, _) = platform.compute_edge_dock(cur_x, cur_y, target_w, target_h, pref);
             (dx, dy)
         }
-        _ => platform.compute_morphed_pill_pos(
-            cur_x, cur_y, cur_w, cur_h, target_w, target_h,
-        ),
+        _ => {
+            if settings.pill_x.is_some() && settings.pill_y.is_some() {
+                let (ix, iy, _, _) = compute_pill_initial_bounds(&pill, engine, platform);
+                (ix, iy)
+            } else {
+                platform.compute_morphed_pill_pos(
+                    cur_x, cur_y, cur_w, cur_h, target_w, target_h,
+                )
+            }
+        }
     };
 
     mark_pill_programmatic_move(app);
@@ -2017,19 +2151,39 @@ fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
-    let (tx, ty, tw, th) = compute_pill_initial_bounds(&pill, engine, platform);
     let settings = engine.get_settings();
+    let prev_side = app
+        .try_state::<AppState>()
+        .and_then(|st| st.island_state.lock().ok().and_then(|g| g.docked_side));
+
+    let (mut tx, mut ty, tw, th) = compute_pill_initial_bounds(&pill, engine, platform);
+    let next_side = if settings.pill_style == "edge_dock" {
+        let (dx, dy, side) = platform.compute_edge_dock(tx, ty, tw, th, prev_side);
+        tx = dx;
+        ty = dy;
+        Some(side)
+    } else {
+        None
+    };
+
+    let mut was_expanded = false;
     if let Some(st) = app.try_state::<AppState>() {
         if let Ok(mut guard) = st.island_state.lock() {
+            was_expanded = guard.mode != IslandStageMode::Resting;
             guard.mode = IslandStageMode::Resting;
             guard.resting_rect = None;
             guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
-            if settings.pill_style == "edge_dock" {
-                let (_, _, side) = platform.compute_edge_dock(tx, ty, tw, th, guard.docked_side);
+            if let Some(side) = next_side {
                 guard.docked_side = Some(side);
             }
         }
     }
+    if was_expanded {
+        let _ = app.emit("pill:force_resting", ());
+    }
+    let dock_info = build_pill_dock_info(&settings.pill_style, next_side, platform);
+    let _ = app.emit("pill:dock_changed", &dock_info);
+
     if let Some(handle) = native_window_handle(&pill) {
         let _ = platform.resize_and_move_non_activating_pill(handle, tx, ty, tw, th);
         let _ = platform.show_non_activating_pill(handle, tx, ty);
@@ -2046,6 +2200,17 @@ fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge) {
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
+    let mut was_expanded = false;
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = st.island_state.lock() {
+            was_expanded = guard.mode != IslandStageMode::Resting;
+            guard.mode = IslandStageMode::Resting;
+            guard.resting_rect = None;
+        }
+    }
+    if was_expanded {
+        let _ = app.emit("pill:force_resting", ());
+    }
     if let Some(handle) = native_window_handle(&pill) {
         let _ = platform.hide_pill_window(handle);
         let _ = app.emit("pill:visibility_changed", false);
@@ -2185,8 +2350,7 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
     };
 
     if drawer.is_visible().unwrap_or(false) {
-        let _ = drawer.hide();
-        let _ = app.emit("drawer:visibility_changed", false);
+        hide_drawer_and_restore_focus(app);
         return;
     }
 
@@ -2239,14 +2403,23 @@ fn emit_island_transition_event(
     if settings.notification_style == "native" {
         return;
     }
-    if !suppressed_by_focus {
-        if let Some(st) = app.try_state::<AppState>() {
-            if !st.user_hid_pill.load(Ordering::Relaxed) {
-                if let Some(pill) = app.get_webview_window("pill") {
-                    if !pill_is_visible(&pill, platform) {
-                        st.idle_stealth_until_active.store(false, Ordering::Relaxed);
-                        show_pill_silently(app, engine, platform);
-                    }
+    if let Some(st) = app.try_state::<AppState>() {
+        if st.user_hid_pill.load(Ordering::Relaxed) {
+            return;
+        }
+        let hide_for_fs = settings.hide_pill_in_fullscreen
+            && platform
+                .get_foreground_window_info()
+                .map(|fg| fg.is_fullscreen)
+                .unwrap_or(false);
+        if hide_for_fs {
+            return;
+        }
+        if !suppressed_by_focus {
+            if let Some(pill) = app.get_webview_window("pill") {
+                if !pill_is_visible(&pill, platform) {
+                    st.idle_stealth_until_active.store(false, Ordering::Relaxed);
+                    show_pill_silently(app, engine, platform);
                 }
             }
         }
@@ -2827,6 +3000,39 @@ pub fn run() {
                 Arc::clone(&idle_stealth_until_active),
             )?;
 
+            let hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>> =
+                Arc::new(RwLock::new(Vec::new()));
+            let hotkey_recording = Arc::new(AtomicBool::new(false));
+            let jump_tracker = Arc::new(Mutex::new(PingPongJumpTracker::default()));
+            let last_external_fg: Arc<Mutex<Option<ForegroundInfo>>> = Arc::new(Mutex::new(None));
+            if let Some(init_fg) = platform.get_foreground_window_info() {
+                if init_fg.process_id != std::process::id() && init_fg.hwnd != 0 {
+                    if let Ok(mut guard) = last_external_fg.lock() {
+                        *guard = Some(init_fg);
+                    }
+                }
+            }
+
+            // Register AppState BEFORE showing windows, attaching watchers, or draining spooled events
+            // so `app.try_state::<AppState>()` is immediately available everywhere during startup.
+            app.manage(AppState {
+                engine: Arc::clone(&engine),
+                platform: Arc::clone(&platform),
+                drawer_pinned: Arc::clone(&drawer_pinned),
+                drawer_fullscreen: Arc::clone(&drawer_fullscreen),
+                drawer_restore_bounds: Arc::clone(&drawer_restore_bounds),
+                user_hid_pill: Arc::clone(&user_hid_pill),
+                idle_stealth_until_active: Arc::clone(&idle_stealth_until_active),
+                hotkey_bindings: Arc::clone(&hotkey_bindings),
+                hotkey_recording: Arc::clone(&hotkey_recording),
+                tray_hotkey_items: Mutex::new(Some(tray_hotkey_items)),
+                jump_tracker: Arc::clone(&jump_tracker),
+                last_external_fg: Arc::clone(&last_external_fg),
+                island_state: Arc::new(Mutex::new(PillIslandState::default())),
+                island_event_seq: Arc::new(AtomicU64::new(0)),
+            });
+            refresh_tray_appearance(&handle, &engine);
+
             // Configure Win32 non-activating pill & clamped screen position WHILE HIDDEN,
             // then reveal strictly via Win32 `SW_SHOWNOACTIVATE` (NEVER Tauri's `SW_SHOW`) so
             // fullscreen videos never lose foreground focus and never pop up the Windows taskbar!
@@ -2908,11 +3114,7 @@ pub fn run() {
             let mon_platform = Arc::clone(&platform);
             let _ = platform.start_monitor_watcher(Arc::new(move |_monitors| {
                 if let Some(eng) = mon_engine.upgrade() {
-                    if eng.get_settings().pill_style == "notch_island" {
-                        reposition_pill_for_style(&mon_handle, &eng, mon_platform.as_ref());
-                    } else {
-                        snap_and_save_pill(&mon_handle, &eng, mon_platform.as_ref());
-                    }
+                    handle_monitor_reconfiguration(&mon_handle, &eng, mon_platform.as_ref());
                 }
             }));
 
@@ -2926,23 +3128,6 @@ pub fn run() {
                 };
                 let _ = hover_handle.emit_to(label, event_name, ev);
             }));
-
-            // Register Customizable 3 Global Shortcuts:
-            // - Toggle Drawer (default Alt+Shift+A)
-            // - Batch Ping-Pong Instant Jump (default Alt+Shift+J)
-            // - Toggle Floating Pill without visiting system tray (default Alt+Shift+P)
-            let hotkey_bindings: Arc<RwLock<Vec<(Shortcut, HotkeyAction)>>> =
-                Arc::new(RwLock::new(Vec::new()));
-            let hotkey_recording = Arc::new(AtomicBool::new(false));
-            let jump_tracker = Arc::new(Mutex::new(PingPongJumpTracker::default()));
-            let last_external_fg: Arc<Mutex<Option<ForegroundInfo>>> = Arc::new(Mutex::new(None));
-            if let Some(init_fg) = platform.get_foreground_window_info() {
-                if init_fg.process_id != std::process::id() && init_fg.hwnd != 0 {
-                    if let Ok(mut guard) = last_external_fg.lock() {
-                        *guard = Some(init_fg);
-                    }
-                }
-            }
 
             // Auto-hide drawer when clicking outside (unless pinned or fullscreen), persist user-resized
             // floating drawer dimensions (400ms Condvar debounce), and restore hotkeys on blur (AUD-07).
@@ -3258,22 +3443,6 @@ pub fn run() {
                 }
             }));
 
-            app.manage(AppState {
-                engine,
-                platform,
-                drawer_pinned,
-                drawer_fullscreen,
-                drawer_restore_bounds,
-                user_hid_pill,
-                idle_stealth_until_active,
-                hotkey_bindings,
-                hotkey_recording,
-                tray_hotkey_items: Mutex::new(Some(tray_hotkey_items)),
-                jump_tracker,
-                last_external_fg,
-                island_state: Arc::new(Mutex::new(PillIslandState::default())),
-                island_event_seq: Arc::new(AtomicU64::new(0)),
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

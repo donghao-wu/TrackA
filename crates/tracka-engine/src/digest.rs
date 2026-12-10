@@ -82,11 +82,19 @@ pub fn build_daily_digest(
         ),
     };
 
-    let sessions: Vec<SessionRecord> = store
+    let raw_sessions = store
         .list_sessions_in_time_range(start_ms, end_ms)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let in_range_ids: std::collections::HashSet<String> =
+        raw_sessions.iter().map(|s| s.session_id.clone()).collect();
+    let sessions: Vec<SessionRecord> = raw_sessions
         .into_iter()
-        .filter(|s| s.parent_session_id.is_none())
+        .filter(|s| match s.parent_session_id.as_deref() {
+            None => true,
+            Some(pid) => {
+                !in_range_ids.contains(pid) && store.get_session(pid).ok().flatten().is_none()
+            }
+        })
         .collect();
 
     let range_totals = store

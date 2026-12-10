@@ -19,20 +19,32 @@ export function SlidingTabBar<T extends string>({
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [ink, setInk] = useState<{ left: number; width: number } | null>(null);
 
+  const itemsSignature = items
+    .map((it) => `${it.id}:${it.label}:${it.badge ?? ""}`)
+    .join("|");
+
   useLayoutEffect(() => {
     const update = () => {
       const el = itemRefs.current[activeId];
       if (!el) return;
-      setInk({ left: el.offsetLeft, width: el.offsetWidth });
+      const left = el.offsetLeft;
+      const width = el.offsetWidth;
+      setInk((prev) =>
+        prev && prev.left === left && prev.width === width ? prev : { left, width },
+      );
     };
     update();
     const ro =
       typeof ResizeObserver !== "undefined" && containerRef.current
         ? new ResizeObserver(update)
         : null;
-    if (ro && containerRef.current) ro.observe(containerRef.current);
+    if (ro && containerRef.current) {
+      ro.observe(containerRef.current);
+      const activeEl = itemRefs.current[activeId];
+      if (activeEl) ro.observe(activeEl);
+    }
     return () => ro?.disconnect();
-  }, [activeId, items]);
+  }, [activeId, itemsSignature]);
 
   return (
     <div ref={containerRef} className="relative flex h-full items-center gap-4">
@@ -97,20 +109,32 @@ export function SlidingSegmented<T extends string | number>({
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [thumb, setThumb] = useState<{ left: number; width: number } | null>(null);
 
+  const itemsSignature = items
+    .map((it) => `${String(it.id)}:${it.label}`)
+    .join("|");
+
   useLayoutEffect(() => {
     const update = () => {
       const el = itemRefs.current[String(value)];
       if (!el) return;
-      setThumb({ left: el.offsetLeft, width: el.offsetWidth });
+      const left = el.offsetLeft;
+      const width = el.offsetWidth;
+      setThumb((prev) =>
+        prev && prev.left === left && prev.width === width ? prev : { left, width },
+      );
     };
     update();
     const ro =
       typeof ResizeObserver !== "undefined" && containerRef.current
         ? new ResizeObserver(update)
         : null;
-    if (ro && containerRef.current) ro.observe(containerRef.current);
+    if (ro && containerRef.current) {
+      ro.observe(containerRef.current);
+      const activeEl = itemRefs.current[String(value)];
+      if (activeEl) ro.observe(activeEl);
+    }
     return () => ro?.disconnect();
-  }, [value, items]);
+  }, [value, itemsSignature]);
 
   const btnHeight = size === "xs" ? "h-5.5 px-2 text-[10.5px]" : "h-6 px-2.5 text-[11px]";
 

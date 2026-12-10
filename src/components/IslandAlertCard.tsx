@@ -1,4 +1,4 @@
-import { useState, type WheelEvent } from "react";
+import { useEffect, useState, type WheelEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
@@ -102,6 +102,11 @@ export function IslandAlertCard({
   const [simNotice, setSimNotice] = useState<string | null>(null);
   const safeIdx = Math.min(Math.max(activeIndex, 0), Math.max(queue.length - 1, 0));
   const item = queue[safeIdx];
+
+  useEffect(() => {
+    setSimNotice(null);
+  }, [item?.event_id]);
+
   if (!item) return null;
 
   const s = item.session;
@@ -128,7 +133,7 @@ export function IslandAlertCard({
     `${formatAgentLabel(s.agent)} 状态已更新`;
 
   const secondaryMeta = (() => {
-    if (simNotice) return simNotice;
+    if (item.is_simulation && simNotice) return simNotice;
     if (item.is_simulation) {
       return "演练提醒 · 悬停自动暂停倒计时";
     }

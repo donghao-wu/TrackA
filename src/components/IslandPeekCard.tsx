@@ -52,9 +52,9 @@ function statusMeta(s: SessionRecord): {
 
 export function computePeekStageHeight(activeCount: number): number {
   const rows = Math.min(Math.max(activeCount, 1), 4);
-  if (activeCount === 0) return 108;
-  // Header 34 + rows * 34 + footer 34 + padding 14
-  return Math.min(234, 82 + rows * 34);
+  if (activeCount === 0) return 118;
+  // Header 34 + rows * 34 + footer 34 + stage padding & border 24
+  return Math.min(244, 92 + rows * 34);
 }
 
 interface IslandPeekCardProps {
@@ -70,8 +70,10 @@ export function IslandPeekCard({
   nowMs,
   onClosePeek,
 }: IslandPeekCardProps) {
-  const activeSessions = sessions
-    .filter((s) => !s.flags.archived && !s.parent_session_id)
+  const nonArchived = sessions.filter((s) => !s.flags.archived);
+  const activeIds = new Set(nonArchived.map((s) => s.session_id));
+  const activeSessions = nonArchived
+    .filter((s) => !s.parent_session_id || !activeIds.has(s.parent_session_id))
     .sort(
       (a, b) =>
         sessionSortWeight(b) - sessionSortWeight(a) ||

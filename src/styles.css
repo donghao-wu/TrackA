@@ -198,6 +198,42 @@
   --logo-mono-dim: rgba(17, 24, 39, 0.25);
 }
 
+/* Hardware MacBook Notch override: physical camera housing is always pitch-black,
+   so enforce high-contrast obsidian tokens even when the user's Drawer uses the Light theme */
+.island-notch-dark {
+  --shell: rgba(5, 6, 8, 0.98);
+  --shell-solid: #0b0c0f;
+  --shell-pill: #000000;
+  --shell-pill-calm: #000000;
+  --well: #15171c;
+  --hover: #1f2229;
+  --hairline: rgba(255, 255, 255, 0.1);
+  --rim: rgba(255, 255, 255, 0.2);
+  --ink: #f4f4f5;
+  --ink-2: #a1a1aa;
+  --ink-3: #71717a;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-border: rgba(56, 189, 248, 0.36);
+  --hud-color-scheme: dark;
+  --st-running: #38bdf8;
+  --st-running-soft: rgba(56, 189, 248, 0.14);
+  --st-running-border: rgba(56, 189, 248, 0.36);
+  --st-done: #3da678;
+  --st-done-soft: rgba(61, 166, 120, 0.14);
+  --st-done-border: rgba(61, 166, 120, 0.36);
+  --st-wait: #e5a93c;
+  --st-wait-soft: rgba(229, 169, 60, 0.15);
+  --st-wait-border: rgba(229, 169, 60, 0.42);
+  --st-error: #e05a6d;
+  --st-error-soft: rgba(224, 90, 109, 0.15);
+  --st-error-border: rgba(224, 90, 109, 0.44);
+  --st-idle: #6c6c75;
+  --logo-mono: #f4f4f5;
+  --logo-mono-mid: rgba(244, 244, 245, 0.62);
+  --logo-mono-dim: rgba(244, 244, 245, 0.28);
+}
+
 /* ---------- 6 Local CJK + Latin + Mono Typography Presets ---------- */
 
 [data-font="editorial"] {
@@ -718,6 +754,7 @@ details.session-details:not([open])::details-content {
   transition:
     width var(--t-morph) var(--ease-spring),
     height var(--t-morph) var(--ease-spring),
+    padding-top var(--t-morph) var(--ease-spring),
     border-radius var(--t-morph) var(--ease-smooth),
     background-color 180ms ease-out,
     border-color 180ms ease-out,

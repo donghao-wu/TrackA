@@ -219,8 +219,12 @@ export function UsageAnalyticsView({
   const trend = report?.daily_trend ?? [];
   const byAgent = report?.by_agent ?? [];
   const byProject = report?.by_project ?? [];
-  const activeDayMs = report?.selected_day_start_ms ?? selectedDayStartMs;
-  const activeDayLabel = report?.selected_day_label ?? null;
+  const activeDayMs =
+    selectedDayStartMs !== null
+      ? (report?.selected_day_start_ms ?? selectedDayStartMs)
+      : null;
+  const activeDayLabel =
+    activeDayMs !== null ? (report?.selected_day_label ?? null) : null;
 
   const maxTrendTokens = useMemo(
     () => Math.max(1, ...trend.map((b) => b.total_tokens)),
@@ -455,7 +459,7 @@ export function UsageAnalyticsView({
 
           <div
             className="flex h-16 items-end gap-[3px]"
-            onPointerLeave={() => setHoveredDayStartMs(null)}
+            onMouseLeave={() => setHoveredDayStartMs(null)}
           >
             {trend.map((b, idx) => {
               const isToday = idx === trend.length - 1;
@@ -511,7 +515,7 @@ export function UsageAnalyticsView({
                 >
                   <button
                     type="button"
-                    onPointerEnter={() => setHoveredDayStartMs(b.day_start_ms)}
+                    onMouseEnter={() => setHoveredDayStartMs(b.day_start_ms)}
                     onClick={() => handleClickDayBar(b)}
                     aria-label={`查看 ${b.day_label} 用量明细`}
                     aria-pressed={isSelected}
@@ -701,7 +705,13 @@ export function UsageAnalyticsView({
                   2,
                   Math.round((proj.total_tokens / maxProjectTokens) * 100),
                 );
-                const cleanName = proj.project_name.replace(/\s+\([^)]*\)$/, "");
+                const cleanName = proj.workspace_path
+                  ? proj.workspace_path
+                      .replace(/\\/g, "/")
+                      .replace(/\/+$/, "")
+                      .split("/")
+                      .pop() || proj.project_name
+                  : proj.project_name.replace(/\s+\([^)]*\)$/, "");
                 return (
                   <HudTooltip
                     key={proj.project_name}

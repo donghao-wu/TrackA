@@ -89,12 +89,27 @@ export function HudTooltip({
     setPos(null);
   };
 
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = () => {
+      clearTimer();
+      setOpen(false);
+      setPos(null);
+    };
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [open]);
+
   return (
     <span
       ref={triggerRef}
-      onPointerEnter={handleEnter}
-      onPointerLeave={handleLeave}
-      onPointerDown={handleLeave}
+      onMouseEnter={handleEnter}
+      onMouseLeave={handleLeave}
+      onMouseDown={handleLeave}
       className={`inline-flex ${className}`}
     >
       {children}

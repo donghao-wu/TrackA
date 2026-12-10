@@ -43,6 +43,7 @@ import { SlidingSegmented, SlidingTabBar } from "./SlidingTabs";
 import { UsageAnalyticsView } from "./UsageAnalyticsView";
 import {
   buildWorkspaceGroups,
+  normalizeWorkspaceKey,
   WorkspaceGroupList,
 } from "./WorkspaceGroupList";
 
@@ -82,11 +83,17 @@ function partitionSessionTree(list: SessionRecord[]): {
       if (!parentRec?.parent_session_id) break;
       anchor = parentRec.parent_session_id;
     }
-    const bucket = childrenByParent.get(anchor);
-    if (bucket) {
-      bucket.push(s);
+    if (rootSet.has(anchor)) {
+      const bucket = childrenByParent.get(anchor);
+      if (bucket) {
+        bucket.push(s);
+      } else {
+        childrenByParent.set(anchor, [s]);
+      }
     } else {
-      childrenByParent.set(anchor, [s]);
+      // Orphan subagent whose parent is absent/archived in this view -> surface as visible root
+      roots.push(s);
+      rootSet.add(s.session_id);
     }
   }
 
@@ -143,10 +150,14 @@ export function DrawerView({
   >({});
   const [kbdFeedback, setKbdFeedback] = useState<string | null>(null);
   const [todayUsage, setTodayUsage] = useState<UsageTotals | null>(null);
-  const [enterNonce, setEnterNonce] = useState(0);
   const [pulsedSessionId, setPulsedSessionId] = useState<string | null>(null);
   const [historyExternalProject, setHistoryExternalProject] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const sessionsRef = useRef<SessionRecord[]>(sessions);
+  sessionsRef.current = sessions;
+  const motionLevelRef = useRef(settings.motion_level);
+  motionLevelRef.current = settings.motion_level;
 
   // macOS fallback hover bridge when drawer is visible while NSApp is inactive (e.g. pinned mode)
   useEffect(() => {
@@ -205,11 +216,42 @@ export function DrawerView({
       }
     });
     const unlistenShown = listen<number>("drawer:shown", () => {
-      setEnterNonce((n) => n + 1);
+      if (motionLevelRef.current === "off") return;
+      shellRef.current?.animate?.(
+        [
+          { opacity: 0.92, transform: "translate3d(0, -3px, 0) scale(0.992)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+        ],
+        {
+          duration: 180,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        },
+      );
     });
     const unlistenFocusSession = listen<string>("drawer:focus_session", (event) => {
-      const targetId = event.payload;
-      if (!targetId) return;
+      const rawId = event.payload;
+      if (!rawId) return;
+      const curList = sessionsRef.current;
+      const byId = new Map(curList.map((s) => [s.session_id, s]));
+      let targetRec = byId.get(rawId);
+      if (targetRec?.parent_session_id) {
+        const visited = new Set<string>([targetRec.session_id]);
+        let cur = targetRec;
+        while (cur.parent_session_id && !visited.has(cur.parent_session_id)) {
+          const parent = byId.get(cur.parent_session_id);
+          if (!parent) break;
+          visited.add(parent.session_id);
+          cur = parent;
+        }
+        targetRec = cur;
+      }
+      const targetId = targetRec?.session_id ?? rawId;
+      if (targetRec) {
+        const wsKey = normalizeWorkspaceKey(targetRec);
+        setCollapsedGroups((prev) =>
+          prev[wsKey] ? { ...prev, [wsKey]: false } : prev,
+        );
+      }
       setTab("sessions");
       setFilter("all");
       setQuery("");
@@ -634,7 +676,7 @@ export function DrawerView({
       )}
 
       <div
-        key={enterNonce}
+        ref={shellRef}
         className={`hud-shell drawer-enter relative flex h-full w-full flex-col overflow-hidden ${
           isFullscreen ? "rounded-none" : "rounded-xl"
         }`}

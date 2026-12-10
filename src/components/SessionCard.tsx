@@ -10,6 +10,7 @@ import {
   formatAgentLabel,
   formatElapsed,
   formatTokenCompact,
+  isActionableSession,
   isRunningSession,
   toViewTransitionName,
   type CommandRiskLevel,
@@ -426,6 +427,12 @@ export function SessionCard({
 
   const isRunning = session.status === "RUNNING";
   const runningChildCount = childSessions.filter((c) => isRunningSession(c)).length;
+  const actionableChildCount = childSessions.filter((c) => isActionableSession(c)).length;
+  const hasHighSeverityChild = childSessions.some(
+    (c) =>
+      c.status === "ERROR" ||
+      (c.status === "WAITING_APPROVAL" && c.risk_level === "high"),
+  );
   const liveSubagentRunning = Math.max(session.active_subagent_count, runningChildCount);
   const toggleOpen = () => {
     onSelect?.();
@@ -1374,6 +1381,19 @@ export function SessionCard({
               <span className="font-mono-tabular">
                 {childSessions.length} 个子代理
               </span>
+              {actionableChildCount > 0 && (
+                <span
+                  className="font-mono-tabular inline-flex items-center gap-1 text-[10.5px] font-medium"
+                  style={{
+                    color: hasHighSeverityChild ? "var(--st-error)" : "var(--st-wait)",
+                  }}
+                >
+                  <span
+                    className={`led-dot ${hasHighSeverityChild ? "led-error" : "led-wait"}`}
+                  />
+                  <span>{actionableChildCount} 待处理</span>
+                </span>
+              )}
               {runningChildCount > 0 && (
                 <span
                   className="font-mono-tabular inline-flex items-center gap-1 text-[10.5px]"

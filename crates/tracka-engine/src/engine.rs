@@ -617,12 +617,12 @@ impl PingPongJumpTracker {
             }
         }
 
-        // Priority Group A: actionable blockers (Confirmed approval, WaitingInput, Error)
+        // Priority Group A: actionable blockers (Confirmed approval, WaitingInput, Error — including
+        // blocked child subagents so instant jump never ignores a hung subagent approval!)
         let mut candidates: Vec<&SessionRecord> = ordered_sessions
             .iter()
             .filter(|s| {
                 !s.flags.archived
-                    && s.parent_session_id.is_none()
                     && ((s.status == SessionStatus::WaitingApproval
                         && s.approval_confidence == Some(ApprovalConfidence::Confirmed))
                         || s.status == SessionStatus::WaitingInput
@@ -816,7 +816,10 @@ impl CoreShared {
     }
 
     fn enqueue_auto_summarize(&self, session: &SessionRecord) {
-        if session.flags.archived || !should_auto_summarize_status(session.status) {
+        if session.flags.archived
+            || session.parent_session_id.is_some()
+            || !should_auto_summarize_status(session.status)
+        {
             return;
         }
         let settings = self.load_settings_sanitized();
@@ -1902,6 +1905,23 @@ impl Drop for TrackaEngine {
     }
 }
 
+pub(crate) fn is_genuine_empty_pid_ghost(rec: &SessionRecord) -> bool {
+    rec.session_id.contains(":pid-")
+        && rec.transcript_path.is_none()
+        && rec.context.tool_call_count <= 1
+        && rec.context.modified_files.is_empty()
+        && rec.context.goal_source == tracka_protocol::GoalSource::FallbackWorkspace
+        && rec.context.last_agent_conclusion.is_none()
+        && rec.context.user_note.is_none()
+        && rec.context.steps.is_empty()
+        && !rec.flags.pinned
+        && rec.total_session_tokens == 0
+        && !matches!(
+            rec.status,
+            SessionStatus::WaitingApproval | SessionStatus::WaitingInput | SessionStatus::Error
+        )
+}
+
 /// Backfills missing `parent_session_id` links for pre-existing Antigravity subagent rows
 /// by inspecting line 0 of their transcripts, and silently archives empty `pid-*` ghost shells
 /// left behind by transient hook wrappers without a conversation ID.
@@ -1916,7 +1936,10 @@ fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
             if let Some(ref tp) = rec.transcript_path {
                 if let Some((parent_id, role_opt)) = sniff_antigravity_parent_and_role(Path::new(tp))
                 {
-                    if parent_id != rec.session_id {
+                    if !store
+                        .would_create_parent_cycle(&rec.session_id, &parent_id)
+                        .unwrap_or(true)
+                    {
                         rec.parent_session_id = Some(parent_id);
                         rec.disambiguation_index = 0;
                         rec.flags.unread = false;
@@ -1934,13 +1957,10 @@ fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
             }
         }
 
-        let is_empty_pid_ghost = !rec.flags.archived
+        if !rec.flags.archived
             && rec.status == SessionStatus::Completed
-            && rec.session_id.contains(":pid-")
-            && rec.transcript_path.is_none()
-            && rec.context.tool_call_count <= 1
-            && rec.context.modified_files.is_empty();
-        if is_empty_pid_ghost {
+            && is_genuine_empty_pid_ghost(&rec)
+        {
             rec.status = SessionStatus::Archived;
             rec.flags.archived = true;
             rec.flags.unread = false;
@@ -1954,8 +1974,19 @@ fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
 }
 
 fn is_notifiable_session(s: &SessionRecord) -> bool {
-    if s.flags.muted || s.flags.archived || s.parent_session_id.is_some() {
+    if s.flags.muted || s.flags.archived {
         return false;
+    }
+    // Folded child subagents never trigger routine Completed/Stalled alerts,
+    // EXCEPT when a child is actively blocked on human approval/input or hits an error.
+    if s.parent_session_id.is_some() {
+        return match s.status {
+            SessionStatus::WaitingApproval => {
+                s.approval_confidence == Some(ApprovalConfidence::Confirmed)
+            }
+            SessionStatus::WaitingInput | SessionStatus::Error => true,
+            _ => false,
+        };
     }
     match s.status {
         SessionStatus::WaitingApproval => {
@@ -2024,12 +2055,15 @@ fn decode_base64_clean(raw: &str) -> Result<Vec<u8>, String> {
         Some((_, b64)) => b64,
         None => raw.trim(),
     };
-    let clean: Vec<u8> = payload
+    let mut clean: Vec<u8> = payload
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || clean.len() % 4 == 1 {
         return Err("无效的 Base64 图片数据".to_string());
+    }
+    while clean.len() % 4 != 0 {
+        clean.push(b'=');
     }
     // Pre-check max decoded length before allocating
     let approx_len = (clean.len() / 4) * 3;
@@ -2041,13 +2075,18 @@ fn decode_base64_clean(raw: &str) -> Result<Vec<u8>, String> {
             b'A'..=b'Z' => Ok(c - b'A'),
             b'a'..=b'z' => Ok(c - b'a' + 26),
             b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
+            b'+' | b'-' => Ok(62),
+            b'/' | b'_' => Ok(63),
             _ => Err("图片 Base64 包含非法字符".to_string()),
         }
     };
     let mut out = Vec::with_capacity(approx_len);
-    for chunk in clean.chunks_exact(4) {
+    let chunk_count = clean.len() / 4;
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == chunk_count;
+        if !is_last && (chunk[2] == b'=' || chunk[3] == b'=') {
+            return Err("无效的 Base64 中途填充".to_string());
+        }
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -2089,6 +2128,7 @@ fn encode_base64_standard(bytes: &[u8]) -> String {
 }
 
 pub fn save_custom_pill_avatar_in(data_dir: &Path, data_base64: &str) -> Result<String, String> {
+    static AVATAR_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bytes = decode_base64_clean(data_base64)?;
     if bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
         return Err("自定义头像大小不能超过 2 MB".to_string());
@@ -2098,12 +2138,20 @@ pub fn save_custom_pill_avatar_in(data_dir: &Path, data_base64: &str) -> Result<
     };
     let avatars_dir = data_dir.join("avatars");
     fs::create_dir_all(&avatars_dir).map_err(|e| format!("创建头像目录失败: {e}"))?;
-    clear_custom_pill_avatar_in(data_dir);
     let final_path = avatars_dir.join(filename);
-    let tmp_path = avatars_dir.join(format!("{filename}.tmp"));
+    let nonce = AVATAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = avatars_dir.join(format!(".{}.{}.{}.tmp", filename, std::process::id(), nonce));
     fs::write(&tmp_path, &bytes).map_err(|e| format!("写入头像临时文件失败: {e}"))?;
-    tracka_protocol::atomic_replace_file(&tmp_path, &final_path)
-        .map_err(|e| format!("落盘自定义头像失败: {e}"))?;
+    if let Err(e) = tracka_protocol::atomic_replace_file(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("落盘自定义头像失败: {e}"));
+    }
+    // Remove only stale sibling avatar files with a different extension AFTER atomic replacement succeeds
+    for candidate in ["custom.png", "custom.jpg", "custom.gif", "custom.webp"] {
+        if candidate != filename {
+            let _ = fs::remove_file(avatars_dir.join(candidate));
+        }
+    }
     Ok(filename.to_string())
 }
 

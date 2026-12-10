@@ -151,6 +151,9 @@ export function PillView({
   alertQueueRef.current = alertQueue;
   const activeAlertIdxRef = useRef(activeAlertIdx);
   activeAlertIdxRef.current = activeAlertIdx;
+  const isHoveredRef = useRef(isHovered);
+  isHoveredRef.current = isHovered;
+  const pillVisibleRef = useRef(true);
 
   // Remaining alert auto-dismiss ms (paused while hovered)
   const countdownRemainingRef = useRef<number>(0);
@@ -284,8 +287,13 @@ export function PillView({
     });
   }, [collapseToResting]);
 
-  // Initial sync for dock edge, hardware notch bounds, drawer visibility, and custom avatar
+  // Initial sync for dock edge, hardware notch bounds, pill/drawer visibility, and custom avatar
   useEffect(() => {
+    void invoke<boolean>("cmd_get_pill_visible")
+      .then((vis) => {
+        pillVisibleRef.current = Boolean(vis);
+      })
+      .catch(() => {});
     void invoke<PillDockInfo>("cmd_get_pill_dock_info")
       .then((info) => {
         setDockEdge(info.dock_edge);
@@ -323,6 +331,9 @@ export function PillView({
     const bind = async () => {
       const u1 = await listen<IslandTransitionPayload>("island:transition", (ev) => {
         const payload = ev.payload;
+        if (!pillVisibleRef.current && !payload.is_simulation) {
+          return;
+        }
         const curSettings = settingsRef.current;
 
         // Always flash semantic rim glow on status change
@@ -413,6 +424,38 @@ export function PillView({
         return;
       }
       unlisteners.push(u4);
+
+      const u5 = await listen<boolean>("pill:visibility_changed", (ev) => {
+        const vis = Boolean(ev.payload);
+        pillVisibleRef.current = vis;
+        if (!vis) {
+          clearHoverTimers();
+          clearCollapseTimer();
+          stageReqIdRef.current += 1;
+          setExpandedVisually(false);
+          setStageMode("resting");
+          setStageGeo(null);
+        }
+      });
+      if (cancelled) {
+        u5();
+        return;
+      }
+      unlisteners.push(u5);
+
+      const u6 = await listen<null>("pill:force_resting", () => {
+        clearHoverTimers();
+        clearCollapseTimer();
+        stageReqIdRef.current += 1;
+        setExpandedVisually(false);
+        setStageMode("resting");
+        setStageGeo(null);
+      });
+      if (cancelled) {
+        u6();
+        return;
+      }
+      unlisteners.push(u6);
     };
 
     void bind();
@@ -507,10 +550,12 @@ export function PillView({
     return () => window.clearInterval(id);
   }, [stageMode, activeAlert, isHovered, dismissCurrentAlert]);
 
-  const rootSessions = useMemo(
-    () => sessions.filter((s) => !s.parent_session_id),
-    [sessions],
-  );
+  const rootSessions = useMemo(() => {
+    const idSet = new Set(sessions.map((s) => s.session_id));
+    return sessions.filter(
+      (s) => !s.parent_session_id || !idSet.has(s.parent_session_id),
+    );
+  }, [sessions]);
 
   const urgentCount = counts.waiting_action + counts.error;
   const isAlertTicker = !settings.dnd && urgentCount > 0;
@@ -652,14 +697,30 @@ export function PillView({
     }
   }, [clearHoverTimers, collapseToResting]);
 
+  // Re-schedule Quick-Peek if cursor re-entered during the 235ms collapse transition (or drawer closed under cursor)
+  useEffect(() => {
+    if (
+      stageMode === "resting" &&
+      isHovered &&
+      !drawerVisible &&
+      hoverOpenTimerRef.current === null
+    ) {
+      handleStageMouseEnter();
+    }
+  }, [stageMode, isHovered, drawerVisible, handleStageMouseEnter]);
+
   // macOS zero-focus-theft native cursor hover bridge for non-key floating pill NSPanel
   useEffect(() => {
     const controller = createNativeHoverController({ dispatchMouseEvents: false });
     let unlisten: (() => void) | null = null;
     void listen<NativeHoverPayload>("pill:native_hover", (ev) => {
       if (ev.payload.hovered) {
-        if (!nativeHoveredRef.current) {
-          nativeHoveredRef.current = true;
+        const needsEnter =
+          !nativeHoveredRef.current ||
+          !isHoveredRef.current ||
+          hoverCloseTimerRef.current !== null;
+        nativeHoveredRef.current = true;
+        if (needsEnter) {
           handleStageMouseEnter();
         }
         controller.update(ev.payload.x, ev.payload.y);
@@ -696,13 +757,13 @@ export function PillView({
     const dist = Math.hypot(e.clientX - origin.x, e.clientY - origin.y);
     if (dist >= DRAG_THRESHOLD_PX) {
       dragOriginRef.current = null;
-      clearHoverTimers();
-      // If dragging while expanded, collapse back to resting before moving window
-      if (stageModeRef.current !== "resting") {
-        setAlertQueue([]);
-        setActiveAlertIdx(0);
-        collapseToResting(true);
+      if (
+        stageModeRef.current !== "resting" ||
+        settingsRef.current.pill_style === "notch_island"
+      ) {
+        return;
       }
+      clearHoverTimers();
       void getCurrentWindow()
         .startDragging()
         .finally(() => {
@@ -997,13 +1058,16 @@ export function PillView({
 
   const renderRestingCapsuleInner = (forceCompact = false) => {
     const compact = forceCompact || settings.pill_density === "compact";
+    const asResting =
+      stageMode === "resting" ||
+      (stageMode !== "edge_expanded" && !expandedVisually);
 
-    if (isEdgeDock && stageMode === "resting") {
+    if (isEdgeDock && asResting) {
       return null;
     }
 
     // True Hardware MacBook Notch Wrapping: Left wing (status avatar) + center camera dead-zone + Right wing (agent badges/counts)
-    if (hasHardwareNotch && stageMode === "resting") {
+    if (hasHardwareNotch && asResting) {
       const verbColor = hasCrimsonAlert ? "var(--st-error)" : "var(--st-wait)";
       return (
         <div className="flex h-full w-full items-center justify-between">
@@ -1088,8 +1152,11 @@ export function PillView({
       );
     }
 
-    if (isOrb && stageMode === "resting") {
+    if (isOrb && asResting) {
       const badgeNum = urgentCount > 0 ? urgentCount : counts.total_active;
+      const lightBadgeText =
+        urgentCount === 0 &&
+        (settings.theme === "light" || settings.theme === "graphite");
       return (
         <div className="relative flex h-full w-full items-center justify-center">
           <IslandAvatar
@@ -1108,7 +1175,7 @@ export function PillView({
                       ? "var(--st-error)"
                       : "var(--st-wait)"
                     : "var(--accent)",
-                color: "#090a0d",
+                color: lightBadgeText ? "#ffffff" : "#090a0d",
                 boxShadow: "0 0 0 1.5px var(--shell-solid)",
               }}
             >
@@ -1309,6 +1376,8 @@ export function PillView({
         onPointerUp={handleBodyPointerUp}
         onKeyDown={handleBodyKeyDown}
         className={`pill-shell island-surface group ${
+          hasHardwareNotch ? "island-notch-dark" : ""
+        } ${
           isAlertTicker || stageMode !== "resting" || isNotch || isOrb
             ? "pill-alert"
             : "pill-calm"

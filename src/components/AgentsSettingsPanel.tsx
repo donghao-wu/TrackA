@@ -304,6 +304,7 @@ export function AgentsSettingsPanel({
   const [previewMood, setPreviewMood] = useState<AvatarMood>("running");
   const [notchInfo, setNotchInfo] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const settingReqSeqRef = useRef(0);
 
   useEffect(() => {
     void invoke<PillDockInfo>("cmd_get_pill_dock_info")
@@ -576,6 +577,7 @@ export function AgentsSettingsPanel({
   };
 
   const updateSetting = async (patch: Partial<AppSettings>) => {
+    const seq = ++settingReqSeqRef.current;
     const prev = settings;
     const next: AppSettings = { ...settings, ...patch };
     onSettingsChange(next);
@@ -584,15 +586,21 @@ export function AgentsSettingsPanel({
       const saved = await invoke<AppSettings>("cmd_update_settings", {
         settings: next,
       });
-      onSettingsChange(saved);
+      if (seq === settingReqSeqRef.current) {
+        onSettingsChange(saved);
+      }
     } catch (err) {
-      onSettingsChange(prev);
-      void invoke<AppSettings>("cmd_get_settings")
-        .then((authoritative) => {
-          if (authoritative) onSettingsChange(authoritative);
-        })
-        .catch(() => {});
-      setNotice({ text: String(err), isError: true });
+      if (seq === settingReqSeqRef.current) {
+        onSettingsChange(prev);
+        void invoke<AppSettings>("cmd_get_settings")
+          .then((authoritative) => {
+            if (authoritative && seq === settingReqSeqRef.current) {
+              onSettingsChange(authoritative);
+            }
+          })
+          .catch(() => {});
+        setNotice({ text: String(err), isError: true });
+      }
     }
   };
 
@@ -847,6 +855,7 @@ export function AgentsSettingsPanel({
           <div className="absolute left-2 top-1.5 flex items-center gap-1">
             {(
               [
+                ["idle", "待命"],
                 ["running", "运行"],
                 ["waiting", "待审"],
                 ["completed", "完成"],
@@ -931,7 +940,10 @@ export function AgentsSettingsPanel({
                   className="font-mono-tabular absolute -bottom-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-0.5 text-[9px] font-bold"
                   style={{
                     background: avatarMoodColor(previewMood),
-                    color: "#090a0d",
+                    color:
+                      previewMood === "idle"
+                        ? "#ffffff"
+                        : "#090a0d",
                   }}
                 >
                   2

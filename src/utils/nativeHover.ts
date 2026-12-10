@@ -46,6 +46,17 @@ export function createNativeHoverController(options: {
               relatedTarget: leaf,
             }),
           );
+          if (typeof PointerEvent !== "undefined") {
+            lastLeaf.dispatchEvent(
+              new PointerEvent("pointerout", {
+                bubbles: true,
+                cancelable: true,
+                clientX: x,
+                clientY: y,
+                relatedTarget: leaf,
+              }),
+            );
+          }
         }
         if (leaf) {
           leaf.dispatchEvent(
@@ -57,6 +68,17 @@ export function createNativeHoverController(options: {
               relatedTarget: lastLeaf,
             }),
           );
+          if (typeof PointerEvent !== "undefined") {
+            leaf.dispatchEvent(
+              new PointerEvent("pointerover", {
+                bubbles: true,
+                cancelable: true,
+                clientX: x,
+                clientY: y,
+                relatedTarget: lastLeaf,
+              }),
+            );
+          }
         }
         lastLeaf = leaf;
       }

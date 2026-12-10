@@ -82,9 +82,18 @@ pub fn apply_normalized_event(
 
     let mut rec = match existing {
         Some(mut r) => {
-            // Unarchive if an old session resumes actively
+            // Unarchive if an old root session resumes actively; keep folded children archived
+            // while their ancestor conversation remains archived so winding-down hooks never resurrect orphans.
             if r.flags.archived && !ev.is_session_end {
-                r.flags.archived = false;
+                let ancestor_archived = r
+                    .parent_session_id
+                    .as_deref()
+                    .or(ev.parent_session_key.as_deref())
+                    .and_then(|p| store.is_ancestor_archived(p).ok())
+                    .unwrap_or(false);
+                if !ancestor_archived {
+                    r.flags.archived = false;
+                }
             }
             r
         }
@@ -103,9 +112,24 @@ pub fn apply_normalized_event(
                 .session_token_watermarks(&ev.session_key)
                 .unwrap_or((0, 0));
 
+            let valid_parent = ev
+                .parent_session_key
+                .as_ref()
+                .filter(|p| {
+                    !store
+                        .would_create_parent_cycle(&ev.session_key, p)
+                        .unwrap_or(true)
+                })
+                .cloned();
+
+            let parent_archived = valid_parent
+                .as_deref()
+                .and_then(|p| store.is_ancestor_archived(p).ok())
+                .unwrap_or(false);
+
             SessionRecord {
                 session_id: ev.session_key.clone(),
-                parent_session_id: ev.parent_session_key.clone(),
+                parent_session_id: valid_parent,
                 active_subagent_count: 0,
                 agent: ev.agent.clone(),
                 environment: ev.environment.clone(),
@@ -114,7 +138,11 @@ pub fn apply_normalized_event(
                 workspace_path: ev.workspace_path.clone(),
                 git_branch,
                 model_name: ev.model_name.clone(),
-                status: ev.status_transition.unwrap_or(SessionStatus::Idle),
+                status: if parent_archived {
+                    SessionStatus::Archived
+                } else {
+                    ev.status_transition.unwrap_or(SessionStatus::Idle)
+                },
                 approval_confidence: None,
                 risk_level: None,
                 status_reason: None,
@@ -134,7 +162,10 @@ pub fn apply_normalized_event(
                     goal_source: GoalSource::FallbackWorkspace,
                     ..Default::default()
                 },
-                flags: SessionFlags::default(),
+                flags: SessionFlags {
+                    archived: parent_archived,
+                    ..SessionFlags::default()
+                },
                 nag_sent: false,
                 created_at_ms: ev.timestamp_ms,
                 turn_started_at_ms: if ev.status_transition == Some(SessionStatus::Running) {
@@ -150,10 +181,13 @@ pub fn apply_normalized_event(
 
     rec.last_heartbeat_at_ms = ev.timestamp_ms;
 
-    // Update host metadata & late-discovered parent link
+    // Update host metadata & late-discovered parent link (rejecting self-parenting and multi-hop cycles)
     if rec.parent_session_id.is_none() {
         if let Some(ref p) = ev.parent_session_key {
-            if p != &rec.session_id {
+            if !store
+                .would_create_parent_cycle(&rec.session_id, p)
+                .unwrap_or(true)
+            {
                 rec.parent_session_id = Some(p.clone());
                 rec.disambiguation_index = 0;
             }
@@ -435,7 +469,13 @@ pub fn apply_normalized_event(
     }
 
     // Subagent children fold silently under their parent and never accumulate unread alert badges
-    if rec.parent_session_id.is_some() {
+    if let Some(ref parent_id) = rec.parent_session_id {
+        rec.flags.unread = false;
+        let _ = store.refresh_parent_heartbeat_from_child(parent_id, ev.timestamp_ms);
+    }
+
+    if rec.flags.archived {
+        rec.status = SessionStatus::Archived;
         rec.flags.unread = false;
     }
 

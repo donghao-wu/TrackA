@@ -431,14 +431,18 @@ pub fn days_to_civil(days_since_epoch: i64) -> (i32, u32, u32) {
 }
 
 pub fn local_day_start_epoch_ms(epoch_ms: i64, tz_offset_ms: i64) -> i64 {
-    let local_ms = epoch_ms + tz_offset_ms;
+    let local_ms = epoch_ms.saturating_add(tz_offset_ms);
     let day_ms = 86_400_000i64;
     let local_days = local_ms.div_euclid(day_ms);
-    local_days * day_ms - tz_offset_ms
+    local_days
+        .saturating_mul(day_ms)
+        .saturating_sub(tz_offset_ms)
 }
 
 pub fn format_local_mm_dd(day_start_epoch_ms: i64, tz_offset_ms: i64) -> String {
-    let local_days = (day_start_epoch_ms + tz_offset_ms).div_euclid(86_400_000);
+    let local_days = day_start_epoch_ms
+        .saturating_add(tz_offset_ms)
+        .div_euclid(86_400_000);
     let (_y, m, d) = days_to_civil(local_days);
     format!("{:02}-{:02}", m, d)
 }

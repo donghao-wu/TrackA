@@ -119,7 +119,13 @@ fn extract_subagent_role_hint(content: &str) -> Option<String> {
         .replace("**", "")
         .replace("__", "")
         .replace('`', "");
-    for prefix in ["You are ", "You're ", "Act as ", "Role: "] {
+    for prefix in [
+        "You have been spawned as ",
+        "You are ",
+        "You're ",
+        "Act as ",
+        "Role: ",
+    ] {
         if let Some(rest) = cleaned.strip_prefix(prefix) {
             cleaned = rest.to_string();
             break;
@@ -169,13 +175,18 @@ pub fn sniff_antigravity_parent_and_role(transcript_path: &Path) -> Option<(Stri
     }
     let file = File::open(&candidate).ok()?;
     let mut reader = BufReader::new(file.take(64 * 1024));
-    let mut first_line = String::new();
-    let n = reader.read_line(&mut first_line).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let n = reader.read_until(b'\n', &mut buf).ok()?;
     if n == 0 {
         return None;
     }
 
-    let trimmed_line = first_line.trim();
+    // Safely decode UTF-8 even if the 64 KB cap split a multi-byte CJK/Emoji codepoint mid-sequence
+    let raw_line = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).ok()?,
+    };
+    let trimmed_line = raw_line.trim();
     if let Ok(obj) = serde_json::from_str::<Value>(trimmed_line) {
         let msg_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
@@ -195,13 +206,16 @@ pub fn sniff_antigravity_parent_and_role(transcript_path: &Path) -> Option<(Stri
         return Some((format!("antigravity:{}", sender_token), role));
     }
 
-    // Bounded fallback when line 0 exceeds 64 KB (truncated JSON): still detect `[Message] ... sender=<uuid>`
-    if !(trimmed_line.contains("\"SYSTEM_MESSAGE\"") || trimmed_line.contains("\"SYSTEM\""))
-        || !trimmed_line.contains("[Message]")
+    // Bounded fallback when line 0 exceeds 64 KB (truncated JSON):
+    // strictly verify header before `"content"` so pasted logs inside a `USER_INPUT` prompt never hijack a root session.
+    let (header_part, content_part) = trimmed_line.split_once("\"content\"")?;
+    if header_part.contains("\"USER_INPUT\"")
+        || !(header_part.contains("\"SYSTEM_MESSAGE\"") || header_part.contains("\"SYSTEM\""))
+        || !content_part.contains("[Message]")
     {
         return None;
     }
-    let (_, after_sender) = trimmed_line.split_once("sender=")?;
+    let (_, after_sender) = content_part.split_once("sender=")?;
     let sender_token = after_sender
         .split(|c: char| c.is_whitespace() || c == '\\' || c == '"')
         .next()?
@@ -209,8 +223,12 @@ pub fn sniff_antigravity_parent_and_role(transcript_path: &Path) -> Option<(Stri
     if !is_canonical_uuid(sender_token) {
         return None;
     }
-    let role = extract_subagent_role_hint(after_sender)
-        .map(|s| s.replace("\\n", " ").replace("\\\"", "\""));
+    let unescaped_sample = truncate_chars(after_sender, 1024)
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace("\\\"", "\"");
+    let role = extract_subagent_role_hint(&unescaped_sample);
     Some((format!("antigravity:{}", sender_token), role))
 }
 
@@ -311,12 +329,18 @@ impl AgentAdapter for AntigravityAdapter {
 
         let is_child = parent_key.is_some();
 
-        let prompt_text = j
+        let explicit_input = j
             .get("lastUserInput")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .or(sniffed_role);
+            .map(str::to_string);
+        if is_child && explicit_input.is_none() && sniffed_role.is_none() {
+            sniffed_role = transcript_path
+                .as_deref()
+                .and_then(|tp| sniff_antigravity_parent_and_role(Path::new(tp)))
+                .and_then(|(_, role)| role);
+        }
+        let prompt_text = explicit_input.or(sniffed_role);
 
         let mut ev = NormalizedEvent {
             session_key,

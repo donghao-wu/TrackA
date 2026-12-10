@@ -699,28 +699,155 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn archive_session(&self, session_id: &str) -> Result<(), StorageError> {
-        let wp: Option<String> = {
-            let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
-            let wp: Option<String> = conn
+    /// Returns `true` if setting `child_id.parent_session_id = candidate_parent_id` would introduce
+    /// a self-link or multi-hop cycle (`A -> B -> ... -> A`).
+    pub fn would_create_parent_cycle(
+        &self,
+        child_id: &str,
+        candidate_parent_id: &str,
+    ) -> Result<bool, StorageError> {
+        if child_id == candidate_parent_id {
+            return Ok(true);
+        }
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut cur = candidate_parent_id.to_string();
+        let mut seen = std::collections::HashSet::with_capacity(8);
+        seen.insert(child_id.to_string());
+        for _ in 0..32 {
+            if !seen.insert(cur.clone()) {
+                return Ok(true);
+            }
+            let next_opt: Option<Option<String>> = conn
                 .query_row(
-                    "SELECT workspace_path FROM sessions WHERE session_id = ?1",
-                    params![session_id],
+                    "SELECT parent_session_id FROM sessions WHERE session_id = ?1",
+                    params![cur],
                     |r| r.get(0),
                 )
-                .optional()?
-                .flatten();
-            conn.execute(
-                "UPDATE sessions SET archived = 1, status = 'ARCHIVED', unread = 0
-                 WHERE session_id = ?1 OR parent_session_id = ?1",
-                params![session_id],
-            )?;
-            if let Some(ref w) = wp {
-                Self::recompute_disambiguation_locked(&conn, w)?;
+                .optional()?;
+            match next_opt.flatten() {
+                Some(next_parent) => {
+                    if next_parent == child_id {
+                        return Ok(true);
+                    }
+                    cur = next_parent;
+                }
+                None => return Ok(false),
             }
-            wp
-        };
-        let _ = wp;
+        }
+        Ok(true)
+    }
+
+    /// Returns `true` if any existing ancestor in `parent_id`'s chain is currently archived.
+    pub fn is_ancestor_archived(&self, parent_id: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut cur = parent_id.to_string();
+        let mut seen = std::collections::HashSet::with_capacity(8);
+        for _ in 0..32 {
+            if !seen.insert(cur.clone()) {
+                break;
+            }
+            let row_opt: Option<(Option<String>, i32)> = conn
+                .query_row(
+                    "SELECT parent_session_id, archived FROM sessions WHERE session_id = ?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((next_parent, archived)) = row_opt else {
+                return Ok(false);
+            };
+            if archived != 0 {
+                return Ok(true);
+            }
+            match next_parent {
+                Some(p) => cur = p,
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Propagates live child subagent activity up to non-archived ancestors so a parent waiting
+    /// on long-running subagents never falsely triggers the 5-minute `STALLED` watchdog.
+    pub fn refresh_parent_heartbeat_from_child(
+        &self,
+        parent_id: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut cur = parent_id.to_string();
+        let mut seen = std::collections::HashSet::with_capacity(8);
+        for _ in 0..16 {
+            if !seen.insert(cur.clone()) {
+                break;
+            }
+            let row_opt: Option<(Option<String>, i32, String)> = conn
+                .query_row(
+                    "SELECT parent_session_id, archived, status FROM sessions WHERE session_id = ?1",
+                    params![cur],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((next_parent, archived, status)) = row_opt else {
+                break;
+            };
+            if archived == 0 {
+                if status == "STALLED" {
+                    conn.execute(
+                        "UPDATE sessions
+                         SET last_heartbeat_at_ms = MAX(last_heartbeat_at_ms, ?2),
+                             status = 'RUNNING',
+                             status_reason = NULL,
+                             status_changed_at_ms = ?2
+                         WHERE session_id = ?1",
+                        params![cur, now_ms],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE sessions
+                         SET last_heartbeat_at_ms = MAX(last_heartbeat_at_ms, ?2)
+                         WHERE session_id = ?1",
+                        params![cur, now_ms],
+                    )?;
+                }
+            }
+            match next_parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    pub fn archive_session(&self, session_id: &str) -> Result<(), StorageError> {
+        let now_ms = tracka_protocol::now_epoch_ms();
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let wp: Option<String> = conn
+            .query_row(
+                "SELECT workspace_path FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        // Cycle-safe recursive CTE (`UNION` deduplicates visited IDs) archives all nested subagent levels together
+        conn.execute(
+            "WITH RECURSIVE tree(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT s.session_id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+             )
+             UPDATE sessions
+             SET archived = 1,
+                 status = 'ARCHIVED',
+                 unread = 0,
+                 status_changed_at_ms = ?2
+             WHERE session_id IN (SELECT id FROM tree)",
+            params![session_id, now_ms],
+        )?;
+        if let Some(ref w) = wp {
+            Self::recompute_disambiguation_locked(&conn, w)?;
+        }
         Ok(())
     }
 
@@ -735,13 +862,23 @@ impl SessionStore {
             .optional()?
             .flatten();
         let _ = conn.execute(
-            "DELETE FROM session_ai_summaries
-             WHERE session_id = ?1
-                OR session_id IN (SELECT session_id FROM sessions WHERE parent_session_id = ?1)",
+            "WITH RECURSIVE tree(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT s.session_id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+             )
+             DELETE FROM session_ai_summaries
+             WHERE session_id IN (SELECT id FROM tree)",
             params![session_id],
         );
         conn.execute(
-            "DELETE FROM sessions WHERE session_id = ?1 OR parent_session_id = ?1",
+            "WITH RECURSIVE tree(id) AS (
+                 SELECT ?1
+                 UNION
+                 SELECT s.session_id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+             )
+             DELETE FROM sessions
+             WHERE session_id IN (SELECT id FROM tree)",
             params![session_id],
         )?;
         if let Some(ref w) = wp {
@@ -828,6 +965,22 @@ impl SessionStore {
             "DELETE FROM sessions WHERE archived = 1 AND status_changed_at_ms < ?1",
             params![cutoff],
         )?;
+        // Clean up archived orphans whose parent expired, and promote any active orphan whose parent vanished
+        let _ = conn.execute(
+            "DELETE FROM sessions
+             WHERE archived = 1
+               AND parent_session_id IS NOT NULL
+               AND parent_session_id NOT IN (SELECT session_id FROM sessions)",
+            [],
+        );
+        let _ = conn.execute(
+            "UPDATE sessions
+             SET parent_session_id = NULL
+             WHERE archived = 0
+               AND parent_session_id IS NOT NULL
+               AND parent_session_id NOT IN (SELECT session_id FROM sessions)",
+            [],
+        );
         let _ = conn.execute(
             "DELETE FROM session_ai_summaries WHERE session_id NOT IN (SELECT session_id FROM sessions)",
             [],
@@ -1073,6 +1226,7 @@ impl SessionStore {
             _ => 30,
         };
         let today_start_ms = local_day_start_epoch_ms(now_ms, tz_offset_ms);
+        let tomorrow_start_ms = today_start_ms.saturating_add(86_400_000);
         let window_start_ms = if clamped_days == 1 {
             today_start_ms
         } else {
@@ -1113,9 +1267,9 @@ impl SessionStore {
                         uncached_input_tokens, cache_write_tokens, cache_read_tokens,
                         output_tokens, is_estimated, recorded_at_ms
                  FROM usage_ledger
-                 WHERE recorded_at_ms >= ?1",
+                 WHERE recorded_at_ms >= ?1 AND recorded_at_ms < ?2",
             )?;
-            let mapped = stmt.query_map(params![query_cutoff_ms], |r| {
+            let mapped = stmt.query_map(params![query_cutoff_ms, tomorrow_start_ms], |r| {
                 let ag_s: String = r.get(0)?;
                 Ok(RawRow {
                     agent: AgentKind::from_cli_str(&ag_s),
@@ -1393,35 +1547,83 @@ impl SessionStore {
     }
 
     pub fn summary_counts(&self) -> Result<SessionSummaryCounts, StorageError> {
-        let active = self.list_sessions(false)?;
-        let mut counts = SessionSummaryCounts::default();
-        for s in active {
-            // Child subagents fold underneath their parent conversation and never inflate counts.
-            if s.parent_session_id.is_some() {
-                continue;
-            }
-            counts.total_active += 1;
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum EffectiveBucket {
+            Idle = 0,
+            CompletedUnread = 1,
+            Running = 2,
+            WaitingAction = 3,
+            Error = 4,
+        }
+
+        fn classify_session(s: &SessionRecord, is_child: bool) -> EffectiveBucket {
             match s.status {
+                SessionStatus::Error => EffectiveBucket::Error,
                 SessionStatus::WaitingApproval
                     if s.approval_confidence == Some(ApprovalConfidence::Confirmed) =>
                 {
-                    counts.waiting_action += 1;
+                    EffectiveBucket::WaitingAction
                 }
-                SessionStatus::WaitingInput => {
-                    counts.waiting_action += 1;
-                }
-                SessionStatus::Error => {
-                    counts.error += 1;
-                }
+                SessionStatus::WaitingInput => EffectiveBucket::WaitingAction,
                 SessionStatus::Running
                 | SessionStatus::WaitingApproval
-                | SessionStatus::Stalled => {
-                    counts.running += 1;
+                | SessionStatus::Stalled => EffectiveBucket::Running,
+                SessionStatus::Completed if !is_child && s.flags.unread => {
+                    EffectiveBucket::CompletedUnread
                 }
-                SessionStatus::Completed if s.flags.unread => {
-                    counts.completed_unread += 1;
+                _ => EffectiveBucket::Idle,
+            }
+        }
+
+        let active = self.list_sessions(false)?;
+        let by_id: HashMap<&str, &SessionRecord> =
+            active.iter().map(|s| (s.session_id.as_str(), s)).collect();
+
+        // Map each active root (plus any orphan whose parent is absent/archived) to its rolled-up bucket:
+        // child subagents NEVER inflate `total_active`, yet active/blocked children under a waiting parent
+        // keep `running` / `waiting_action` / `error` accurate instead of reporting a false Idle state.
+        let mut root_buckets: HashMap<&str, EffectiveBucket> = HashMap::new();
+        for s in &active {
+            let mut root_id = s.session_id.as_str();
+            let mut folded_into_parent = false;
+            if let Some(mut cur_parent) = s.parent_session_id.as_deref() {
+                let mut seen = std::collections::HashSet::with_capacity(4);
+                seen.insert(s.session_id.as_str());
+                while let Some(parent_rec) = by_id.get(cur_parent) {
+                    if !seen.insert(parent_rec.session_id.as_str()) {
+                        break;
+                    }
+                    root_id = parent_rec.session_id.as_str();
+                    folded_into_parent = true;
+                    match parent_rec.parent_session_id.as_deref() {
+                        Some(next_p) => cur_parent = next_p,
+                        None => break,
+                    }
                 }
-                _ => {}
+            }
+
+            let bucket = classify_session(s, folded_into_parent);
+            root_buckets
+                .entry(root_id)
+                .and_modify(|existing| {
+                    if bucket > *existing {
+                        *existing = bucket;
+                    }
+                })
+                .or_insert(bucket);
+        }
+
+        let mut counts = SessionSummaryCounts {
+            total_active: root_buckets.len() as u32,
+            ..SessionSummaryCounts::default()
+        };
+        for bucket in root_buckets.into_values() {
+            match bucket {
+                EffectiveBucket::WaitingAction => counts.waiting_action += 1,
+                EffectiveBucket::Error => counts.error += 1,
+                EffectiveBucket::Running => counts.running += 1,
+                EffectiveBucket::CompletedUnread => counts.completed_unread += 1,
+                EffectiveBucket::Idle => {}
             }
         }
         Ok(counts)

@@ -951,67 +951,6 @@ fn ensure_pill_visible_on_active_space() {
     });
 }
 
-// AppKit NSTrackingAreaOptions bitflags
-const NS_TRACKING_ACTIVE_WHEN_FIRST_RESPONDER: usize = 0x10;
-const NS_TRACKING_ACTIVE_IN_KEY_WINDOW: usize = 0x20;
-const NS_TRACKING_ACTIVE_IN_ACTIVE_APP: usize = 0x40;
-const NS_TRACKING_ACTIVE_ALWAYS: usize = 0x80;
-
-unsafe fn upgrade_view_tracking_areas_to_always_main(view: *mut AnyObject) {
-    if view.is_null() {
-        return;
-    }
-    let Some(ta_cls) = AnyClass::get(c"NSTrackingArea") else {
-        return;
-    };
-    let areas: *mut AnyObject = msg_send![view, trackingAreas];
-    if areas.is_null() {
-        return;
-    }
-    let count: usize = msg_send![areas, count];
-    if count == 0 {
-        return;
-    }
-    let active_mask = NS_TRACKING_ACTIVE_WHEN_FIRST_RESPONDER
-        | NS_TRACKING_ACTIVE_IN_KEY_WINDOW
-        | NS_TRACKING_ACTIVE_IN_ACTIVE_APP
-        | NS_TRACKING_ACTIVE_ALWAYS;
-    let mut to_replace: Vec<(*mut AnyObject, CGRect, usize, *mut AnyObject, *mut AnyObject)> =
-        Vec::new();
-    for idx in 0..count {
-        let ta: *mut AnyObject = msg_send![areas, objectAtIndex: idx];
-        if ta.is_null() {
-            continue;
-        }
-        let opts: usize = msg_send![ta, options];
-        if (opts & NS_TRACKING_ACTIVE_ALWAYS) == 0 && (opts & active_mask) != 0 {
-            let rect: CGRect = msg_send![ta, rect];
-            let owner: *mut AnyObject = msg_send![ta, owner];
-            let user_info: *mut AnyObject = msg_send![ta, userInfo];
-            let new_opts = (opts & !active_mask) | NS_TRACKING_ACTIVE_ALWAYS;
-            to_replace.push((ta, rect, new_opts, owner, user_info));
-        }
-    }
-    for (old_ta, rect, new_opts, owner, user_info) in to_replace {
-        let alloc: *mut AnyObject = msg_send![ta_cls, alloc];
-        if alloc.is_null() {
-            continue;
-        }
-        let new_ta: *mut AnyObject = msg_send![
-            alloc,
-            initWithRect: rect,
-            options: new_opts,
-            owner: owner,
-            userInfo: user_info
-        ];
-        if !new_ta.is_null() {
-            let _: () = msg_send![view, removeTrackingArea: old_ta];
-            let _: () = msg_send![view, addTrackingArea: new_ta];
-            let _: () = msg_send![new_ta, release];
-        }
-    }
-}
-
 unsafe fn clear_view_and_webview_backgrounds_main(
     view: *mut AnyObject,
     clear_color: *mut AnyObject,
@@ -1042,7 +981,6 @@ unsafe fn clear_view_and_webview_backgrounds_main(
                     let _: () = msg_send![view, setUnderPageBackgroundColor: clear_color];
                 }
             }
-            upgrade_view_tracking_areas_to_always_main(view);
         }
     }
 
@@ -1163,8 +1101,8 @@ struct RunningAppEntry {
     bundle_id: String,
 }
 
-fn list_running_regular_apps() -> Vec<RunningAppEntry> {
-    autoreleasepool(|_| unsafe {
+fn list_running_regular_apps_main() -> Vec<RunningAppEntry> {
+    unsafe {
         let mut out = Vec::new();
         let Some(cls_ws) = AnyClass::get(c"NSWorkspace") else {
             return out;
@@ -1202,11 +1140,15 @@ fn list_running_regular_apps() -> Vec<RunningAppEntry> {
             });
         }
         out
-    })
+    }
 }
 
-fn query_frontmost_running_app() -> Option<RunningAppEntry> {
-    autoreleasepool(|_| unsafe {
+fn list_running_regular_apps() -> Vec<RunningAppEntry> {
+    run_on_main_sync(list_running_regular_apps_main).unwrap_or_default()
+}
+
+fn query_frontmost_running_app_main() -> Option<RunningAppEntry> {
+    unsafe {
         let cls_ws = AnyClass::get(c"NSWorkspace")?;
         let ws: *mut AnyObject = msg_send![cls_ws, sharedWorkspace];
         if ws.is_null() {
@@ -1227,7 +1169,11 @@ fn query_frontmost_running_app() -> Option<RunningAppEntry> {
             name: nsstring_to_rust(name_obj).unwrap_or_default(),
             bundle_id: nsstring_to_rust(bundle_obj).unwrap_or_default(),
         })
-    })
+    }
+}
+
+fn query_frontmost_running_app() -> Option<RunningAppEntry> {
+    run_on_main_sync(query_frontmost_running_app_main).flatten()
 }
 
 fn query_ax_focused_window_title_and_fullscreen(pid: i32) -> (Option<String>, Option<bool>) {
@@ -2200,6 +2146,7 @@ impl PlatformBridge for MacosPlatformBridge {
 
     fn copy_text_to_clipboard(&self, text: &str) -> Result<bool, PlatformError> {
         let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LC_CTYPE", "UTF-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

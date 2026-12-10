@@ -44,12 +44,18 @@ if [[ ! -d "$REPO_ROOT/node_modules" ]]; then
 fi
 
 echo "==> [1/4] Building zero-tokio release hook CLI (tracka-hook)..."
-if [[ -n "$TARGET_ARCH" && "$TARGET_ARCH" != "universal-apple-darwin" ]]; then
+if [[ "$TARGET_ARCH" == "universal-apple-darwin" ]]; then
+  cargo build --release --target aarch64-apple-darwin -p tracka-hook
+  cargo build --release --target x86_64-apple-darwin -p tracka-hook
+  mkdir -p "$REPO_ROOT/target/release"
+  lipo -create \
+    "$REPO_ROOT/target/aarch64-apple-darwin/release/tracka-hook" \
+    "$REPO_ROOT/target/x86_64-apple-darwin/release/tracka-hook" \
+    -output "$REPO_ROOT/target/release/tracka-hook"
+elif [[ -n "$TARGET_ARCH" ]]; then
   cargo build --release --target "$TARGET_ARCH" -p tracka-hook
-  cp "$REPO_ROOT/target/$TARGET_ARCH/release/tracka-hook" "$REPO_ROOT/target/release/tracka-hook" 2>/dev/null || {
-    mkdir -p "$REPO_ROOT/target/release"
-    cp "$REPO_ROOT/target/$TARGET_ARCH/release/tracka-hook" "$REPO_ROOT/target/release/tracka-hook"
-  }
+  mkdir -p "$REPO_ROOT/target/release"
+  cp "$REPO_ROOT/target/$TARGET_ARCH/release/tracka-hook" "$REPO_ROOT/target/release/tracka-hook"
 else
   cargo build --release -p tracka-hook
 fi
@@ -92,8 +98,11 @@ else
     exit 1
   fi
 
-  # Strip quarantine metadata and ad-hoc sign cleanly so Finder/Gatekeeper launches reliably
+  # Strip quarantine metadata and ad-hoc sign embedded hook binary + outer .app bundle
   xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+  if [[ -f "$APP_BUNDLE/Contents/Resources/bin/tracka-hook" ]]; then
+    codesign --force --sign - "$APP_BUNDLE/Contents/Resources/bin/tracka-hook"
+  fi
   codesign --force --deep --sign - "$APP_BUNDLE"
 
   # Build compressed UDZO .dmg directly from a staging directory without mounting an RW
@@ -142,5 +151,9 @@ if [[ "$SKIP_BUNDLE" -eq 0 ]]; then
     echo "  DMG dir:    $REPO_ROOT/target/release/bundle/dmg/"
   fi
 else
-  echo "  Binary:     $REPO_ROOT/target/release/tracka-desktop"
+  if [[ -n "$TARGET_ARCH" ]]; then
+    echo "  Binary:     $REPO_ROOT/target/$TARGET_ARCH/release/tracka-desktop"
+  else
+    echo "  Binary:     $REPO_ROOT/target/release/tracka-desktop"
+  fi
 fi

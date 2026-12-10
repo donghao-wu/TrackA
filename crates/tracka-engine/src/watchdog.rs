@@ -420,12 +420,18 @@ pub fn reconcile_active_sessions(
                             rec.approval_confidence = Some(ApprovalConfidence::Confirmed);
                             rec.status_reason = Some(q);
                             rec.status_changed_at_ms = now_ms;
-                            rec.flags.unread = true;
+                            rec.flags.unread = rec.parent_session_id.is_none();
                             rec.nag_sent = false;
                             dirty = true;
                         }
                     }
                 }
+            }
+        }
+
+        if transcript_grew || rec.status == SessionStatus::Running {
+            if let Some(ref parent_id) = rec.parent_session_id {
+                let _ = store.refresh_parent_heartbeat_from_child(parent_id, now_ms);
             }
         }
 
@@ -443,11 +449,7 @@ pub fn reconcile_active_sessions(
             if !is_wsl {
                 if let Some(agent_pid) = rec.host_window.agent_pid {
                     if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
-                        let is_empty_pid_ghost = rec.session_id.contains(":pid-")
-                            && rec.transcript_path.is_none()
-                            && rec.context.tool_call_count <= 1
-                            && rec.context.modified_files.is_empty();
-                        if is_empty_pid_ghost {
+                        if crate::engine::is_genuine_empty_pid_ghost(&rec) {
                             rec.status = SessionStatus::Archived;
                             rec.flags.archived = true;
                             rec.flags.unread = false;

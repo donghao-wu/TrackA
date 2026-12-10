@@ -133,10 +133,11 @@ export function HistoryTimelineView({
   }, [query, projectFilter, liveSignal]);
 
   const { rootRecords, subagentCountByParent } = useMemo(() => {
+    const idSet = new Set(records.map((r) => r.session_id));
     const roots: SessionRecord[] = [];
     const childCounts = new Map<string, number>();
     for (const r of records) {
-      if (r.parent_session_id) {
+      if (r.parent_session_id && idSet.has(r.parent_session_id)) {
         childCounts.set(
           r.parent_session_id,
           (childCounts.get(r.parent_session_id) ?? 0) + 1,
@@ -271,6 +272,9 @@ export function HistoryTimelineView({
             }}
           >
             <option value="">全部项目 ({allProjects.length})</option>
+            {projectFilter && !allProjects.includes(projectFilter) && (
+              <option value={projectFilter}>{projectFilter}</option>
+            )}
             {allProjects.map((p) => (
               <option key={p} value={p}>
                 {p}
