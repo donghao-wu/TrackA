@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>TrackA 需要辅助功能权限，用于识别当前前台 IDE/终端窗口标题（焦点感知静默提醒）并在点击会话卡片或按下秒跳热键时直达对应工作区窗口。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>TrackA 可能需要发送 Apple Events 以唤醒并前置对应的 IDE 或终端窗口。</string>
+</dict>
+</plist>

@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize, RunEvent};
+#[cfg(not(target_os = "macos"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
@@ -44,6 +48,89 @@ const WIDE_DRAWER_LOGICAL_W: u32 = 860;
 const WIDE_DRAWER_LOGICAL_H: u32 = 680;
 const MIN_DRAWER_LOGICAL_W: u32 = 380;
 const MIN_DRAWER_LOGICAL_H: u32 = 440;
+
+fn window_coord_scale(win: &tauri::WebviewWindow) -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win;
+        // On macOS, AppKit / NSScreen MonitorRects and LogicalPosition/LogicalSize share
+        // a contiguous global logical-point coordinate space across mixed-DPI displays.
+        1.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        win.scale_factor().unwrap_or(1.0)
+    }
+}
+
+fn window_outer_pos_coords(win: &tauri::WebviewWindow) -> Option<(i32, i32)> {
+    let pos = win.outer_position().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let logical = pos.to_logical::<f64>(scale);
+        Some((logical.x.round() as i32, logical.y.round() as i32))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some((pos.x, pos.y))
+    }
+}
+
+fn window_outer_size_coords(win: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    let size = win.outer_size().ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let logical = size.to_logical::<f64>(scale);
+        Some((
+            logical.width.round().max(1.0) as u32,
+            logical.height.round().max(1.0) as u32,
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some((size.width, size.height))
+    }
+}
+
+fn set_window_pos_coords(win: &tauri::WebviewWindow, x: i32, y: i32) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_position(LogicalPosition::new(x as f64, y as f64));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+fn set_window_size_coords(win: &tauri::WebviewWindow, w: u32, h: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_size(PhysicalSize::new(w, h));
+    }
+}
+
+fn native_window_handle(win: &tauri::WebviewWindow) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        win.hwnd().ok().map(|h| h.0 as usize)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        win.ns_window().ok().map(|p| p as usize)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = win;
+        None
+    }
+}
 
 fn canonical_calm_physical_dims(scale: f64) -> (u32, u32) {
     (
@@ -130,12 +217,45 @@ struct AppState {
     last_external_fg: Arc<Mutex<Option<ForegroundInfo>>>,
 }
 
-fn format_tray_hotkey_label(base: &str, hotkey: &str) -> String {
+fn format_hotkey_for_os_label(hotkey: &str) -> String {
     let trimmed = hotkey.trim();
     if trimmed.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|tok| match tok.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => "⌃".to_string(),
+                "alt" | "option" => "⌥".to_string(),
+                "shift" => "⇧".to_string(),
+                "super" | "meta" | "cmd" | "command" | "win" => "⌘".to_string(),
+                "enter" | "return" => "↩".to_string(),
+                "tab" => "⇥".to_string(),
+                "arrowup" => "↑".to_string(),
+                "arrowdown" => "↓".to_string(),
+                "arrowleft" => "←".to_string(),
+                "arrowright" => "→".to_string(),
+                _ => tok.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn format_tray_hotkey_label(base: &str, hotkey: &str) -> String {
+    let formatted = format_hotkey_for_os_label(hotkey);
+    if formatted.is_empty() {
         base.to_string()
     } else {
-        format!("{} ({})", base, trimmed)
+        format!("{} ({})", base, formatted)
     }
 }
 
@@ -387,6 +507,45 @@ fn sync_launcher_config(engine: &TrackaEngine, quit_cooldown_until_ms: i64) {
 struct SessionsPayload {
     sessions: Vec<SessionRecord>,
     counts: SessionSummaryCounts,
+}
+
+#[derive(Clone, Serialize)]
+struct MacosPermissionStatus {
+    is_macos: bool,
+    accessibility_trusted: bool,
+}
+
+#[tauri::command]
+fn cmd_get_macos_permissions(state: State<'_, AppState>) -> MacosPermissionStatus {
+    MacosPermissionStatus {
+        is_macos: cfg!(target_os = "macos"),
+        accessibility_trusted: state.platform.macos_accessibility_trusted(),
+    }
+}
+
+#[tauri::command]
+fn cmd_request_macos_accessibility(state: State<'_, AppState>) -> MacosPermissionStatus {
+    let trusted = state.platform.request_macos_accessibility_prompt();
+    MacosPermissionStatus {
+        is_macos: cfg!(target_os = "macos"),
+        accessibility_trusted: trusted,
+    }
+}
+
+#[tauri::command]
+fn cmd_open_macos_accessibility_settings(state: State<'_, AppState>) -> Result<bool, String> {
+    state
+        .platform
+        .open_macos_accessibility_settings()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cmd_copy_to_clipboard(state: State<'_, AppState>, text: String) -> Result<bool, String> {
+    state
+        .platform
+        .copy_text_to_clipboard(&text)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -820,9 +979,12 @@ fn cmd_toggle_drawer_fullscreen(
 
     let entering = !state.drawer_fullscreen.load(Ordering::Relaxed);
     if entering {
-        if let (Ok(pos), Ok(size)) = (drawer.outer_position(), drawer.outer_size()) {
+        if let (Some((px, py)), Some((pw, ph))) = (
+            window_outer_pos_coords(&drawer),
+            window_outer_size_coords(&drawer),
+        ) {
             if let Ok(mut guard) = state.drawer_restore_bounds.lock() {
-                *guard = Some((pos.x, pos.y, size.width, size.height));
+                *guard = Some((px, py, pw, ph));
             }
         }
         state.drawer_fullscreen.store(true, Ordering::Relaxed);
@@ -839,15 +1001,15 @@ fn cmd_toggle_drawer_fullscreen(
             let (cx, cy) = state
                 .platform
                 .clamp_to_visible_monitors(rx, ry, rw, rh);
-            let _ = drawer.set_size(PhysicalSize::new(rw, rh));
-            let _ = drawer.set_position(PhysicalPosition::new(cx, cy));
+            set_window_size_coords(&drawer, rw, rh);
+            set_window_pos_coords(&drawer, cx, cy);
         } else {
             let (dw, dh) = resolve_floating_drawer_physical_size(
                 &drawer,
                 &state.engine,
                 state.platform.as_ref(),
             );
-            let _ = drawer.set_size(PhysicalSize::new(dw, dh));
+            set_window_size_coords(&drawer, dw, dh);
             anchor_floating_drawer(&app, &drawer, dw, dh, state.platform.as_ref());
         }
         state.drawer_fullscreen.store(false, Ordering::Relaxed);
@@ -892,14 +1054,14 @@ fn cmd_set_drawer_size_preset(
     }
 
     if let Some(drawer) = app.get_webview_window("drawer") {
-        let scale = drawer.scale_factor().unwrap_or(1.0);
+        let scale = window_coord_scale(&drawer);
         let raw_pw = ((target_lw as f64) * scale).round() as u32;
         let raw_ph = ((target_lh as f64) * scale).round() as u32;
         let (pw, ph) = clamp_drawer_size_to_monitor(&drawer, raw_pw, raw_ph, state.platform.as_ref());
-        let _ = drawer.set_size(PhysicalSize::new(pw, ph));
-        if let Ok(pos) = drawer.outer_position() {
-            let (cx, cy) = state.platform.clamp_to_visible_monitors(pos.x, pos.y, pw, ph);
-            let _ = drawer.set_position(PhysicalPosition::new(cx, cy));
+        set_window_size_coords(&drawer, pw, ph);
+        if let Some((px, py)) = window_outer_pos_coords(&drawer) {
+            let (cx, cy) = state.platform.clamp_to_visible_monitors(px, py, pw, ph);
+            set_window_pos_coords(&drawer, cx, cy);
         } else {
             anchor_floating_drawer(&app, &drawer, pw, ph, state.platform.as_ref());
         }
@@ -1023,28 +1185,26 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
     if !pill_is_visible(&pill, platform) {
         return;
     }
-    if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
-        let (cx, cy) = platform.clamp_to_visible_monitors(pos.x, pos.y, size.width, size.height);
-        if cx != pos.x || cy != pos.y {
-            #[cfg(windows)]
-            if let Ok(hwnd) = pill.hwnd() {
-                let _ = platform.move_non_activating_pill(hwnd.0 as usize, cx, cy);
+    if let (Some((px, py)), Some((pw, ph))) = (
+        window_outer_pos_coords(&pill),
+        window_outer_size_coords(&pill),
+    ) {
+        let (cx, cy) = platform.clamp_to_visible_monitors(px, py, pw, ph);
+        if cx != px || cy != py {
+            if let Some(handle) = native_window_handle(&pill) {
+                let _ = platform.move_non_activating_pill(handle, cx, cy);
             } else {
-                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = pill.set_position(PhysicalPosition::new(cx, cy));
+                set_window_pos_coords(&pill, cx, cy);
             }
         }
 
         // Canonicalize saved coordinates to calm-pill dimensions so right-anchored
         // alert/multi-agent expansion never drifts leftward across app restarts or hide/show cycles.
-        let scale = pill.scale_factor().unwrap_or(1.0);
+        let scale = window_coord_scale(&pill);
         let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
         let (canon_x, canon_y) =
-            if size.width.abs_diff(calm_w) > 2 || size.height.abs_diff(calm_h) > 2 {
-                platform.compute_morphed_pill_pos(cx, cy, size.width, size.height, calm_w, calm_h)
+            if pw.abs_diff(calm_w) > 2 || ph.abs_diff(calm_h) > 2 {
+                platform.compute_morphed_pill_pos(cx, cy, pw, ph, calm_w, calm_h)
             } else {
                 (cx, cy)
             };
@@ -1061,9 +1221,8 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
 }
 
 fn pill_is_visible(pill: &tauri::WebviewWindow, platform: &dyn PlatformBridge) -> bool {
-    #[cfg(windows)]
-    if let Ok(hwnd) = pill.hwnd() {
-        return platform.is_window_visible(hwnd.0 as usize);
+    if let Some(handle) = native_window_handle(pill) {
+        return platform.is_window_visible(handle);
     }
     pill.is_visible().unwrap_or(false)
 }
@@ -1074,7 +1233,7 @@ fn compute_pill_initial_bounds(
     platform: &dyn PlatformBridge,
 ) -> (i32, i32, u32, u32) {
     let settings = engine.get_settings();
-    let scale = pill.scale_factor().unwrap_or(1.0);
+    let scale = window_coord_scale(pill);
     let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
     let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
@@ -1082,7 +1241,7 @@ fn compute_pill_initial_bounds(
         platform.clamp_to_visible_monitors(sx, sy, calm_w, calm_h)
     } else if let Some(primary) = platform.monitor_work_rects().first() {
         let rx = (primary.right - (calm_w as i32) - 24).max(primary.left + 16);
-        let ry = primary.top + 64;
+        let ry = primary.top + 48;
         (rx, ry)
     } else {
         (48, 64)
@@ -1099,7 +1258,7 @@ fn compute_pill_initial_bounds(
 /// Dynamically morphs the floating pill OS window between compact idle mode (`92×38`),
 /// multi-agent logo+count mode (`110..244×38`), and expanded action-required ticker (`296+×44`),
 /// anchored to whichever horizontal monitor edge the pill sits near — strictly non-activating
-/// (`SWP_NOACTIVATE`) so fullscreen videos never lose focus or pop up the taskbar.
+/// (`SWP_NOACTIVATE` on Windows, `setFrame:display:animate:NO` on macOS) so fullscreen apps never lose focus.
 fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
     let Some(pill) = app.get_webview_window("pill") else {
         return;
@@ -1108,29 +1267,31 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
         return;
     }
 
-    let scale = pill.scale_factor().unwrap_or(1.0);
+    let scale = window_coord_scale(&pill);
     let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
-    let (Ok(cur_pos), Ok(cur_size)) = (pill.outer_position(), pill.outer_size()) else {
+    let (Some((cur_x, cur_y)), Some((cur_w, cur_h))) = (
+        window_outer_pos_coords(&pill),
+        window_outer_size_coords(&pill),
+    ) else {
         return;
     };
-    if cur_size.width.abs_diff(target_w) <= 2 && cur_size.height.abs_diff(target_h) <= 2 {
+    if cur_w.abs_diff(target_w) <= 2 && cur_h.abs_diff(target_h) <= 2 {
         return;
     }
 
     let (nx, ny) = platform.compute_morphed_pill_pos(
-        cur_pos.x,
-        cur_pos.y,
-        cur_size.width,
-        cur_size.height,
+        cur_x,
+        cur_y,
+        cur_w,
+        cur_h,
         target_w,
         target_h,
     );
 
-    #[cfg(windows)]
-    if let Ok(hwnd) = pill.hwnd() {
+    if let Some(handle) = native_window_handle(&pill) {
         let _ = platform.resize_and_move_non_activating_pill(
-            hwnd.0 as usize,
+            handle,
             nx,
             ny,
             target_w,
@@ -1139,33 +1300,31 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
         return;
     }
 
-    // Non-Windows fallback: move leftward first when expanding from right edge to avoid 1-frame overshoot
-    if nx < cur_pos.x {
-        let _ = pill.set_position(PhysicalPosition::new(nx, ny));
-        let _ = pill.set_size(PhysicalSize::new(target_w, target_h));
+    // Fallback: move leftward first when expanding from right edge to avoid 1-frame overshoot
+    if nx < cur_x {
+        set_window_pos_coords(&pill, nx, ny);
+        set_window_size_coords(&pill, target_w, target_h);
     } else {
-        let _ = pill.set_size(PhysicalSize::new(target_w, target_h));
-        let _ = pill.set_position(PhysicalPosition::new(nx, ny));
+        set_window_size_coords(&pill, target_w, target_h);
+        set_window_pos_coords(&pill, nx, ny);
     }
 }
 
-/// Shows the floating pill WITHOUT stealing foreground focus (uses Win32 `SW_SHOWNOACTIVATE`
-/// instead of Tauri's `SW_SHOW`), preventing Windows Explorer from popping up the taskbar
-/// over fullscreen videos!
+/// Shows the floating pill WITHOUT stealing foreground focus (Win32 `SW_SHOWNOACTIVATE` /
+/// macOS AppKit `orderFrontRegardless`), preventing taskbar popups or Space switches over fullscreen apps.
 fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
     let (tx, ty, tw, th) = compute_pill_initial_bounds(&pill, engine, platform);
-    #[cfg(windows)]
-    if let Ok(hwnd) = pill.hwnd() {
-        let _ = platform.resize_and_move_non_activating_pill(hwnd.0 as usize, tx, ty, tw, th);
-        let _ = platform.show_non_activating_pill(hwnd.0 as usize, tx, ty);
+    if let Some(handle) = native_window_handle(&pill) {
+        let _ = platform.resize_and_move_non_activating_pill(handle, tx, ty, tw, th);
+        let _ = platform.show_non_activating_pill(handle, tx, ty);
         let _ = app.emit("pill:visibility_changed", true);
         return;
     }
-    let _ = pill.set_size(PhysicalSize::new(tw, th));
-    let _ = pill.set_position(PhysicalPosition::new(tx, ty));
+    set_window_size_coords(&pill, tw, th);
+    set_window_pos_coords(&pill, tx, ty);
     let _ = pill.show();
     let _ = app.emit("pill:visibility_changed", true);
 }
@@ -1174,9 +1333,8 @@ fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge) {
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
-    #[cfg(windows)]
-    if let Ok(hwnd) = pill.hwnd() {
-        let _ = platform.hide_pill_window(hwnd.0 as usize);
+    if let Some(handle) = native_window_handle(&pill) {
+        let _ = platform.hide_pill_window(handle);
         let _ = app.emit("pill:visibility_changed", false);
         return;
     }
@@ -1212,9 +1370,12 @@ fn target_monitor_for_window(
     if monitors.is_empty() {
         return None;
     }
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
-        let cx = pos.x + (size.width as i32) / 2;
-        let cy = pos.y + (size.height as i32) / 2;
+    if let (Some((px, py)), Some((pw, ph))) = (
+        window_outer_pos_coords(win),
+        window_outer_size_coords(win),
+    ) {
+        let cx = px + (pw as i32) / 2;
+        let cy = py + (ph as i32) / 2;
         if let Some(m) = monitors.iter().find(|m| m.contains_point(cx, cy)) {
             return Some(*m);
         }
@@ -1238,7 +1399,7 @@ fn clamp_drawer_size_to_monitor(
     raw_ph: u32,
     platform: &dyn PlatformBridge,
 ) -> (u32, u32) {
-    let scale = drawer.scale_factor().unwrap_or(1.0);
+    let scale = window_coord_scale(drawer);
     let min_pw = ((MIN_DRAWER_LOGICAL_W as f64) * scale).round() as u32;
     let min_ph = ((MIN_DRAWER_LOGICAL_H as f64) * scale).round() as u32;
     if let Some(mon) = target_monitor_for_window(drawer, platform) {
@@ -1256,7 +1417,7 @@ fn resolve_floating_drawer_physical_size(
     platform: &dyn PlatformBridge,
 ) -> (u32, u32) {
     let settings = engine.get_settings();
-    let scale = drawer.scale_factor().unwrap_or(1.0);
+    let scale = window_coord_scale(drawer);
     let lw = settings.drawer_width.unwrap_or(DEFAULT_DRAWER_LOGICAL_W);
     let lh = settings.drawer_height.unwrap_or(DEFAULT_DRAWER_LOGICAL_H);
     let raw_pw = ((lw as f64) * scale).round() as u32;
@@ -1266,11 +1427,8 @@ fn resolve_floating_drawer_physical_size(
 
 fn apply_drawer_fullscreen_bounds(drawer: &tauri::WebviewWindow, platform: &dyn PlatformBridge) {
     if let Some(mon) = target_monitor_for_window(drawer, platform) {
-        let _ = drawer.set_position(PhysicalPosition::new(mon.left, mon.top));
-        let _ = drawer.set_size(PhysicalSize::new(
-            mon.width() as u32,
-            mon.height() as u32,
-        ));
+        set_window_pos_coords(drawer, mon.left, mon.top);
+        set_window_size_coords(drawer, mon.width() as u32, mon.height() as u32);
     }
 }
 
@@ -1283,16 +1441,19 @@ fn anchor_floating_drawer(
 ) {
     if let Some(pill) = app.get_webview_window("pill") {
         if pill_is_visible(&pill, platform) {
-            if let (Ok(pos), Ok(size)) = (pill.outer_position(), pill.outer_size()) {
+            if let (Some((px, py)), Some((pw, ph))) = (
+                window_outer_pos_coords(&pill),
+                window_outer_size_coords(&pill),
+            ) {
                 let (dx, dy) = platform.compute_drawer_anchor(
-                    pos.x,
-                    pos.y,
-                    size.width,
-                    size.height,
+                    px,
+                    py,
+                    pw,
+                    ph,
                     drawer_w,
                     drawer_h,
                 );
-                let _ = drawer.set_position(PhysicalPosition::new(dx, dy));
+                set_window_pos_coords(drawer, dx, dy);
                 return;
             }
         }
@@ -1301,7 +1462,7 @@ fn anchor_floating_drawer(
     if let Some(primary) = monitors.first() {
         let cx = primary.left + (primary.width() - drawer_w as i32) / 2;
         let cy = primary.top + (primary.height() - drawer_h as i32) / 3;
-        let _ = drawer.set_position(PhysicalPosition::new(cx.max(16), cy.max(16)));
+        set_window_pos_coords(drawer, cx.max(16), cy.max(16));
     }
 }
 
@@ -1315,9 +1476,8 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
         return;
     }
 
-    #[cfg(windows)]
-    if let Ok(hwnd) = drawer.hwnd() {
-        let _ = platform.configure_transparent_undecorated_window(hwnd.0 as usize);
+    if let Some(handle) = native_window_handle(&drawer) {
+        let _ = platform.configure_transparent_undecorated_window(handle);
     }
 
     let is_fs = app
@@ -1331,15 +1491,18 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
         let (dw, dh) = if let Some(st) = app.try_state::<AppState>() {
             resolve_floating_drawer_physical_size(&drawer, &st.engine, platform)
         } else {
-            drawer
-                .outer_size()
-                .map(|s| (s.width, s.height))
+            window_outer_size_coords(&drawer)
                 .unwrap_or((DEFAULT_DRAWER_LOGICAL_W, DEFAULT_DRAWER_LOGICAL_H))
         };
-        let _ = drawer.set_size(PhysicalSize::new(dw, dh));
+        set_window_size_coords(&drawer, dw, dh);
         anchor_floating_drawer(app, &drawer, dw, dh, platform);
     }
 
+    if let Some(handle) = native_window_handle(&drawer) {
+        if platform.show_and_focus_drawer(handle).unwrap_or(false) {
+            return;
+        }
+    }
     let _ = drawer.show();
     let _ = drawer.set_focus();
 }
@@ -1468,31 +1631,36 @@ fn dispatch_nag_toast(
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-/// Renders a crisp 32x32 anti-aliased radar telemetry icon in pure Rust (zero image-crate bloat)
-/// so the system tray icon dynamically reflects highest session urgency:
+/// Renders a crisp anti-aliased radar telemetry icon in pure Rust (zero image-crate bloat):
+/// 44x44 (@2x Retina) on macOS menu bar, 32x32 on Windows/Linux tray.
 /// Blue = Running, Green = Completed, Amber = Waiting Approval/Input, Crimson = Error, Slate = Idle/DND.
 fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
-    const W: usize = 32;
-    const H: usize = 32;
-    let mut rgba = vec![0u8; W * H * 4];
-    let center = 15.5_f32;
-    let outer_r = 14.2_f32;
-    let border_r = 12.8_f32;
-    let radar_ring_outer = 10.2_f32;
-    let radar_ring_inner = 8.6_f32;
-    let dot_r = 4.6_f32;
+    #[cfg(target_os = "macos")]
+    const DIM: usize = 44;
+    #[cfg(not(target_os = "macos"))]
+    const DIM: usize = 32;
 
-    for y in 0..H {
-        for x in 0..W {
+    let mut rgba = vec![0u8; DIM * DIM * 4];
+    let scale = (DIM as f32) / 32.0;
+    let center = (DIM as f32 - 1.0) * 0.5;
+    let outer_r = 14.2_f32 * scale;
+    let border_r = 12.8_f32 * scale;
+    let radar_ring_outer = 10.2_f32 * scale;
+    let radar_ring_inner = 8.6_f32 * scale;
+    let dot_r = 4.6_f32 * scale;
+    let aa = 0.8_f32 * scale;
+
+    for y in 0..DIM {
+        for x in 0..DIM {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * W + x) * 4;
+            let idx = (y * DIM + x) * 4;
 
-            if dist > outer_r + 0.8 {
+            if dist > outer_r + aa {
                 continue;
             }
-            let outer_alpha = ((outer_r + 0.8 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+            let outer_alpha = (((outer_r + aa - dist) / aa).clamp(0.0, 1.0) * 255.0) as u8;
 
             // Monochrome charcoal base `#111113` with subtle `#323238` outer rim
             let (mut r, mut g, mut b) = if dist > border_r {
@@ -1504,17 +1672,21 @@ fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
             // Open concentric radar arc (leaves upper-right aperture like the TrackA emblem)
             let angle = dy.atan2(dx);
             let in_gap = angle > -1.05 && angle < -0.15;
-            if !in_gap && dist >= radar_ring_inner - 0.5 && dist <= radar_ring_outer + 0.5 {
-                let edge = ((dist - (radar_ring_inner - 0.5)).min((radar_ring_outer + 0.5) - dist))
+            let ring_pad = 0.5_f32 * scale;
+            if !in_gap && dist >= radar_ring_inner - ring_pad && dist <= radar_ring_outer + ring_pad
+            {
+                let edge = ((dist - (radar_ring_inner - ring_pad))
+                    .min((radar_ring_outer + ring_pad) - dist)
+                    / scale)
                     .clamp(0.0, 1.0)
-                    * 0.55;
+                    * 0.58;
                 r = r * (1.0 - edge) + (core_rgb.0 as f32) * edge;
                 g = g * (1.0 - edge) + (core_rgb.1 as f32) * edge;
                 b = b * (1.0 - edge) + (core_rgb.2 as f32) * edge;
             }
 
-            if dist < dot_r + 0.9 {
-                let t = (dot_r + 0.7 - dist).clamp(0.0, 1.0);
+            if dist < dot_r + 0.9_f32 * scale {
+                let t = ((dot_r + 0.7_f32 * scale - dist) / scale).clamp(0.0, 1.0);
                 r = r * (1.0 - t) + (core_rgb.0 as f32) * t;
                 g = g * (1.0 - t) + (core_rgb.1 as f32) * t;
                 b = b * (1.0 - t) + (core_rgb.2 as f32) * t;
@@ -1526,7 +1698,7 @@ fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
             rgba[idx + 3] = outer_alpha;
         }
     }
-    Image::new_owned(rgba, W as u32, H as u32)
+    Image::new_owned(rgba, DIM as u32, DIM as u32)
 }
 
 fn refresh_tray_appearance(app: &AppHandle, engine: &TrackaEngine) {
@@ -1629,6 +1801,7 @@ fn setup_system_tray(
         .icon(generate_tray_status_icon((100, 116, 139)))
         .tooltip("TrackA - Multi-Agent Session Radar")
         .menu(&menu)
+        .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "toggle_drawer" => toggle_drawer_window(app, menu_platform.as_ref()),
             "instant_jump" => {
@@ -1656,6 +1829,10 @@ fn setup_system_tray(
                 if let Some(drawer) = app.get_webview_window("drawer") {
                     if !drawer.is_visible().unwrap_or(false) {
                         toggle_drawer_window(app, menu_platform.as_ref());
+                    } else if let Some(handle) = native_window_handle(&drawer) {
+                        if !menu_platform.show_and_focus_drawer(handle).unwrap_or(false) {
+                            let _ = drawer.set_focus();
+                        }
                     } else {
                         let _ = drawer.set_focus();
                     }
@@ -1717,7 +1894,13 @@ pub fn run() {
                 }
                 if let Some(drawer) = app.get_webview_window("drawer") {
                     if drawer.is_visible().unwrap_or(false) {
-                        let _ = drawer.set_focus();
+                        if let Some(handle) = native_window_handle(&drawer) {
+                            if !st.platform.show_and_focus_drawer(handle).unwrap_or(false) {
+                                let _ = drawer.set_focus();
+                            }
+                        } else {
+                            let _ = drawer.set_focus();
+                        }
                     } else {
                         toggle_drawer_window(app, st.platform.as_ref());
                     }
@@ -1730,6 +1913,9 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let handle = app.handle().clone();
             let platform = create_platform_bridge();
             let drawer_pinned = Arc::new(AtomicBool::new(false));
@@ -1777,6 +1963,9 @@ pub fn run() {
             // fullscreen videos never lose foreground focus and never pop up the Windows taskbar!
             if let Some(pill) = app.get_webview_window("pill") {
                 let _ = pill.set_focusable(false);
+                if let Some(handle) = native_window_handle(&pill) {
+                    let _ = platform.configure_non_activating_pill(handle);
+                }
                 let settings = engine.get_settings();
                 let hide_for_fs = settings.hide_pill_in_fullscreen
                     && platform
@@ -1872,9 +2061,8 @@ pub fn run() {
             // Auto-hide drawer when clicking outside (unless pinned or fullscreen), persist user-resized
             // floating drawer dimensions (400ms Condvar debounce), and restore hotkeys on blur (AUD-07).
             if let Some(drawer) = app.get_webview_window("drawer") {
-                #[cfg(windows)]
-                if let Ok(hwnd) = drawer.hwnd() {
-                    let _ = platform.configure_transparent_undecorated_window(hwnd.0 as usize);
+                if let Some(handle) = native_window_handle(&drawer) {
+                    let _ = platform.configure_transparent_undecorated_window(handle);
                 }
 
                 let resize_signal = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
@@ -2200,6 +2388,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmd_get_ingest_status,
             cmd_get_recent_events,
+            cmd_get_macos_permissions,
+            cmd_request_macos_accessibility,
+            cmd_open_macos_accessibility_settings,
+            cmd_copy_to_clipboard,
             cmd_list_sessions,
             cmd_get_summary_counts,
             cmd_update_user_note,
@@ -2249,6 +2441,34 @@ pub fn run() {
             cmd_instant_jump,
             cmd_snap_pill_position
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running TrackA desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building TrackA desktop application")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = event {
+                if let Some(st) = app.try_state::<AppState>() {
+                    st.user_hid_pill.store(false, Ordering::Relaxed);
+                    st.idle_stealth_until_active.store(false, Ordering::Relaxed);
+                    if let Some(pill) = app.get_webview_window("pill") {
+                        if !pill_is_visible(&pill, st.platform.as_ref()) {
+                            show_pill_silently(app, &st.engine, st.platform.as_ref());
+                        }
+                    }
+                    if let Some(drawer) = app.get_webview_window("drawer") {
+                        if drawer.is_visible().unwrap_or(false) {
+                            if let Some(handle) = native_window_handle(&drawer) {
+                                if !st.platform.show_and_focus_drawer(handle).unwrap_or(false) {
+                                    let _ = drawer.set_focus();
+                                }
+                            } else {
+                                let _ = drawer.set_focus();
+                            }
+                        } else {
+                            toggle_drawer_window(app, st.platform.as_ref());
+                        }
+                    }
+                }
+            }
+            let _ = (app, event);
+        });
 }

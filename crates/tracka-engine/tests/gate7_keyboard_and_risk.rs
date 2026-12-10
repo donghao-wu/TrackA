@@ -282,11 +282,14 @@ fn gate7_hotkey_validation_canonicalization_and_conflict_rejection() {
     );
     assert_eq!(validate_and_normalize_hotkey("   ").unwrap(), "");
 
-    // Reject bare keys without modifiers & reserved OS shortcuts
+    // Reject bare keys without modifiers & reserved OS shortcuts (Windows + macOS)
     assert!(validate_and_normalize_hotkey("J").is_err());
     assert!(validate_and_normalize_hotkey("Space").is_err());
     assert!(validate_and_normalize_hotkey("Alt+F4").is_err());
     assert!(validate_and_normalize_hotkey("Alt+Tab").is_err());
+    assert!(validate_and_normalize_hotkey("Cmd+Q").is_err());
+    assert!(validate_and_normalize_hotkey("Cmd+Tab").is_err());
+    assert!(validate_and_normalize_hotkey("Cmd+Space").is_err());
 
     let root = temp_dir("hotkeys");
     let cfg = EngineConfig {

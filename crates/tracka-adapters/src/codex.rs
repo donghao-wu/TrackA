@@ -176,7 +176,14 @@ impl AgentAdapter for CodexAdapter {
         let home = self.resolve_home(env)?;
         let codex_dir = home.join(".codex");
         let cfg = codex_config_path(&home);
-        let installed = codex_dir.exists() || cfg.exists();
+        let mut installed = codex_dir.exists() || cfg.exists();
+        #[cfg(target_os = "macos")]
+        if !installed && self.home_override.is_none() && !matches!(env, EnvContext::Wsl { .. }) {
+            installed = home.join(".local").join("bin").join("codex").is_file()
+                || Path::new("/opt/homebrew/bin/codex").is_file()
+                || Path::new("/usr/local/bin/codex").is_file()
+                || Path::new("/Applications/Codex.app").exists();
+        }
         Ok(DetectReport {
             agent: AgentKind::CodexCli,
             environment: env.clone(),

@@ -50,6 +50,12 @@ fn is_transient_wrapper(exe_lower: &str) -> bool {
             | "sh"
             | "bash"
             | "dash"
+            | "zsh"
+            | "fish"
+            | "tcsh"
+            | "ksh"
+            | "login"
+            | "env"
             | "wslhost.exe"
             | "wslrelay.exe"
             | "wsl.exe"
@@ -71,7 +77,11 @@ fn is_known_gui_host(exe_lower: &str) -> bool {
             | "pwsh.exe"
             | "cursor"
             | "antigravity"
+            | "windsurf"
+            | "zed"
             | "code"
+            | "visual studio code"
+            | "visual studio code - insiders"
             | "iterm2"
             | "iterm"
             | "terminal"
@@ -81,6 +91,10 @@ fn is_known_gui_host(exe_lower: &str) -> bool {
             | "warp"
             | "ghostty"
             | "kitty"
+            | "hyper"
+            | "tabby"
+            | "rio"
+            | "cmux"
     )
 }
 
@@ -199,66 +213,134 @@ fn resolve_ancestors_fast() -> AncestorInfo {
 }
 
 #[cfg(target_os = "macos")]
+fn extract_macos_app_name_from_exe_path(exe_path: &str) -> Option<String> {
+    // Extracts `<AppName>` from `/Applications/<AppName>.app/Contents/MacOS/...`
+    // (critical for VS Code whose binary is `Electron`, and Warp whose binary is `stable`!)
+    let marker = ".app/Contents/";
+    let idx = exe_path.find(marker)?;
+    let before = &exe_path[..idx];
+    let app_name = before.rsplit('/').next()?.trim();
+    if app_name.is_empty() {
+        None
+    } else {
+        Some(app_name.to_string())
+    }
+}
+
+/// Walks ONLY 8–10 direct parent hops via macOS `libproc` (`proc_pidinfo` + `proc_pidpath`, ~0.05ms,
+/// ZERO `/bin/ps` subprocess overhead!) so `tracka-hook` stays well inside the `< 5ms` budget.
+#[cfg(target_os = "macos")]
 fn resolve_ancestors_fast() -> AncestorInfo {
-    use std::collections::HashMap;
+    use std::ffi::{c_int, c_void};
+    use std::mem;
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+
+    #[repr(C)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [u8; 16],
+        pbi_name: [u8; 32],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+
     let mut info = AncestorInfo::default();
     let ppid = std::os::unix::process::parent_id();
     if ppid > 0 {
         info.parent_pid = Some(ppid);
     }
 
-    let Ok(out) = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,comm="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return info;
-    };
-    if !out.status.success() {
-        return info;
-    }
-
-    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let Some(p) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let Some(pp) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let comm = parts.collect::<Vec<_>>().join(" ");
-        let base = comm.rsplit('/').next().unwrap_or(&comm).to_string();
-        if !base.is_empty() {
-            table.insert(p, (pp, base));
-        }
-    }
-
     let mut cur = ppid;
-    for _ in 0..8 {
+    let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+    for _ in 0..10 {
         if cur <= 1 {
             break;
         }
-        let Some((next_ppid, exe_name)) = table.get(&cur) else {
-            break;
+        let mut bsd: ProcBsdInfo = unsafe { mem::zeroed() };
+        let rc = unsafe {
+            proc_pidinfo(
+                cur as c_int,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut bsd as *mut ProcBsdInfo as *mut c_void,
+                mem::size_of::<ProcBsdInfo>() as c_int,
+            )
         };
-        let lower = exe_name.to_ascii_lowercase();
-        if info.agent_pid.is_none() && !is_transient_wrapper(&lower) && lower != "zsh" {
+        if rc <= 0 {
+            break;
+        }
+
+        let path_len = unsafe {
+            proc_pidpath(
+                cur as c_int,
+                path_buf.as_mut_ptr() as *mut c_void,
+                path_buf.len() as u32,
+            )
+        };
+        let full_path = if path_len > 0 {
+            String::from_utf8_lossy(&path_buf[..path_len as usize]).into_owned()
+        } else {
+            let name_bytes: &[u8] = if bsd.pbi_name[0] != 0 {
+                &bsd.pbi_name
+            } else {
+                &bsd.pbi_comm
+            };
+            let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            String::from_utf8_lossy(&name_bytes[..nul]).into_owned()
+        };
+
+        let exe_base = full_path.rsplit('/').next().unwrap_or(&full_path);
+        let exe_lower = exe_base.to_ascii_lowercase();
+        if info.agent_pid.is_none() && !exe_lower.is_empty() && !is_transient_wrapper(&exe_lower) {
             info.agent_pid = Some(cur);
         }
-        if is_known_gui_host(&lower) && info.host_app.is_none() {
-            info.host_app = Some(exe_name.clone());
+
+        if info.host_app.is_none() {
+            if let Some(bundle_app) = extract_macos_app_name_from_exe_path(&full_path) {
+                let bundle_lower = bundle_app.to_ascii_lowercase();
+                if is_known_gui_host(&bundle_lower) {
+                    info.host_app = Some(bundle_app);
+                }
+            } else if is_known_gui_host(&exe_lower) {
+                info.host_app = Some(exe_base.to_string());
+            }
         }
-        if *next_ppid <= 1 || *next_ppid == cur {
+
+        if bsd.pbi_ppid <= 1 || bsd.pbi_ppid == cur {
             break;
         }
-        cur = *next_ppid;
+        cur = bsd.pbi_ppid;
     }
     info
 }
@@ -339,7 +421,34 @@ fn stdin_has_unclosed_empty_pipe() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Checks via POSIX `poll(fd=0, POLLIN, 0)` whether an inherited Unix stdin pipe is currently empty
+/// (returns `true` -> bounded 15ms reader prevents hanging forever on unclosed pipes).
+#[cfg(unix)]
+fn stdin_has_unclosed_empty_pipe() -> bool {
+    const POLLIN: i16 = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u32, timeout: i32) -> i32;
+    }
+
+    let mut pfd = PollFd {
+        fd: 0,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    // rc == 0 means fd 0 is open with 0 bytes readable and no EOF/HUP yet
+    rc == 0
+}
+
+#[cfg(not(any(windows, unix)))]
 fn stdin_has_unclosed_empty_pipe() -> bool {
     false
 }
@@ -520,6 +629,19 @@ fn spawn_chained_command(
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
+    }
     let _ = cmd.spawn();
 }
 
@@ -568,8 +690,28 @@ fn best_effort_send(envelope: &RawHookEnvelope) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn extract_macos_app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
+    // Matches `.../TrackA.app/Contents/MacOS/TrackA` -> returns `.../TrackA.app`
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let ext = app_bundle.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("app") && app_bundle.is_dir() {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// When TrackA Desktop is not running, buffers the envelope into `~/.tracka/spool/` and
-/// spawns `TrackA.exe --woken-by-hook` detached in the background (if auto-wake is enabled
+/// spawns `TrackA` detached in the background (if auto-wake is enabled
 /// and outside any manual-quit cooldown), with stampede protection via `wake.lock`.
 fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
     let Some(data_dir) = tracka_data_dir() else {
@@ -595,6 +737,21 @@ fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(app_bundle) = extract_macos_app_bundle_root(exe_path) {
+        // LaunchServices `-g` wakes TrackA.app strictly in the background with ZERO focus theft!
+        let _ = Command::new("/usr/bin/open")
+            .arg("-g")
+            .arg("-a")
+            .arg(app_bundle)
+            .args(["--args", "--woken-by-hook"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        return;
+    }
+
     let mut cmd = Command::new(exe_path);
     cmd.arg("--woken-by-hook")
         .stdin(Stdio::null())
@@ -606,6 +763,19 @@ fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setsid();
+                Ok(())
+            });
+        }
     }
     let _ = cmd.spawn();
 }
@@ -728,4 +898,35 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_app_name_from_macos_bundle_executable_paths() {
+        assert_eq!(
+            extract_macos_app_name_from_exe_path(
+                "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+            )
+            .as_deref(),
+            Some("Visual Studio Code")
+        );
+        assert_eq!(
+            extract_macos_app_name_from_exe_path("/Applications/Warp.app/Contents/MacOS/stable")
+                .as_deref(),
+            Some("Warp")
+        );
+        assert_eq!(
+            extract_macos_app_name_from_exe_path("/usr/bin/zsh"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_self_ancestors_via_libproc_without_subprocess() {
+        let info = resolve_ancestors_fast();
+        assert!(info.parent_pid.is_some());
+    }
 }

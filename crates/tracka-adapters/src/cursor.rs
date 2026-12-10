@@ -75,10 +75,16 @@ impl AgentAdapter for CursorAdapter {
         let home = self.resolve_home()?;
         let cursor_dir = home.join(".cursor");
         let cfg = cursor_hooks_path(&home);
+        let mut installed = cursor_dir.exists();
+        #[cfg(target_os = "macos")]
+        if !installed && self.home_override.is_none() {
+            installed = Path::new("/Applications/Cursor.app").exists()
+                || home.join("Applications").join("Cursor.app").exists();
+        }
         Ok(DetectReport {
             agent: AgentKind::Cursor,
             environment: env.clone(),
-            installed: cursor_dir.exists(),
+            installed,
             hooks_configured: is_cursor_hooks_installed(&home),
             config_path: Some(cfg),
         })

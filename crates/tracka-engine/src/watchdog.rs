@@ -196,38 +196,94 @@ fn capture_os_processes() -> ProcessSnapshot {
 
 #[cfg(target_os = "macos")]
 fn capture_os_processes() -> ProcessSnapshot {
+    use std::ffi::{c_int, c_void};
+    use std::mem;
+
+    const PROC_PIDTBSDINFO: c_int = 3;
+
+    #[repr(C)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [u8; 16],
+        pbi_name: [u8; 32],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            buffersize: c_int,
+        ) -> c_int;
+    }
+
     let mut snap_out = ProcessSnapshot::default();
-    let Ok(out) = std::process::Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,comm="])
-        .output()
-    else {
-        return snap_out;
-    };
-    if !out.status.success() {
+    let est_count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if est_count <= 0 {
         return snap_out;
     }
+    let cap = ((est_count as usize) + 64).min(16_384);
+    let mut pids = vec![0i32; cap];
+    let bytes_written = unsafe {
+        proc_listallpids(
+            pids.as_mut_ptr() as *mut c_void,
+            (pids.len() * mem::size_of::<i32>()) as c_int,
+        )
+    };
+    if bytes_written <= 0 {
+        return snap_out;
+    }
+    let pid_count = (bytes_written as usize) / mem::size_of::<i32>();
     snap_out.snapshot_valid = true;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+    for &pid in &pids[..pid_count.min(pids.len())] {
+        if pid <= 0 {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(pid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
+        let mut info: ProcBsdInfo = unsafe { mem::zeroed() };
+        let rc = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut ProcBsdInfo as *mut c_void,
+                mem::size_of::<ProcBsdInfo>() as c_int,
+            )
         };
-        let Some(ppid) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+        if rc <= 0 {
             continue;
+        }
+        let raw_name: &[u8] = if info.pbi_name[0] != 0 {
+            &info.pbi_name
+        } else {
+            &info.pbi_comm
         };
-        let comm_raw = parts.collect::<Vec<_>>().join(" ");
-        let base = comm_raw
-            .rsplit('/')
-            .next()
-            .unwrap_or(&comm_raw)
-            .to_ascii_lowercase();
+        let nul = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+        let base = String::from_utf8_lossy(&raw_name[..nul]).to_ascii_lowercase();
         if !base.is_empty() {
-            snap_out.processes.insert(pid, (ppid, base));
+            snap_out.processes.insert(pid as u32, (info.pbi_ppid, base));
         }
     }
     snap_out

@@ -16,7 +16,7 @@ tauri-build = { version = "2", features = [] }
 tracka-protocol = { path = "../crates/tracka-protocol" }
 tracka-engine = { path = "../crates/tracka-engine" }
 tracka-platform = { path = "../crates/tracka-platform" }
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-notification = "2"

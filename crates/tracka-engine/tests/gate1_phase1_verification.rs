@@ -403,12 +403,17 @@ fn gate1_live_hook_binary_and_real_local_config_lossless_roundtrip() {
         assert!(out.stderr.is_empty());
     };
 
+    let mock_repo = home.parent().unwrap().join("TrackA");
+    fs::create_dir_all(mock_repo.join(".git")).unwrap();
+    fs::write(mock_repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mock_repo_str = mock_repo.to_string_lossy().replace('\\', "/");
+
     emit_via_cli(
         "claude_code",
         "UserPromptSubmit",
         json!({
             "session_id": "live-cc",
-            "cwd": "D:/Coding/my_project/TrackA",
+            "cwd": mock_repo_str,
             "prompt": "实现 SQLite WAL 会话存储模块"
         }),
     );

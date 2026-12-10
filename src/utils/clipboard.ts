@@ -1,10 +1,12 @@
+import { invoke } from "@tauri-apps/api/core";
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // Fall back to hidden textarea copy below
+      // WKWebView on macOS may reject navigator.clipboard after async IPC calls; fall through
     }
   }
   try {
@@ -18,7 +20,13 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     ta.select();
     const ok = document.execCommand("copy");
     document.body.removeChild(ta);
-    return ok;
+    if (ok) return true;
+  } catch {
+    // Fall back to OS-native clipboard helper command
+  }
+  try {
+    const ok = await invoke<boolean>("cmd_copy_to_clipboard", { text });
+    return Boolean(ok);
   } catch {
     return false;
   }

@@ -398,11 +398,27 @@ fn resolve_cli_executable(tool: &str) -> Result<PathBuf, String> {
             h.join(".local").join("bin"),
             h.join("AppData").join("Roaming").join("npm"),
             h.join(".npm-global").join("bin"),
+            h.join(".volta").join("bin"),
+            h.join(".asdf").join("shims"),
+            h.join(".local").join("share").join("mise").join("shims"),
+            h.join("bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/local/bin"),
         ] {
             for name in &names {
                 candidates.push(extra_dir.join(name));
+            }
+        }
+        let nvm_nodes = h.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_nodes) {
+            let mut vers: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            vers.sort();
+            vers.reverse();
+            for ver_dir in vers {
+                for name in &names {
+                    candidates.push(ver_dir.join("bin").join(name));
+                }
             }
         }
     }

@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tracka_adapters::cleaner::{is_safe_local_file_path, project_name_from_workspace};
 use tracka_adapters::{discover_wsl_distros, AgentAdapter};
-use tracka_protocol::{now_epoch_ms, AgentKind, EnvContext};
+#[cfg(windows)]
+use tracka_protocol::now_epoch_ms;
+use tracka_protocol::{AgentKind, EnvContext};
 
 const THIRTY_DAYS_MS: i64 = 30 * 86_400_000;
 const MAX_BACKFILL_FILES_PER_PASS: usize = 450;

@@ -21,8 +21,15 @@ import {
   type IngestStatsSnapshot,
   type LlmKeyStatus,
   type LlmTestResult,
+  type MacosPermissionStatus,
 } from "../types";
 import { AgentLogo, RefreshIcon } from "./Icons";
+import {
+  formatHotkeyDisplay,
+  modifierKeysHint,
+  traySurfaceLabel,
+  vaultBackendLabel,
+} from "../utils/platform";
 
 function envParam(env: DetectReport["environment"]): string | null {
   if (env.type === "wsl" && env.distro) {
@@ -158,7 +165,7 @@ function HotkeyRecorder({
     }
 
     if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-      onInvalidHint("全局快捷键需至少配合一个修饰键 (Alt / Ctrl / Shift / Win)");
+      onInvalidHint(`全局快捷键需至少配合一个修饰键 (${modifierKeysHint()})`);
       return;
     }
 
@@ -207,7 +214,7 @@ function HotkeyRecorder({
             }
       }
     >
-      {recording ? "按下组合键..." : value || "已停用"}
+      {recording ? "按下组合键..." : value ? formatHotkeyDisplay(value) : "已停用"}
     </button>
   );
 }
@@ -273,6 +280,54 @@ export function AgentsSettingsPanel({
   const [modelDraft, setModelDraft] = useState(settings.llm_model || "");
   const [testingLlm, setTestingLlm] = useState(false);
   const [llmTestResult, setLlmTestResult] = useState<LlmTestResult | null>(null);
+  const [macPermissions, setMacPermissions] =
+    useState<MacosPermissionStatus | null>(null);
+
+  const refreshMacPermissions = async () => {
+    try {
+      const status = await invoke<MacosPermissionStatus>(
+        "cmd_get_macos_permissions",
+      );
+      if (status) setMacPermissions(status);
+    } catch {
+      // Ignore on non-macOS or older backends
+    }
+  };
+
+  useEffect(() => {
+    void refreshMacPermissions();
+    const onFocus = () => {
+      void refreshMacPermissions();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
+
+  const handleRequestMacAccessibility = async () => {
+    try {
+      const status = await invoke<MacosPermissionStatus>(
+        "cmd_request_macos_accessibility",
+      );
+      setMacPermissions(status);
+      if (status.accessibility_trusted) {
+        setNotice({ text: "macOS 辅助功能权限已就绪" });
+      } else {
+        setNotice({
+          text: "请在系统设置 → 隐私与安全性 → 辅助功能 中勾选 TrackA",
+        });
+      }
+    } catch (err) {
+      setNotice({ text: `触发权限申请失败: ${String(err)}`, isError: true });
+    }
+  };
+
+  const handleOpenMacAccessibilitySettings = async () => {
+    try {
+      await invoke("cmd_open_macos_accessibility_settings");
+    } catch (err) {
+      setNotice({ text: `打开系统设置失败: ${String(err)}`, isError: true });
+    }
+  };
 
   useEffect(() => {
     setBaseUrlDraft(settings.llm_base_url || "");
@@ -296,7 +351,9 @@ export function AgentsSettingsPanel({
       });
       setLlmKeyStatus(st);
       setApiKeyDraft("");
-      setNotice({ text: "API Key 已加密写入系统凭据库（零明文落盘）" });
+      setNotice({
+        text: `API Key 已加密写入${vaultBackendLabel(st.backend)}（零明文落盘）`,
+      });
     } catch (err) {
       setNotice({ text: `写入凭据库失败: ${String(err)}`, isError: true });
     }
@@ -306,7 +363,9 @@ export function AgentsSettingsPanel({
     try {
       const st = await invoke<LlmKeyStatus>("cmd_clear_llm_api_key");
       setLlmKeyStatus(st);
-      setNotice({ text: "已从系统凭据库彻底抹除 API Key" });
+      setNotice({
+        text: `已从${vaultBackendLabel(st.backend)}彻底抹除 API Key`,
+      });
     } catch (err) {
       setNotice({ text: `清除失败: ${String(err)}`, isError: true });
     }
@@ -551,6 +610,75 @@ export function AgentsSettingsPanel({
         </div>
       )}
 
+      {/* macOS Permissions Card (Shown strictly on macOS) */}
+      {macPermissions?.is_macos && (
+        <section
+          className="space-y-2 px-3.5 py-2.5"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <div className="flex items-center justify-between">
+            <h2
+              className="text-[11px] font-medium tracking-wide"
+              style={{ color: "var(--ink-3)" }}
+            >
+              macOS 权限状态
+            </h2>
+            <span
+              className="font-mono-tabular text-[10px]"
+              style={{
+                color: macPermissions.accessibility_trusted
+                  ? "var(--st-done)"
+                  : "var(--st-wait)",
+              }}
+            >
+              {macPermissions.accessibility_trusted ? "辅助功能已授权" : "建议开启辅助功能"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`led-dot ${
+                  macPermissions.accessibility_trusted ? "led-done" : "led-wait"
+                }`}
+              />
+              <span className="text-[11px] leading-snug" style={{ color: "var(--ink-2)" }}>
+                {macPermissions.accessibility_trusted
+                  ? "可精准识别前台窗口并一键跳回对应 IDE / 终端窗口"
+                  : "用于精准识别前台窗口标题、3 秒聚焦自动已读与秒跳指定窗口"}
+              </span>
+            </div>
+            {!macPermissions.accessibility_trusted && (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleRequestMacAccessibility()}
+                  className="h-6 cursor-pointer rounded px-2 text-[10.5px] font-medium transition-opacity hover:opacity-90"
+                  style={{
+                    background: "var(--accent-soft)",
+                    border: "1px solid var(--accent-border)",
+                    color: "var(--accent)",
+                  }}
+                >
+                  申请授权
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenMacAccessibilitySettings()}
+                  className="h-6 cursor-pointer rounded px-2 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
+                  style={{
+                    background: "var(--well)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-2)",
+                  }}
+                >
+                  打开设置
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Compact Appearance Picker (6 Themes x 6 Local CJK/Latin Fonts) */}
       <section
         className="space-y-2.5 px-3.5 py-3"
@@ -699,7 +827,7 @@ export function AgentsSettingsPanel({
 
         <div
           className="flex items-center justify-between gap-2 py-1"
-          title="胶囊被手动关闭后，免翻找系统托盘直接一键召回桌面"
+          title={`胶囊被手动关闭后，免翻找${traySurfaceLabel()}直接一键召回桌面`}
         >
           <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
             显示 / 隐藏悬浮胶囊
@@ -874,7 +1002,7 @@ export function AgentsSettingsPanel({
                   }}
                 >
                   <span className="font-mono-tabular truncate" style={{ color: "var(--st-done)" }}>
-                    凭据库已存: {llmKeyStatus.masked_hint ?? "••••"}
+                    {vaultBackendLabel(llmKeyStatus.backend)}已存: {llmKeyStatus.masked_hint ?? "••••"}
                   </span>
                   <button
                     type="button"
@@ -897,7 +1025,7 @@ export function AgentsSettingsPanel({
                         void handleSaveApiKey();
                       }
                     }}
-                    placeholder="输入 API Key（直存系统加密凭据库）"
+                    placeholder={`输入 API Key（直存${vaultBackendLabel(llmKeyStatus.backend)}）`}
                     aria-label="API Key"
                     className="font-mono-tabular h-6.5 min-w-0 flex-1 rounded px-2 text-[10.5px] outline-none"
                     style={{
@@ -1179,7 +1307,7 @@ export function AgentsSettingsPanel({
         <div
           className="flex items-center justify-between py-2"
           style={{ borderBottom: "1px solid var(--hairline)" }}
-          title="随系统登录静默进托盘，无活跃 AI 会话时不露胶囊"
+          title={`随系统登录静默进${traySurfaceLabel()}，无活跃 AI 会话时不露胶囊`}
         >
           <span style={{ color: "var(--ink)" }}>开机静默自启</span>
           <ToggleSwitch

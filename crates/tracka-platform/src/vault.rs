@@ -260,7 +260,7 @@ mod macos_vault {
         fn set_api_key(&self, slot: &str, secret: &str) -> Result<(), PlatformError> {
             validate_slot_and_secret(slot, Some(secret))?;
             // Pass the hex-encoded secret over `stdin` to `/usr/bin/security -i` so it NEVER appears in `ps aux` argv!
-            let hex = encode_hex(secret.trim().as_bytes());
+            let mut hex = encode_hex(secret.trim().as_bytes());
             let mut child = Command::new("/usr/bin/security")
                 .arg("-i")
                 .stdin(Stdio::piped())
@@ -270,10 +270,21 @@ mod macos_vault {
                 .map_err(|e| PlatformError::WindowOp(format!("调用 macOS Keychain 失败: {e}")))?;
 
             if let Some(mut stdin) = child.stdin.take() {
-                let cmd_line = format!(
+                let mut cmd_line = format!(
                     "add-generic-password -U -a \"{slot}\" -s \"{SERVICE_NAME}\" -X {hex}\n"
                 );
                 let _ = stdin.write_all(cmd_line.as_bytes());
+                // Zeroize temporary secret buffers in memory immediately after piping to Keychain
+                unsafe {
+                    for b in cmd_line.as_bytes_mut() {
+                        *b = 0;
+                    }
+                }
+            }
+            unsafe {
+                for b in hex.as_bytes_mut() {
+                    *b = 0;
+                }
             }
 
             let out = child

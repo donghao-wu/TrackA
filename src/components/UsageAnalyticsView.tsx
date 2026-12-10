@@ -9,6 +9,7 @@ import {
 } from "../types";
 import { AgentLogo, CopyIcon, RefreshIcon } from "./Icons";
 import { copyTextToClipboard } from "../utils/clipboard";
+import { isMacOS } from "../utils/platform";
 
 type WindowDays = 1 | 7 | 30;
 
@@ -201,7 +202,11 @@ export function UsageAnalyticsView({
               border: "1px solid var(--hairline)",
               color: "var(--ink-2)",
             }}
-            title="立即增量扫描本机与 WSL2 各平台会话日志"
+            title={
+              isMacOS()
+                ? "立即增量扫描本机各平台会话日志"
+                : "立即增量扫描本机与 WSL2 各平台会话日志"
+            }
           >
             <RefreshIcon size={11} />
             <span>{syncing ? "对账中..." : "同步日志"}</span>

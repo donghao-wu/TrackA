@@ -197,15 +197,23 @@ pub fn validate_and_normalize_hotkey(raw: &str) -> Result<String, String> {
     }
 
     if !(has_ctrl || has_alt || has_shift || has_super) {
-        return Err("全局快捷键必须至少包含一个修饰键 (Alt / Ctrl / Shift / Win)".to_string());
+        return Err("全局快捷键必须至少包含一个修饰键 (Alt/Option · Ctrl · Shift · Cmd/Win)".to_string());
     }
     let Some(key) = main_key else {
         return Err("全局快捷键缺少主触发键 (例如字母、数字或 F1-F12)".to_string());
     };
 
-    // Guard against reserved OS window-management shortcuts
+    // Guard against reserved OS window-management shortcuts (Windows + macOS)
     if !has_ctrl && has_alt && !has_shift && !has_super && (key == "F4" || key == "Tab") {
         return Err(format!("系统保留快捷键不可占用: Alt+{}", key));
+    }
+    if !has_ctrl
+        && !has_alt
+        && !has_shift
+        && has_super
+        && matches!(key.as_str(), "Q" | "Tab" | "Space" | "H" | "M")
+    {
+        return Err(format!("macOS 系统保留快捷键不可占用: Cmd+{}", key));
     }
 
     let mut pieces = Vec::with_capacity(5);
@@ -1700,9 +1708,12 @@ impl TrackaEngine {
 
     pub fn shutdown(&mut self) {
         self.watchdog_stop.store(true, Ordering::SeqCst);
-        self.core.llm_stop.store(true, Ordering::Release);
         {
-            let (_lock, cvar) = &self.core.llm_queue;
+            // Hold `llm_queue` mutex while toggling `llm_stop` + calling `notify_all()`
+            // to guarantee zero lost-wakeup deadlocks on ARM64 / Apple Silicon!
+            let (lock, cvar) = &self.core.llm_queue;
+            let _guard = lock.lock();
+            self.core.llm_stop.store(true, Ordering::SeqCst);
             cvar.notify_all();
         }
         self.ingest.shutdown();

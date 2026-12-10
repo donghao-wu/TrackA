@@ -14,9 +14,9 @@
   /* Disable default full-root snapshot so view transitions animate only tracked rows */
   view-transition-name: none;
 
-  /* Default Font: Editorial Serif (Georgia + Noto Serif SC + Consolas) */
+  /* Default Font: Editorial Serif (Georgia + Noto Serif SC / Songti SC + SF Mono / Consolas) */
   --font-ui: "Georgia", "Noto Serif SC", "Songti SC", "STSong", serif;
-  --font-mono: "Cascadia Code", "Consolas", "SF Mono", ui-monospace, monospace;
+  --font-mono: "SF Mono", "Cascadia Code", "Menlo", "Consolas", ui-monospace, monospace;
   --ui-tracking: 0.015em;
 
   /* Calibrated damped-spring curve for pill morphing (transform/size only, never opacity) */
@@ -197,37 +197,37 @@
 
 [data-font="editorial"] {
   --font-ui: "Georgia", "Noto Serif SC", "Songti SC", "STSong", serif;
-  --font-mono: "Cascadia Code", "Consolas", "SF Mono", ui-monospace, monospace;
+  --font-mono: "SF Mono", "Cascadia Code", "Menlo", "Consolas", ui-monospace, monospace;
   --ui-tracking: 0.015em;
 }
 
 [data-font="modern"] {
-  --font-ui: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "Cascadia Code", "SF Mono", "Consolas", monospace;
+  --font-ui: "Inter", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "Cascadia Code", "Menlo", "Consolas", monospace;
   --ui-tracking: -0.01em;
 }
 
 [data-font="industrial"] {
-  --font-ui: "Bahnschrift", "DIN Alternate", "DengXian", "等线", "Hiragino Sans GB", sans-serif;
-  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", monospace;
+  --font-ui: "Bahnschrift", "DIN Alternate", "Hiragino Sans GB", "DengXian", "等线", "PingFang SC", sans-serif;
+  --font-mono: "SF Mono", "Cascadia Mono", "Menlo", "Consolas", monospace;
   --ui-tracking: 0.02em;
 }
 
 [data-font="terminal"] {
-  --font-ui: "Cascadia Code", "SF Mono", "Ubuntu Mono", "STXihei", "华文细黑", "DengXian", monospace;
-  --font-mono: "Cascadia Code", "Ubuntu Mono", "SF Mono", monospace;
+  --font-ui: "SF Mono", "Cascadia Code", "Menlo", "Ubuntu Mono", "STXihei", "华文细黑", "DengXian", monospace;
+  --font-mono: "SF Mono", "Cascadia Code", "Menlo", "Ubuntu Mono", monospace;
   --ui-tracking: 0.01em;
 }
 
 [data-font="cyber"] {
-  --font-ui: "Ubuntu Mono", "SF Mono", "Microsoft JhengHei UI", "PingFang TC", sans-serif;
-  --font-mono: "Ubuntu Mono", "SF Mono", "Consolas", monospace;
+  --font-ui: "SF Mono", "Ubuntu Mono", "Menlo", "PingFang TC", "PingFang SC", "Microsoft JhengHei UI", sans-serif;
+  --font-mono: "SF Mono", "Ubuntu Mono", "Menlo", "Consolas", monospace;
   --ui-tracking: 0.015em;
 }
 
 [data-font="native"] {
-  --font-ui: "Segoe UI Variable", -apple-system, "SF Pro Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  --font-mono: "Consolas", "SF Mono", ui-monospace, monospace;
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "SF Mono", "Menlo", "Consolas", ui-monospace, monospace;
   --ui-tracking: 0em;
 }
 
@@ -294,6 +294,8 @@ body,
 /* ---------- Dynamic Morphing Floating Pill (Physics linear() Easing) ---------- */
 
 .pill-shell {
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     opacity 180ms ease-out,
     background-color 180ms ease-out,

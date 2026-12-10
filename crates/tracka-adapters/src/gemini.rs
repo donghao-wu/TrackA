@@ -124,10 +124,13 @@ fn extract_gemini_message_text(val: &Value) -> Option<String> {
     None
 }
 
-fn wsl_or_home_gemini_binary_exists(home: &Path, env: &EnvContext) -> bool {
+fn wsl_or_home_gemini_binary_exists(home: &Path, env: &EnvContext, check_system_dirs: bool) -> bool {
     let user_bins = [
         home.join(".local").join("bin").join("gemini"),
         home.join(".npm-global").join("bin").join("gemini"),
+        home.join(".volta").join("bin").join("gemini"),
+        home.join(".asdf").join("shims").join("gemini"),
+        home.join(".local").join("share").join("mise").join("shims").join("gemini"),
         home.join("bin").join("gemini"),
     ];
     if user_bins.iter().any(|p| p.is_file()) {
@@ -137,6 +140,19 @@ fn wsl_or_home_gemini_binary_exists(home: &Path, env: &EnvContext) -> bool {
     if let Ok(entries) = fs::read_dir(&nvm_nodes) {
         for entry in entries.flatten() {
             if entry.path().join("bin").join("gemini").is_file() {
+                return true;
+            }
+        }
+    }
+    if check_system_dirs && !matches!(env, EnvContext::Wsl { .. }) {
+        #[cfg(target_os = "macos")]
+        {
+            let mac_bins = [
+                Path::new("/opt/homebrew/bin/gemini"),
+                Path::new("/usr/local/bin/gemini"),
+                Path::new("/opt/local/bin/gemini"),
+            ];
+            if mac_bins.iter().any(|p| p.is_file()) {
                 return true;
             }
         }
@@ -164,12 +180,13 @@ impl AgentAdapter for GeminiCliAdapter {
         let home = self.resolve_home(env)?;
         let cfg = gemini_settings_path(&home);
         let chats_tmp = home.join(".gemini").join("tmp");
+        let check_system = self.home_override.is_none();
         // Strictly distinguish Gemini CLI from Antigravity (which also uses `~/.gemini/antigravity`
         // and `~/.gemini/config/hooks.json`): NEVER claim Gemini CLI is installed solely because `~/.gemini` exists!
         let installed = cfg.exists()
             || chats_tmp.exists()
-            || wsl_or_home_gemini_binary_exists(&home, env)
-            || (self.home_override.is_none()
+            || wsl_or_home_gemini_binary_exists(&home, env, check_system)
+            || (check_system
                 && !matches!(env, EnvContext::Wsl { .. })
                 && gemini_binary_on_path());
         Ok(DetectReport {

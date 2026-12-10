@@ -15,6 +15,11 @@ import {
   type UsageTotals,
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
+import {
+  formatHotkeyDisplay,
+  fullscreenHotkeyHint,
+  traySurfaceLabel,
+} from "../utils/platform";
 import { AgentsSettingsPanel } from "./AgentsSettingsPanel";
 import { HistoryTimelineView } from "./HistoryTimelineView";
 import {
@@ -226,7 +231,10 @@ export function DrawerView({
         e.target instanceof HTMLTextAreaElement ||
         e.target instanceof HTMLSelectElement;
 
-      if (e.key === "F11") {
+      if (
+        e.key === "F11" ||
+        (e.ctrlKey && e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
         void invoke<boolean>("cmd_toggle_drawer_fullscreen")
           .then((fs) => setIsFullscreen(Boolean(fs)))
@@ -520,7 +528,7 @@ export function DrawerView({
         <header
           data-tauri-drag-region={dragAttr}
           onDoubleClick={handleHeaderDoubleClick}
-          className="flex h-10 shrink-0 items-center justify-between px-3.5"
+          className="flex h-10 shrink-0 select-none items-center justify-between px-3.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
           <div data-tauri-drag-region={dragAttr} className="flex items-center gap-2">
@@ -573,8 +581,8 @@ export function DrawerView({
               }}
               title={
                 isFullscreen
-                  ? "还原浮动窗口 (F11 / Esc / 双击标题栏)"
-                  : "全屏展开看板 (F11 / 双击标题栏)"
+                  ? `还原浮动窗口 (${fullscreenHotkeyHint()} / Esc / 双击标题栏)`
+                  : `全屏展开看板 (${fullscreenHotkeyHint()} / 双击标题栏)`
               }
               aria-label={isFullscreen ? "还原浮动窗口" : "全屏展开看板"}
             >
@@ -590,8 +598,8 @@ export function DrawerView({
               }}
               title={
                 pillVisible
-                  ? `隐藏桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${settings.hotkey_toggle_pill})` : ""}`
-                  : `显示桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${settings.hotkey_toggle_pill})` : "（免托盘一键召回）"}`
+                  ? `隐藏桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${formatHotkeyDisplay(settings.hotkey_toggle_pill)})` : ""}`
+                  : `显示桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${formatHotkeyDisplay(settings.hotkey_toggle_pill)})` : `（免${traySurfaceLabel()}一键召回）`}`
               }
               aria-label={pillVisible ? "隐藏悬浮胶囊" : "显示悬浮胶囊"}
             >
@@ -915,10 +923,10 @@ export function DrawerView({
               <>
                 {stats ? `${stats.host}:${stats.port}` : "127.0.0.1"}
                 {settings.hotkey_toggle_drawer
-                  ? ` · ${settings.hotkey_toggle_drawer} 抽屉`
+                  ? ` · ${formatHotkeyDisplay(settings.hotkey_toggle_drawer)} 抽屉`
                   : ""}
                 {settings.hotkey_instant_jump
-                  ? ` · ${settings.hotkey_instant_jump} 秒跳`
+                  ? ` · ${formatHotkeyDisplay(settings.hotkey_instant_jump)} 秒跳`
                   : ""}
               </>
             )}

@@ -20,6 +20,7 @@ import {
   type SessionSummaryCounts,
 } from "../types";
 import { AgentLogo, ChevronDownIcon, CloseIcon } from "./Icons";
+import { traySurfaceLabel } from "../utils/platform";
 
 const DRAG_THRESHOLD_PX = 4;
 const MAX_PILL_AGENT_BADGES = 4;
@@ -273,8 +274,8 @@ export function PillView({
               }}
               className="hidden h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
               style={{ color: "var(--ink-3)" }}
-              title="收进系统托盘"
-              aria-label="收进系统托盘"
+              title={`收进${traySurfaceLabel()}`}
+              aria-label={`收进${traySurfaceLabel()}`}
             >
               <CloseIcon size={10} />
             </button>
@@ -394,8 +395,8 @@ export function PillView({
             }}
             className="hidden h-5 w-5 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[var(--hover)] group-hover:flex group-focus-within:flex"
             style={{ color: "var(--ink-3)" }}
-            title="收进系统托盘"
-            aria-label="收进系统托盘"
+            title={`收进${traySurfaceLabel()}`}
+            aria-label={`收进${traySurfaceLabel()}`}
           >
             <CloseIcon size={10} />
           </button>

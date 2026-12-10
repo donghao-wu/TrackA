@@ -34,6 +34,8 @@ TrackA acts as your **passive external working memory and attention router**—w
 
 ## Quick Start & Packaging
 
+### Windows (PowerShell)
+
 ```powershell
 # 1. Install frontend dependencies
 npm install
@@ -48,6 +50,25 @@ npm run tauri dev
 # 4. Package Windows release installers (NSIS / MSI) & portable ZIP
 powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1
 ```
+
+### macOS (Apple Silicon & Intel, macOS 12+)
+
+```bash
+# 1. Install frontend dependencies
+npm install
+
+# 2. Build zero-tokio hook CLI & run full Rust workspace tests
+cargo build --release -p tracka-hook
+cargo test --workspace
+
+# 3. Launch TrackA HUD in development mode
+npm run tauri dev
+
+# 4. Package macOS .app bundle & .dmg installer
+./scripts/package_macos.sh
+```
+
+> **macOS Permissions Note**: TrackA runs as a lightweight Menu Bar accessory (`LSUIElement`) with native non-activating Spaces/fullscreen pill support. Grant **Privacy & Security → Accessibility** (one-click prompt inside **「接入与设置」**) for exact foreground window title matching, 3-second dwell auto-acknowledge, and 1-click jump back to specific IDE/terminal windows.
 
 ## Supported Agents & Declarative Custom Adapters
 

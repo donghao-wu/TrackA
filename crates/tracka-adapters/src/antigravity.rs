@@ -112,10 +112,16 @@ impl AgentAdapter for AntigravityAdapter {
         // Distinguish Antigravity (`~/.gemini/antigravity`) from Gemini CLI (`~/.gemini/tmp`)
         let agy_dir = home.join(".gemini").join("antigravity");
         let hooks_path = antigravity_hooks_path(&home);
+        let mut installed = agy_dir.exists() || hooks_path.exists();
+        #[cfg(target_os = "macos")]
+        if !installed && self.home_override.is_none() {
+            installed = Path::new("/Applications/Antigravity.app").exists()
+                || home.join("Applications").join("Antigravity.app").exists();
+        }
         Ok(DetectReport {
             agent: AgentKind::Antigravity,
             environment: env.clone(),
-            installed: agy_dir.exists() || hooks_path.exists(),
+            installed,
             hooks_configured: is_antigravity_hooks_installed(&home),
             config_path: Some(hooks_path),
         })

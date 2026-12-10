@@ -130,10 +130,17 @@ impl AgentAdapter for ClaudeCodeAdapter {
         let home = self.resolve_home(env)?;
         let claude_dir = home.join(".claude");
         let cfg = claude_settings_path(&home);
+        let mut installed = claude_dir.exists();
+        #[cfg(target_os = "macos")]
+        if !installed && self.home_override.is_none() && !matches!(env, EnvContext::Wsl { .. }) {
+            installed = home.join(".local").join("bin").join("claude").is_file()
+                || Path::new("/opt/homebrew/bin/claude").is_file()
+                || Path::new("/usr/local/bin/claude").is_file();
+        }
         Ok(DetectReport {
             agent: AgentKind::ClaudeCode,
             environment: env.clone(),
-            installed: claude_dir.exists(),
+            installed,
             hooks_configured: is_claude_hooks_installed(&home),
             config_path: Some(cfg),
         })

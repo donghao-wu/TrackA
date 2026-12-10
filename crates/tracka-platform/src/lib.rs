@@ -266,11 +266,20 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
 
 fn normalize_app_identity(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
-    lower
+    let stem = lower
         .strip_suffix(".exe")
         .or_else(|| lower.strip_suffix(".app"))
-        .unwrap_or(&lower)
-        .to_string()
+        .unwrap_or(&lower);
+    match stem {
+        "visual studio code" | "code" | "vscode" => "vscode".to_string(),
+        "visual studio code - insiders" | "code - insiders" | "code-insiders" => {
+            "vscode-insiders".to_string()
+        }
+        "iterm" | "iterm2" => "iterm2".to_string(),
+        "terminal" | "apple_terminal" => "terminal".to_string(),
+        "wezterm" | "wezterm-gui" => "wezterm".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Fine-grained session match predicate used for both Focus-Aware Notification Suppression
@@ -326,6 +335,9 @@ pub fn is_terminal_exe(exe_lower: &str) -> bool {
             | "ghostty"
             | "kitty"
             | "hyper"
+            | "tabby"
+            | "rio"
+            | "cmux"
     )
 }
 
@@ -370,6 +382,11 @@ pub trait PlatformBridge: Send + Sync {
     fn hide_pill_window(&self, _raw_window_handle: usize) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// Shows and focuses the drawer window on the current Space without triggering an OS Space switch
+    /// (returns `Ok(true)` when handled natively, e.g. macOS Nonactivating NSPanel).
+    fn show_and_focus_drawer(&self, _raw_window_handle: usize) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
     fn is_window_visible(&self, _raw_window_handle: usize) -> bool {
         true
     }
@@ -390,6 +407,26 @@ pub trait PlatformBridge: Send + Sync {
     /// Returns the OS desktop/session surface name when detectable (e.g. `"Default"` on Windows).
     fn current_desktop_name(&self) -> Option<String> {
         None
+    }
+
+    /// Returns whether macOS Accessibility permission is granted (always `true` on non-macOS).
+    fn macos_accessibility_trusted(&self) -> bool {
+        true
+    }
+
+    /// Triggers the native macOS Accessibility prompt if not yet granted (no-op returning `true` on non-macOS).
+    fn request_macos_accessibility_prompt(&self) -> bool {
+        true
+    }
+
+    /// Opens macOS System Settings -> Privacy & Security -> Accessibility.
+    fn open_macos_accessibility_settings(&self) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    /// Native OS clipboard write fallback (e.g. `/usr/bin/pbcopy` on macOS when WKWebView blocks async clipboard).
+    fn copy_text_to_clipboard(&self, _text: &str) -> Result<bool, PlatformError> {
+        Ok(false)
     }
 
     fn clamp_to_visible_monitors(&self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {

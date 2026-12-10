@@ -37,6 +37,11 @@ export interface LlmKeyStatus {
   backend: string;
 }
 
+export interface MacosPermissionStatus {
+  is_macos: boolean;
+  accessibility_trusted: boolean;
+}
+
 export interface LlmTestResult {
   ok: boolean;
   latency_ms: number;

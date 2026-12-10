@@ -176,7 +176,7 @@ impl IngestServer {
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 self.shared.discovery.port,
             );
-            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(20));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(250));
         }
 
         if let Some(handle) = self.accept_thread.take() {
@@ -458,7 +458,9 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &[u8]) -> io:
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
-    stream.flush()
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -515,8 +517,8 @@ mod tests {
             s.write_all(req.as_bytes()).unwrap();
             s.write_all(&body).unwrap();
             let mut resp = String::new();
-            s.read_to_string(&mut resp).unwrap();
-            assert!(resp.starts_with("HTTP/1.1 401"));
+            let _ = s.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 401"), "got resp: {resp:?}");
         }
 
         // 2) Valid token -> 202 Accepted

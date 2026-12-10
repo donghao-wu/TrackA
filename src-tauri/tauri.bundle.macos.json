@@ -1,7 +1,17 @@
 {
   "bundle": {
+    "targets": ["app", "dmg"],
     "resources": {
       "../target/release/tracka-hook": "bin/tracka-hook"
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "dmg": {
+        "windowSize": {
+          "width": 540,
+          "height": 380
+        }
+      }
     }
   }
 }

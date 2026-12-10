@@ -1,3 +1,5 @@
+import { isMacOS } from "./utils/platform";
+
 export type ThemeId =
   | "mono"
   | "obsidian"
@@ -76,13 +78,39 @@ export const THEME_PRESETS: readonly ThemePreset[] = [
   },
 ] as const;
 
+const MAC = isMacOS();
+
 export const FONT_PRESETS: readonly FontPreset[] = [
-  { id: "editorial", label: "人文宋体", hint: "Georgia + 思源宋体 + Consolas" },
-  { id: "modern", label: "思源黑体", hint: "Inter + Noto Sans SC + Cascadia" },
-  { id: "industrial", label: "工业等线", hint: "Bahnschrift DIN + 等线" },
-  { id: "terminal", label: "全等宽", hint: "Cascadia Code + 华文细黑" },
-  { id: "cyber", label: "圆等宽", hint: "Ubuntu Mono + 微软正黑" },
-  { id: "native", label: "原生雅黑", hint: "Segoe UI / SF Pro + 雅黑" },
+  {
+    id: "editorial",
+    label: "人文宋体",
+    hint: MAC ? "Georgia + 宋体-简 + SF Mono" : "Georgia + 思源宋体 + Consolas",
+  },
+  {
+    id: "modern",
+    label: "思源黑体",
+    hint: MAC ? "Inter + 苹方 + SF Mono" : "Inter + Noto Sans SC + Cascadia",
+  },
+  {
+    id: "industrial",
+    label: "工业等线",
+    hint: MAC ? "DIN Alternate + 冬青黑体" : "Bahnschrift DIN + 等线",
+  },
+  {
+    id: "terminal",
+    label: "全等宽",
+    hint: MAC ? "SF Mono / Menlo + 华文细黑" : "Cascadia Code + 华文细黑",
+  },
+  {
+    id: "cyber",
+    label: "圆等宽",
+    hint: MAC ? "SF Mono + 苹方繁/简" : "Ubuntu Mono + 微软正黑",
+  },
+  {
+    id: "native",
+    label: MAC ? "原生系统" : "原生雅黑",
+    hint: MAC ? "SF Pro + 苹方 + SF Mono" : "Segoe UI / SF Pro + 雅黑",
+  },
 ] as const;
 
 const THEME_IDS = new Set<string>(THEME_PRESETS.map((t) => t.id));
