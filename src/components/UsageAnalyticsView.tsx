@@ -5,35 +5,128 @@ import {
   formatAgentLabel,
   formatTokenCompact,
   formatUsdCompact,
+  type UsageDailyBucket,
   type UsageReportPayload,
 } from "../types";
-import { AgentLogo, CopyIcon, RefreshIcon } from "./Icons";
+import { AgentLogo, CopyIcon, JumpIcon, RefreshIcon } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
+import { SlidingSegmented } from "./SlidingTabs";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { isMacOS } from "../utils/platform";
 
 type WindowDays = 1 | 7 | 30;
 
+const PERIOD_ITEMS: readonly { id: WindowDays; label: string }[] = [
+  { id: 1, label: "今日" },
+  { id: 7, label: "7 天" },
+  { id: 30, label: "30 天" },
+];
+
+const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function formatWeekdayZh(dayStartMs: number): string {
+  const d = new Date(dayStartMs);
+  return WEEKDAYS_ZH[d.getDay()] ?? "";
+}
+
+function DailyBarTooltipBody({
+  bucket,
+  isSelected,
+}: {
+  bucket: UsageDailyBucket;
+  isSelected: boolean;
+}) {
+  const billedIn =
+    bucket.uncached_input_tokens + (bucket.cache_write_tokens ?? 0);
+  const cacheRead = bucket.cache_read_tokens;
+  const output = bucket.output_tokens;
+  const sum = Math.max(1, billedIn + cacheRead + output);
+  const pIn = Math.round((billedIn / sum) * 100);
+  const pCache = Math.round((cacheRead / sum) * 100);
+  const pOut = Math.max(0, 100 - pIn - pCache);
+  const hitPct =
+    billedIn + cacheRead > 0
+      ? Math.round((cacheRead / (billedIn + cacheRead)) * 100)
+      : 0;
+
+  return (
+    <div className="min-w-[178px] space-y-1.5 py-0.5">
+      <div className="flex items-center justify-between gap-3">
+        <span className="font-mono-tabular font-semibold" style={{ color: "var(--ink)" }}>
+          {bucket.day_label} · {formatWeekdayZh(bucket.day_start_ms)}
+        </span>
+        <span className="font-mono-tabular text-[10px]" style={{ color: "var(--ink-2)" }}>
+          {formatUsdCompact(bucket.estimated_cost_usd)}
+        </span>
+      </div>
+
+      <div className="font-mono-tabular flex items-baseline justify-between gap-2">
+        <span className="text-[12px] font-semibold" style={{ color: "var(--ink)" }}>
+          {formatTokenCompact(bucket.total_tokens)} tok
+        </span>
+        <span className="text-[9.5px]" style={{ color: "var(--ink-3)" }}>
+          {bucket.turn_count ?? 0} 轮 · 缓 {hitPct}%
+        </span>
+      </div>
+
+      {bucket.total_tokens > 0 && (
+        <>
+          <div
+            className="flex h-1.5 w-full overflow-hidden rounded-full"
+            style={{ background: "var(--well)" }}
+          >
+            <div style={{ width: `${pIn}%`, background: "var(--st-wait)" }} />
+            <div style={{ width: `${pCache}%`, background: "var(--st-done)" }} />
+            <div style={{ width: `${pOut}%`, background: "var(--st-running)" }} />
+          </div>
+          <div
+            className="font-mono-tabular flex items-center justify-between gap-2 text-[9.5px]"
+            style={{ color: "var(--ink-2)" }}
+          >
+            <span>入 {formatTokenCompact(billedIn)}</span>
+            <span>缓 {formatTokenCompact(cacheRead)}</span>
+            <span>出 {formatTokenCompact(output)}</span>
+          </div>
+        </>
+      )}
+
+      <div className="text-[9.5px]" style={{ color: "var(--ink-3)" }}>
+        {isSelected ? "再次点击返回多日汇总" : "点击柱子下钻当日明细"}
+      </div>
+    </div>
+  );
+}
+
 export function UsageAnalyticsView({
   liveSignal,
   llmEnabled = false,
   onReportLoaded,
+  onSelectProjectHistory,
 }: {
   liveSignal: number;
   llmEnabled?: boolean;
   onReportLoaded?: (report: UsageReportPayload) => void;
+  onSelectProjectHistory?: (projectName: string) => void;
 }) {
   const [days, setDays] = useState<WindowDays>(1);
+  const [selectedDayStartMs, setSelectedDayStartMs] = useState<number | null>(null);
+  const [hoveredDayStartMs, setHoveredDayStartMs] = useState<number | null>(null);
   const [report, setReport] = useState<UsageReportPayload | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [exportingDigest, setExportingDigest] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
   const daysRef = useRef<WindowDays>(1);
+  const selectedDayRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     daysRef.current = days;
   }, [days]);
+
+  useEffect(() => {
+    selectedDayRef.current = selectedDayStartMs;
+  }, [selectedDayStartMs]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -42,11 +135,15 @@ export function UsageAnalyticsView({
     };
   }, []);
 
-  const loadReport = async (targetDays: WindowDays) => {
+  const loadReport = async (
+    targetDays: WindowDays,
+    dayStartMs: number | null,
+  ) => {
     const seq = ++requestSeqRef.current;
     try {
       const data = await invoke<UsageReportPayload>("cmd_get_usage_report", {
         days: targetDays,
+        selectedDayStartMs: dayStartMs,
       });
       if (!mountedRef.current || seq !== requestSeqRef.current) return;
       if (data) {
@@ -59,8 +156,19 @@ export function UsageAnalyticsView({
   };
 
   useEffect(() => {
-    void loadReport(days);
-  }, [days, liveSignal]);
+    void loadReport(days, selectedDayStartMs);
+  }, [days, selectedDayStartMs, liveSignal]);
+
+  const handleChangeDays = (nextDays: WindowDays) => {
+    setDays(nextDays);
+    setSelectedDayStartMs(null);
+  };
+
+  const handleClickDayBar = (bucket: UsageDailyBucket) => {
+    setSelectedDayStartMs((cur) =>
+      cur === bucket.day_start_ms ? null : bucket.day_start_ms,
+    );
+  };
 
   const handleRescan = async () => {
     setSyncing(true);
@@ -68,7 +176,7 @@ export function UsageAnalyticsView({
     try {
       const count = await invoke<number>("cmd_rescan_usage_logs");
       if (!mountedRef.current) return;
-      await loadReport(daysRef.current);
+      await loadReport(daysRef.current, selectedDayRef.current);
       if (!mountedRef.current) return;
       setSyncNotice(
         count > 0 ? `已增量对账 ${count} 轮日志记录` : "本地日志已处于最新状态",
@@ -111,6 +219,8 @@ export function UsageAnalyticsView({
   const trend = report?.daily_trend ?? [];
   const byAgent = report?.by_agent ?? [];
   const byProject = report?.by_project ?? [];
+  const activeDayMs = report?.selected_day_start_ms ?? selectedDayStartMs;
+  const activeDayLabel = report?.selected_day_label ?? null;
 
   const maxTrendTokens = useMemo(
     () => Math.max(1, ...trend.map((b) => b.total_tokens)),
@@ -127,6 +237,7 @@ export function UsageAnalyticsView({
 
   const billedInputSum =
     (totals?.uncached_input_tokens ?? 0) + (totals?.cache_write_tokens ?? 0);
+  const rangeLabel = days === 1 ? "今日" : days === 7 ? "7 天" : "30 天";
 
   return (
     <div className="flex h-full flex-col text-[12px]">
@@ -135,38 +246,11 @@ export function UsageAnalyticsView({
         className="flex shrink-0 items-center justify-between px-3.5 py-2"
         style={{ borderBottom: "1px solid var(--hairline)" }}
       >
-        <div
-          className="flex rounded-md p-0.5 text-[11px]"
-          style={{
-            background: "var(--well)",
-            border: "1px solid var(--hairline)",
-          }}
-        >
-          {(
-            [
-              [1, "今日"],
-              [7, "7 天"],
-              [30, "30 天"],
-            ] as [WindowDays, string][]
-          ).map(([d, label]) => {
-            const active = days === d;
-            return (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setDays(d)}
-                className="h-6 cursor-pointer rounded px-2.5 transition-colors"
-                style={{
-                  background: active ? "var(--hover)" : "transparent",
-                  color: active ? "var(--ink)" : "var(--ink-2)",
-                  fontWeight: active ? 600 : 400,
-                }}
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
+        <SlidingSegmented
+          items={PERIOD_ITEMS}
+          value={days}
+          onChange={handleChangeDays}
+        />
 
         <div className="flex items-center gap-1.5">
           {syncNotice && (
@@ -177,79 +261,125 @@ export function UsageAnalyticsView({
               {syncNotice}
             </span>
           )}
-          <button
-            type="button"
-            disabled={exportingDigest}
-            onClick={() => void handleExportDigest()}
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
-            style={{
-              background: "var(--well)",
-              border: "1px solid var(--hairline)",
-              color: "var(--ink-2)",
-            }}
-            title="汇总会话进展与 Token 算力并复制复盘日报 Markdown"
-          >
-            <CopyIcon size={10} />
-            <span>{exportingDigest ? "生成中" : "导出日报"}</span>
-          </button>
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void handleRescan()}
-            className="inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] transition-colors hover:bg-[var(--hover)] disabled:opacity-45"
-            style={{
-              background: "var(--well)",
-              border: "1px solid var(--hairline)",
-              color: "var(--ink-2)",
-            }}
-            title={
+          <HudTooltip content="汇总会话进展与 Token 算力并复制复盘日报 Markdown" placement="bottom">
+            <button
+              type="button"
+              disabled={exportingDigest}
+              onClick={() => void handleExportDigest()}
+              className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] disabled:opacity-45"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink-2)",
+              }}
+            >
+              <CopyIcon size={10} />
+              <span>{exportingDigest ? "生成中" : "导出日报"}</span>
+            </button>
+          </HudTooltip>
+          <HudTooltip
+            content={
               isMacOS()
                 ? "立即增量扫描本机各平台会话日志"
                 : "立即增量扫描本机与 WSL2 各平台会话日志"
             }
+            placement="bottom"
           >
-            <RefreshIcon size={11} />
-            <span>{syncing ? "对账中..." : "同步日志"}</span>
-          </button>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => void handleRescan()}
+              className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded px-2 text-[11px] disabled:opacity-45"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink-2)",
+              }}
+            >
+              <span className={syncing ? "animate-spin" : ""}>
+                <RefreshIcon size={11} />
+              </span>
+              <span>{syncing ? "对账中..." : "同步日志"}</span>
+            </button>
+          </HudTooltip>
         </div>
       </div>
 
       {/* Main Scrollable Telemetry Body */}
       <div className="hud-scroller min-h-0 flex-1">
+        {/* Active Single-Day Drill-Down Banner */}
+        {activeDayMs !== null && activeDayLabel && (
+          <div
+            className="flex items-center justify-between gap-2 px-3.5 py-1.5 text-[11px]"
+            style={{
+              background: "var(--st-running-soft)",
+              borderBottom: "1px solid var(--st-running-border)",
+            }}
+          >
+            <span className="font-mono-tabular font-medium" style={{ color: "var(--ink)" }}>
+              正在查看 {activeDayLabel} ({formatWeekdayZh(activeDayMs)}) 单日明细
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedDayStartMs(null)}
+              className="hud-btn cursor-pointer rounded px-2 py-0.5 text-[10.5px]"
+              style={{
+                background: "var(--shell-solid)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink)",
+              }}
+            >
+              返回{rangeLabel}汇总
+            </button>
+          </div>
+        )}
+
         {/* 3-Column Instrument Readout */}
         <section
           className="grid grid-cols-3"
           style={{ borderBottom: "1px solid var(--hairline)" }}
         >
-          <div
-            className="px-3 py-2.5"
-            style={{ borderRight: "1px solid var(--hairline)" }}
+          <HudTooltip
+            className="w-full"
+            placement="bottom"
+            content={
+              <div className="font-mono-tabular space-y-0.5 text-[10px]">
+                <div>新增输入: {(totals?.uncached_input_tokens ?? 0).toLocaleString()}</div>
+                <div>缓存写入: {(totals?.cache_write_tokens ?? 0).toLocaleString()}</div>
+                <div>缓存命中: {(totals?.cache_read_tokens ?? 0).toLocaleString()}</div>
+                <div>模型输出: {(totals?.output_tokens ?? 0).toLocaleString()}</div>
+              </div>
+            }
           >
-            <div className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-              总消耗 Token
-            </div>
             <div
-              className="font-mono-tabular mt-0.5 text-[16px] font-semibold tracking-tight"
-              style={{ color: "var(--ink)" }}
+              className="hud-row-interactive w-full px-3 py-2.5"
+              style={{ borderRight: "1px solid var(--hairline)" }}
             >
-              {formatTokenCompact(
-                totals?.total_tokens ?? 0,
-                totals?.has_estimated,
-              )}
+              <div className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                {activeDayLabel ? `${activeDayLabel} 消耗` : "总消耗 Token"}
+              </div>
+              <div
+                className="font-mono-tabular mt-0.5 text-[16px] font-semibold tracking-tight"
+                style={{ color: "var(--ink)" }}
+              >
+                {formatTokenCompact(
+                  totals?.total_tokens ?? 0,
+                  totals?.has_estimated,
+                )}
+              </div>
+              <div
+                className="font-mono-tabular mt-0.5 truncate text-[9.5px]"
+                style={{ color: "var(--ink-3)" }}
+              >
+                入 {formatTokenCompact(billedInputSum)} · 缓{" "}
+                {formatTokenCompact(totals?.cache_read_tokens ?? 0)} · 出{" "}
+                {formatTokenCompact(totals?.output_tokens ?? 0)}
+              </div>
             </div>
-            <div
-              className="font-mono-tabular mt-0.5 truncate text-[9.5px]"
-              style={{ color: "var(--ink-3)" }}
-              title={`新增输入 ${billedInputSum.toLocaleString()} · 缓存命中 ${(totals?.cache_read_tokens ?? 0).toLocaleString()} · 输出 ${(totals?.output_tokens ?? 0).toLocaleString()}`}
-            >
-              入 {formatTokenCompact(billedInputSum)} · 缓{" "}
-              {formatTokenCompact(totals?.cache_read_tokens ?? 0)} · 出{" "}
-              {formatTokenCompact(totals?.output_tokens ?? 0)}
-            </div>
-          </div>
+          </HudTooltip>
 
           <div
-            className="px-3 py-2.5"
+            className="hud-row-interactive px-3 py-2.5"
             style={{ borderRight: "1px solid var(--hairline)" }}
           >
             <div className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
@@ -274,28 +404,33 @@ export function UsageAnalyticsView({
             </div>
           </div>
 
-          <div className="px-3 py-2.5">
-            <div className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
-              等效 API 参考
+          <HudTooltip
+            className="w-full"
+            placement="bottom"
+            content="按公开官方 API Token 单价折算（可在 ~/.tracka/pricing.json 自定义）"
+          >
+            <div className="hud-row-interactive w-full px-3 py-2.5">
+              <div className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+                等效 API 参考
+              </div>
+              <div
+                className="font-mono-tabular mt-0.5 text-[16px] font-semibold tracking-tight"
+                style={{ color: "var(--ink)" }}
+              >
+                {totals?.has_estimated ? "~" : ""}
+                {formatUsdCompact(totals?.estimated_cost_usd ?? 0)}
+              </div>
+              <div
+                className="mt-0.5 truncate text-[9.5px]"
+                style={{ color: "var(--ink-3)" }}
+              >
+                公开单价折算
+              </div>
             </div>
-            <div
-              className="font-mono-tabular mt-0.5 text-[16px] font-semibold tracking-tight"
-              style={{ color: "var(--ink)" }}
-            >
-              {totals?.has_estimated ? "~" : ""}
-              {formatUsdCompact(totals?.estimated_cost_usd ?? 0)}
-            </div>
-            <div
-              className="mt-0.5 truncate text-[9.5px]"
-              style={{ color: "var(--ink-3)" }}
-              title="按公开官方 API Token 单价折算（可在 ~/.tracka/pricing.json 自定义）"
-            >
-              公开单价折算
-            </div>
-          </div>
+          </HudTooltip>
         </section>
 
-        {/* Daily Geometric Trend Bars */}
+        {/* Interactive Daily Geometric Trend Bars (Hover HUD + Click-to-Drill-Down) */}
         <section
           className="px-3.5 py-2.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
@@ -303,46 +438,107 @@ export function UsageAnalyticsView({
           <div className="mb-2 flex items-center justify-between text-[10.5px]">
             <span style={{ color: "var(--ink-3)" }}>
               {trend.length > 7 ? "近 30 天日消耗分布" : "近 7 天日消耗分布"}
+              <span className="ml-1.5 opacity-70">· 点击柱子查单日</span>
             </span>
             <span
               className="font-mono-tabular"
               style={{ color: "var(--ink-3)" }}
             >
-              峰值 {formatTokenCompact(maxTrendTokens === 1 && trend.every((b) => b.total_tokens === 0) ? 0 : maxTrendTokens)}
+              峰值{" "}
+              {formatTokenCompact(
+                maxTrendTokens === 1 && trend.every((b) => b.total_tokens === 0)
+                  ? 0
+                  : maxTrendTokens,
+              )}
             </span>
           </div>
 
-          <div className="flex h-14 items-end gap-[3px]">
+          <div
+            className="flex h-16 items-end gap-[3px]"
+            onPointerLeave={() => setHoveredDayStartMs(null)}
+          >
             {trend.map((b, idx) => {
               const isToday = idx === trend.length - 1;
+              const isSelected = activeDayMs === b.day_start_ms;
+              const isHovered = hoveredDayStartMs === b.day_start_ms;
+              const anyHovered = hoveredDayStartMs !== null;
               const inSelectedRange =
-                days === 1 ? isToday : idx >= trend.length - days;
+                activeDayMs !== null
+                  ? isSelected
+                  : days === 1
+                    ? isToday
+                    : idx >= trend.length - days;
               const ratio =
-                b.total_tokens > 0 ? Math.max(0.08, b.total_tokens / maxTrendTokens) : 0;
+                b.total_tokens > 0
+                  ? Math.max(0.1, b.total_tokens / maxTrendTokens)
+                  : 0;
               const heightPct = Math.round(ratio * 100);
 
+              const barBg =
+                b.total_tokens === 0
+                  ? isSelected
+                    ? "var(--st-running)"
+                    : "var(--hairline)"
+                  : isSelected
+                    ? "var(--st-running)"
+                    : isToday
+                      ? "var(--st-running)"
+                      : inSelectedRange
+                        ? "var(--accent)"
+                        : "var(--ink-3)";
+
+              const barOpacity = isSelected || isHovered
+                ? 1
+                : anyHovered
+                  ? b.total_tokens === 0
+                    ? 0.35
+                    : 0.42
+                  : b.total_tokens === 0
+                    ? 0.55
+                    : inSelectedRange
+                      ? 0.88
+                      : 0.36;
+
               return (
-                <div
+                <HudTooltip
                   key={b.day_start_ms}
-                  className="group flex h-full flex-1 flex-col justify-end"
-                  title={`${b.day_label} · 总计 ${formatTokenCompact(b.total_tokens)} tok (入 ${formatTokenCompact(b.uncached_input_tokens)} / 缓 ${formatTokenCompact(b.cache_read_tokens)} / 出 ${formatTokenCompact(b.output_tokens)}) · ${formatUsdCompact(b.estimated_cost_usd)}`}
+                  delayMs={0}
+                  placement="top"
+                  className="h-full flex-1"
+                  content={
+                    <DailyBarTooltipBody bucket={b} isSelected={isSelected} />
+                  }
                 >
-                  <div
-                    className="w-full rounded-t-[1.5px] transition-all duration-150 group-hover:opacity-100"
-                    style={{
-                      height: b.total_tokens > 0 ? `${heightPct}%` : "2px",
-                      background:
-                        b.total_tokens === 0
-                          ? "var(--hairline)"
-                          : isToday
-                            ? "var(--st-running)"
-                            : inSelectedRange
-                              ? "var(--accent)"
-                              : "var(--ink-3)",
-                      opacity: b.total_tokens === 0 ? 0.6 : inSelectedRange ? 0.9 : 0.35,
-                    }}
-                  />
-                </div>
+                  <button
+                    type="button"
+                    onPointerEnter={() => setHoveredDayStartMs(b.day_start_ms)}
+                    onClick={() => handleClickDayBar(b)}
+                    aria-label={`查看 ${b.day_label} 用量明细`}
+                    aria-pressed={isSelected}
+                    className="usage-bar-col relative flex h-full w-full cursor-pointer flex-col items-center justify-end focus:outline-none"
+                  >
+                    {isSelected && (
+                      <span
+                        aria-hidden="true"
+                        className="mb-1 h-1 w-1 rounded-full"
+                        style={{ background: "var(--st-running)" }}
+                      />
+                    )}
+                    <div
+                      className="usage-bar-fill w-full rounded-t-[2px]"
+                      style={{
+                        height: b.total_tokens > 0 ? `${heightPct}%` : "3px",
+                        background: barBg,
+                        opacity: barOpacity,
+                        boxShadow: isSelected
+                          ? "0 0 0 1px var(--st-running), 0 0 10px var(--st-running-soft)"
+                          : isHovered
+                            ? "0 0 0 1px var(--rim)"
+                            : "none",
+                      }}
+                    />
+                  </button>
+                </HudTooltip>
               );
             })}
           </div>
@@ -373,7 +569,7 @@ export function UsageAnalyticsView({
               className="text-[11px] font-medium tracking-wide"
               style={{ color: "var(--ink-3)" }}
             >
-              按 Agent 平台
+              按 Agent 平台{activeDayLabel ? ` · ${activeDayLabel}` : ""}
             </h2>
             <span
               className="font-mono-tabular text-[10px]"
@@ -385,10 +581,12 @@ export function UsageAnalyticsView({
 
           {byAgent.length === 0 ? (
             <p className="py-3 text-center text-[11.5px]" style={{ color: "var(--ink-3)" }}>
-              所选时间窗内暂无 Token 记录
+              {activeDayLabel
+                ? `${activeDayLabel} 当日无 Token 消耗记录`
+                : "所选时间窗内暂无 Token 记录"}
             </p>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1">
               {byAgent.map((row) => {
                 const key = agentKey(row.agent);
                 const barPct = Math.max(
@@ -396,148 +594,193 @@ export function UsageAnalyticsView({
                   Math.round((row.total_tokens / maxAgentTokens) * 100),
                 );
                 return (
-                  <div key={key} className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <AgentLogo agent={row.agent} size={14} />
-                        <span
-                          className="truncate font-medium"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          {formatAgentLabel(row.agent)}
-                        </span>
-                        {row.is_estimated && (
+                  <HudTooltip
+                    key={key}
+                    className="w-full"
+                    placement="top"
+                    content={
+                      <div className="font-mono-tabular space-y-0.5 text-[10px]">
+                        <div className="font-semibold">{formatAgentLabel(row.agent)} · {row.turn_count} 轮</div>
+                        <div>
+                          入 {formatTokenCompact(row.uncached_input_tokens + row.cache_write_tokens)} ·
+                          缓 {formatTokenCompact(row.cache_read_tokens)} ·
+                          出 {formatTokenCompact(row.output_tokens)}
+                        </div>
+                      </div>
+                    }
+                  >
+                    <div className="hud-row-interactive group w-full space-y-1 rounded-md px-1.5 py-1">
+                      <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <AgentLogo agent={row.agent} size={14} />
                           <span
-                            className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
-                            style={{
-                              background: "var(--well)",
-                              border: "1px solid var(--hairline)",
-                              color: "var(--ink-3)",
-                            }}
-                            title="该平台本地未暴露原始账单字段，按字节启发式估算"
+                            className="truncate font-medium"
+                            style={{ color: "var(--ink)" }}
                           >
-                            估算
+                            {formatAgentLabel(row.agent)}
                           </span>
-                        )}
+                          {row.is_estimated && (
+                            <span
+                              className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                              style={{
+                                background: "var(--well)",
+                                border: "1px solid var(--hairline)",
+                                color: "var(--ink-3)",
+                              }}
+                            >
+                              估算
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="font-mono-tabular flex shrink-0 items-center gap-2 text-[11px]">
+                          <span style={{ color: "var(--ink-3)" }}>
+                            缓 {Math.round(row.cache_hit_pct)}%
+                          </span>
+                          <span style={{ color: "var(--ink-3)" }}>
+                            {row.is_estimated ? "~" : ""}
+                            {formatUsdCompact(row.estimated_cost_usd)}
+                          </span>
+                          <span
+                            className="min-w-[48px] text-right font-semibold"
+                            style={{ color: "var(--ink)" }}
+                          >
+                            {formatTokenCompact(row.total_tokens, row.is_estimated)}
+                          </span>
+                        </div>
                       </div>
 
-                      <div className="font-mono-tabular flex shrink-0 items-center gap-2 text-[11px]">
-                        <span style={{ color: "var(--ink-3)" }}>
-                          缓 {Math.round(row.cache_hit_pct)}%
-                        </span>
-                        <span style={{ color: "var(--ink-3)" }}>
-                          {row.is_estimated ? "~" : ""}
-                          {formatUsdCompact(row.estimated_cost_usd)}
-                        </span>
-                        <span
-                          className="min-w-[48px] text-right font-semibold"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          {formatTokenCompact(row.total_tokens, row.is_estimated)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div
-                      className="h-[2.5px] w-full overflow-hidden rounded-full"
-                      style={{ background: "var(--hairline)" }}
-                    >
                       <div
-                        className="h-full rounded-full transition-all duration-200"
-                        style={{
-                          width: `${barPct}%`,
-                          background: "var(--st-running)",
-                        }}
-                      />
+                        className="h-[3px] w-full overflow-hidden rounded-full"
+                        style={{ background: "var(--hairline)" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-300 group-hover:brightness-110"
+                          style={{
+                            width: `${barPct}%`,
+                            background: "var(--st-running)",
+                          }}
+                        />
+                      </div>
                     </div>
-                  </div>
+                  </HudTooltip>
                 );
               })}
             </div>
           )}
         </section>
 
-        {/* Dimension 2: By Project Repository */}
+        {/* Dimension 2: By Project Repository (Click to jump to History filtered by project) */}
         <section className="px-3.5 py-2.5">
           <div className="mb-1.5 flex items-center justify-between">
             <h2
               className="text-[11px] font-medium tracking-wide"
               style={{ color: "var(--ink-3)" }}
             >
-              按项目仓库归因
+              按项目仓库归因{activeDayLabel ? ` · ${activeDayLabel}` : ""}
             </h2>
             <span
               className="font-mono-tabular text-[10px]"
               style={{ color: "var(--ink-3)" }}
             >
               Top {Math.min(byProject.length, 12)}
+              {onSelectProjectHistory ? " · 点击查历史" : ""}
             </span>
           </div>
 
           {byProject.length === 0 ? (
             <p className="py-3 text-center text-[11.5px]" style={{ color: "var(--ink-3)" }}>
-              暂无项目归因数据
+              {activeDayLabel
+                ? `${activeDayLabel} 当日无项目归因数据`
+                : "暂无项目归因数据"}
             </p>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-1">
               {byProject.slice(0, 12).map((proj) => {
                 const barPct = Math.max(
                   2,
                   Math.round((proj.total_tokens / maxProjectTokens) * 100),
                 );
+                const cleanName = proj.project_name.replace(/\s+\([^)]*\)$/, "");
                 return (
-                  <div
+                  <HudTooltip
                     key={proj.project_name}
-                    className="space-y-1"
-                    title={proj.workspace_path ?? proj.project_name}
+                    className="w-full"
+                    placement="top"
+                    content={
+                      <div className="space-y-0.5 text-[10px]">
+                        <div className="font-mono-tabular break-all">
+                          {proj.workspace_path ?? proj.project_name}
+                        </div>
+                        {onSelectProjectHistory && (
+                          <div style={{ color: "var(--accent)" }}>
+                            点击跳转历史记录并筛选该项目
+                          </div>
+                        )}
+                      </div>
+                    }
                   >
-                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className="truncate font-medium"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          {proj.project_name}
-                        </span>
-                        <span
-                          className="font-mono-tabular shrink-0 text-[10.5px]"
-                          style={{ color: "var(--ink-3)" }}
-                        >
-                          {proj.turn_count} 轮
-                        </span>
-                      </div>
-
-                      <div className="font-mono-tabular flex shrink-0 items-center gap-2 text-[11px]">
-                        <span style={{ color: "var(--ink-3)" }}>
-                          缓 {Math.round(proj.cache_hit_pct)}%
-                        </span>
-                        <span style={{ color: "var(--ink-3)" }}>
-                          {proj.is_estimated ? "~" : ""}
-                          {formatUsdCompact(proj.estimated_cost_usd)}
-                        </span>
-                        <span
-                          className="min-w-[48px] text-right font-semibold"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          {formatTokenCompact(proj.total_tokens, proj.is_estimated)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div
-                      className="h-[2px] w-full overflow-hidden rounded-full"
-                      style={{ background: "var(--hairline)" }}
+                    <button
+                      type="button"
+                      onClick={() => onSelectProjectHistory?.(cleanName)}
+                      className="hud-row-interactive group w-full cursor-pointer space-y-1 rounded-md px-1.5 py-1 text-left"
                     >
+                      <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className="truncate font-medium"
+                            style={{ color: "var(--ink)" }}
+                          >
+                            {proj.project_name}
+                          </span>
+                          <span
+                            className="font-mono-tabular shrink-0 text-[10.5px]"
+                            style={{ color: "var(--ink-3)" }}
+                          >
+                            {proj.turn_count} 轮
+                          </span>
+                          {onSelectProjectHistory && (
+                            <span
+                              className="opacity-0 transition-opacity group-hover:opacity-80"
+                              style={{ color: "var(--accent)" }}
+                            >
+                              <JumpIcon size={9} />
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="font-mono-tabular flex shrink-0 items-center gap-2 text-[11px]">
+                          <span style={{ color: "var(--ink-3)" }}>
+                            缓 {Math.round(proj.cache_hit_pct)}%
+                          </span>
+                          <span style={{ color: "var(--ink-3)" }}>
+                            {proj.is_estimated ? "~" : ""}
+                            {formatUsdCompact(proj.estimated_cost_usd)}
+                          </span>
+                          <span
+                            className="min-w-[48px] text-right font-semibold"
+                            style={{ color: "var(--ink)" }}
+                          >
+                            {formatTokenCompact(proj.total_tokens, proj.is_estimated)}
+                          </span>
+                        </div>
+                      </div>
+
                       <div
-                        className="h-full rounded-full transition-all duration-200"
-                        style={{
-                          width: `${barPct}%`,
-                          background: "var(--accent)",
-                          opacity: 0.78,
-                        }}
-                      />
-                    </div>
-                  </div>
+                        className="h-[2.5px] w-full overflow-hidden rounded-full"
+                        style={{ background: "var(--hairline)" }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-all duration-300 group-hover:opacity-100"
+                          style={{
+                            width: `${barPct}%`,
+                            background: "var(--accent)",
+                            opacity: 0.78,
+                          }}
+                        />
+                      </div>
+                    </button>
+                  </HudTooltip>
                 );
               })}
             </div>

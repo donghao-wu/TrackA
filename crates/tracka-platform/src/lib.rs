@@ -80,8 +80,16 @@ impl MonitorRect {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NativeHoverEvent {
+    pub hovered: bool,
+    pub x: f64,
+    pub y: f64,
+}
+
 pub type ForegroundCallback = Arc<dyn Fn(ForegroundInfo) + Send + Sync + 'static>;
 pub type MonitorChangeCallback = Arc<dyn Fn(Vec<MonitorRect>) + Send + Sync + 'static>;
+pub type NativeHoverCallback = Arc<dyn Fn(&'static str, NativeHoverEvent) + Send + Sync + 'static>;
 
 /// Pure monitor clamping logic: pulls off-screen coordinates back into the nearest/primary monitor work area.
 pub fn clamp_rect_to_monitors(
@@ -153,6 +161,184 @@ pub fn compute_morphed_pill_rect(
     let raw_y = cur_y + ((cur_h as i32) - (target_h as i32)) / 2;
 
     clamp_rect_to_monitors(monitors, raw_x, raw_y, target_w, target_h)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandAnchorX {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandAnchorY {
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandStageGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub anchor_x: IslandAnchorX,
+    pub anchor_y: IslandAnchorY,
+}
+
+fn find_monitor_for_point(monitors: &[MonitorRect], px: i32, py: i32) -> Option<MonitorRect> {
+    if monitors.is_empty() {
+        return None;
+    }
+    monitors
+        .iter()
+        .find(|m| m.contains_point(px, py))
+        .or_else(|| {
+            monitors
+                .iter()
+                .min_by_key(|m| m.squared_distance_to_point(px, py))
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .copied()
+}
+
+/// Computes the exact anchor-preserving transparent stage rectangle for True Dynamic Island morphing:
+/// - Anchors horizontally to `Center` (`force_center` for `notch_island`), or whichever half of the
+///   monitor the resting pill sits on (`Left` / `Right`), so the resting capsule never drifts;
+/// - Expands downward (`Top`) when space allows, otherwise flips upward (`Bottom`);
+/// - Clamps strictly inside the owning monitor's work area (`margin = 0` when flush-docked).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_island_stage_rect(
+    monitors: &[MonitorRect],
+    resting_x: i32,
+    resting_y: i32,
+    resting_w: u32,
+    resting_h: u32,
+    target_w: u32,
+    target_h: u32,
+    force_center: bool,
+    allow_flush_edge: bool,
+) -> IslandStageGeometry {
+    let tw = target_w.max(resting_w).max(1);
+    let th = target_h.max(resting_h).max(1);
+    let cx = resting_x + (resting_w as i32) / 2;
+    let cy = resting_y + (resting_h as i32) / 2;
+    let Some(mon) = find_monitor_for_point(monitors, cx, cy) else {
+        return IslandStageGeometry {
+            x: resting_x.max(0),
+            y: resting_y.max(0),
+            w: tw,
+            h: th,
+            anchor_x: if force_center {
+                IslandAnchorX::Center
+            } else {
+                IslandAnchorX::Left
+            },
+            anchor_y: IslandAnchorY::Top,
+        };
+    };
+
+    let margin = if allow_flush_edge { 0 } else { 8 };
+    let clamped_w = tw.min((mon.width() - margin * 2).max(1) as u32);
+    let clamped_h = th.min((mon.height() - margin * 2).max(1) as u32);
+
+    let anchor_x = if force_center {
+        IslandAnchorX::Center
+    } else if cx >= mon.left + mon.width() / 2 {
+        IslandAnchorX::Right
+    } else {
+        IslandAnchorX::Left
+    };
+
+    let raw_x = match anchor_x {
+        IslandAnchorX::Left => resting_x,
+        IslandAnchorX::Center => resting_x + ((resting_w as i32) - (clamped_w as i32)) / 2,
+        IslandAnchorX::Right => resting_x + (resting_w as i32) - (clamped_w as i32),
+    };
+
+    let space_below = mon.bottom - margin - resting_y;
+    let space_above = (resting_y + resting_h as i32) - (mon.top + margin);
+    let anchor_y = if space_below >= clamped_h as i32 || space_below >= space_above {
+        IslandAnchorY::Top
+    } else {
+        IslandAnchorY::Bottom
+    };
+
+    let raw_y = match anchor_y {
+        IslandAnchorY::Top => resting_y,
+        IslandAnchorY::Bottom => resting_y + (resting_h as i32) - (clamped_h as i32),
+    };
+
+    let min_x = mon.left + margin;
+    let max_x = (mon.right - (clamped_w as i32) - margin).max(min_x);
+    let min_y = mon.top + margin;
+    let max_y = (mon.bottom - (clamped_h as i32) - margin).max(min_y);
+
+    IslandStageGeometry {
+        x: raw_x.clamp(min_x, max_x),
+        y: raw_y.clamp(min_y, max_y),
+        w: clamped_w,
+        h: clamped_h,
+        anchor_x,
+        anchor_y,
+    }
+}
+
+/// Computes flush left/right monitor-edge docking coordinates for `edge_dock` mode.
+pub fn compute_edge_dock_rect(
+    monitors: &[MonitorRect],
+    cur_x: i32,
+    cur_y: i32,
+    w: u32,
+    h: u32,
+    preferred_side: Option<DockSide>,
+) -> (i32, i32, DockSide) {
+    let cx = cur_x + (w as i32) / 2;
+    let cy = cur_y + (h as i32) / 2;
+    let Some(mon) = find_monitor_for_point(monitors, cx, cy) else {
+        let side = preferred_side.unwrap_or(DockSide::Right);
+        return (cur_x.max(0), cur_y.max(28), side);
+    };
+    let side = preferred_side.unwrap_or_else(|| {
+        if cx < mon.left + mon.width() / 2 {
+            DockSide::Left
+        } else {
+            DockSide::Right
+        }
+    });
+    let dock_x = match side {
+        DockSide::Left => mon.left,
+        DockSide::Right => (mon.right - w as i32).max(mon.left),
+    };
+    let min_y = mon.top + 8;
+    let max_y = (mon.bottom - (h as i32) - 8).max(min_y);
+    (dock_x, cur_y.clamp(min_y, max_y), side)
+}
+
+/// Computes top-center docking coordinates flush beneath the primary menu bar (`mon.top`)
+/// for `notch_island` mode.
+pub fn compute_notch_island_rect(monitors: &[MonitorRect], w: u32, h: u32) -> (i32, i32) {
+    let Some(mon) = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+    else {
+        return (600, 28);
+    };
+    let x = mon.left + ((mon.width() - w as i32) / 2).max(0);
+    let max_y = (mon.bottom - h as i32).max(mon.top);
+    let y = mon.top.min(max_y);
+    (x, y)
 }
 
 /// Computes smart quadrant anchor coordinates for `drawer` relative to `pill`, guaranteed inside screen work area.
@@ -395,6 +581,11 @@ pub trait PlatformBridge: Send + Sync {
     fn start_monitor_watcher(&self, _callback: MonitorChangeCallback) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// Starts a lightweight OS cursor hover bridge for non-activating floating panels
+    /// (macOS `NSPanel` where AppKit/WebKit suppresses `mouseMoved` while `!NSApp.isActive`).
+    fn start_native_hover_watcher(&self, _callback: NativeHoverCallback) -> Result<(), PlatformError> {
+        Ok(())
+    }
     fn focus_session_window(&self, target: &HostWindowRef) -> Result<FocusOutcome, PlatformError>;
     fn focus_foreground_window(&self, _target: &ForegroundInfo) -> Result<bool, PlatformError> {
         Ok(false)
@@ -460,6 +651,49 @@ pub trait PlatformBridge: Send + Sync {
         compute_drawer_anchor_in_monitors(
             &monitors, pill_x, pill_y, pill_w, pill_h, drawer_w, drawer_h,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_island_stage(
+        &self,
+        resting_x: i32,
+        resting_y: i32,
+        resting_w: u32,
+        resting_h: u32,
+        target_w: u32,
+        target_h: u32,
+        force_center: bool,
+        allow_flush_edge: bool,
+    ) -> IslandStageGeometry {
+        let monitors = self.monitor_work_rects();
+        compute_island_stage_rect(
+            &monitors,
+            resting_x,
+            resting_y,
+            resting_w,
+            resting_h,
+            target_w,
+            target_h,
+            force_center,
+            allow_flush_edge,
+        )
+    }
+
+    fn compute_edge_dock(
+        &self,
+        cur_x: i32,
+        cur_y: i32,
+        w: u32,
+        h: u32,
+        preferred_side: Option<DockSide>,
+    ) -> (i32, i32, DockSide) {
+        let monitors = self.monitor_work_rects();
+        compute_edge_dock_rect(&monitors, cur_x, cur_y, w, h, preferred_side)
+    }
+
+    fn compute_notch_island(&self, w: u32, h: u32) -> (i32, i32) {
+        let monitors = self.monitor_work_rects();
+        compute_notch_island_rect(&monitors, w, h)
     }
 }
 
@@ -616,5 +850,58 @@ mod tests {
                 "Zero-drift roundtrip failed at alert x={ax}: calm=({cx},{cy}) -> re-expanded=({rx},{ry})"
             );
         }
+    }
+
+    #[test]
+    fn island_stage_anchors_all_quadrants_and_notch_center_without_clipping() {
+        let primary = MonitorRect {
+            left: 0,
+            top: 28,
+            right: 1920,
+            bottom: 1040,
+            is_primary: true,
+        };
+        let left_secondary = MonitorRect {
+            left: -1440,
+            top: 0,
+            right: 0,
+            bottom: 900,
+            is_primary: false,
+        };
+        let mons = [primary, left_secondary];
+
+        // Top-right resting pill -> anchors Right + Top, preserving exact right & top edges
+        let tr = compute_island_stage_rect(&mons, 1790, 48, 110, 38, 356, 158, false, false);
+        assert_eq!(tr.anchor_x, IslandAnchorX::Right);
+        assert_eq!(tr.anchor_y, IslandAnchorY::Top);
+        assert_eq!(tr.x + tr.w as i32, 1790 + 110);
+        assert_eq!(tr.y, 48);
+
+        // Bottom-left resting pill -> anchors Left + Bottom, flips upward above bottom edge
+        let bl = compute_island_stage_rect(&mons, 24, 980, 110, 38, 356, 158, false, false);
+        assert_eq!(bl.anchor_x, IslandAnchorX::Left);
+        assert_eq!(bl.anchor_y, IslandAnchorY::Bottom);
+        assert_eq!(bl.x, 24);
+        assert_eq!(bl.y + bl.h as i32, 980 + 38);
+
+        // Notch top-center island -> symmetric Center + Top expansion
+        let (nx, ny) = compute_notch_island_rect(&mons, 156, 32);
+        assert_eq!(ny, 28);
+        let nc = compute_island_stage_rect(&mons, nx, ny, 156, 32, 356, 158, true, true);
+        assert_eq!(nc.anchor_x, IslandAnchorX::Center);
+        assert_eq!(nc.anchor_y, IslandAnchorY::Top);
+        assert_eq!(nc.y, 28);
+        assert_eq!(nc.x + (nc.w as i32) / 2, nx + 78);
+
+        // Negative-coordinate secondary monitor stays cleanly inside [-1440, 0]
+        let sec = compute_island_stage_rect(&mons, -1420, 40, 110, 38, 356, 158, false, false);
+        assert_eq!(sec.anchor_x, IslandAnchorX::Left);
+        assert!(sec.x >= -1440 + 8 && sec.x + sec.w as i32 <= -8);
+
+        // Edge dock snaps flush against nearest screen edge (margin = 0)
+        let (dx, dy, side) = compute_edge_dock_rect(&mons, 1850, 320, 12, 64, None);
+        assert_eq!(side, DockSide::Right);
+        assert_eq!(dx, 1920 - 12);
+        assert_eq!(dy, 320);
     }
 }

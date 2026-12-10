@@ -69,8 +69,10 @@ export function buildWorkspaceGroups(sessions: SessionRecord[]): WorkspaceGroup[
 
 export function WorkspaceGroupList({
   sessions,
+  childrenByParent,
   nowMs,
   selectedSessionId = null,
+  pulsedSessionId = null,
   expandedMap = {},
   collapsedMap = {},
   onToggleGroup,
@@ -82,8 +84,10 @@ export function WorkspaceGroupList({
   llmEnabled = false,
 }: {
   sessions: SessionRecord[];
+  childrenByParent?: Map<string, SessionRecord[]>;
   nowMs: number;
   selectedSessionId?: string | null;
+  pulsedSessionId?: string | null;
   expandedMap?: Record<string, boolean>;
   collapsedMap?: Record<string, boolean>;
   onToggleGroup?: (groupKey: string) => void;
@@ -189,38 +193,44 @@ export function WorkspaceGroupList({
               </div>
             </button>
 
-            {!collapsed && (
-              <div className="session-grid">
-                {grp.sessions.map((s) => {
-                  const idx = indexById?.get(s.session_id);
-                  return (
-                    <SessionCard
-                      key={s.session_id}
-                      session={s}
-                      nowMs={nowMs}
-                      isSelected={selectedSessionId === s.session_id}
-                      isExpanded={Boolean(expandedMap[s.session_id])}
-                      onToggleExpand={
-                        onToggleExpand
-                          ? (open) => onToggleExpand(s.session_id, open)
-                          : undefined
-                      }
-                      onSelect={
-                        onSelectSession
-                          ? () => onSelectSession(s.session_id)
-                          : undefined
-                      }
-                      shortcutNumber={
-                        typeof idx === "number" && idx < 9 ? idx + 1 : null
-                      }
-                      contextWarnTokens={contextWarnTokens}
-                      contextCriticalTokens={contextCriticalTokens}
-                      llmEnabled={llmEnabled}
-                    />
-                  );
-                })}
+            <div className="accordion-shell" data-open={!collapsed ? "true" : "false"}>
+              <div className="accordion-inner">
+                {!collapsed && (
+                  <div className="session-grid">
+                    {grp.sessions.map((s) => {
+                      const idx = indexById?.get(s.session_id);
+                      return (
+                        <SessionCard
+                          key={s.session_id}
+                          session={s}
+                          childSessions={childrenByParent?.get(s.session_id)}
+                          nowMs={nowMs}
+                          isSelected={selectedSessionId === s.session_id}
+                          isPulsed={pulsedSessionId === s.session_id}
+                          isExpanded={Boolean(expandedMap[s.session_id])}
+                          onToggleExpand={
+                            onToggleExpand
+                              ? (open) => onToggleExpand(s.session_id, open)
+                              : undefined
+                          }
+                          onSelect={
+                            onSelectSession
+                              ? () => onSelectSession(s.session_id)
+                              : undefined
+                          }
+                          shortcutNumber={
+                            typeof idx === "number" && idx < 9 ? idx + 1 : null
+                          }
+                          contextWarnTokens={contextWarnTokens}
+                          contextCriticalTokens={contextCriticalTokens}
+                          llmEnabled={llmEnabled}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </section>
         );
       })}

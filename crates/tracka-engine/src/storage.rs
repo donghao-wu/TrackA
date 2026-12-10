@@ -355,7 +355,7 @@ impl SessionStore {
     ) -> Result<(), StorageError> {
         let mut stmt = conn.prepare(
             "SELECT session_id FROM sessions
-             WHERE workspace_path = ?1 AND archived = 0
+             WHERE workspace_path = ?1 AND archived = 0 AND parent_session_id IS NULL
              ORDER BY created_at_ms ASC, session_id ASC",
         )?;
         let ids: Vec<String> = stmt
@@ -711,7 +711,8 @@ impl SessionStore {
                 .optional()?
                 .flatten();
             conn.execute(
-                "UPDATE sessions SET archived = 1, status = 'ARCHIVED', unread = 0 WHERE session_id = ?1",
+                "UPDATE sessions SET archived = 1, status = 'ARCHIVED', unread = 0
+                 WHERE session_id = ?1 OR parent_session_id = ?1",
                 params![session_id],
             )?;
             if let Some(ref w) = wp {
@@ -733,14 +734,16 @@ impl SessionStore {
             )
             .optional()?
             .flatten();
-        conn.execute(
-            "DELETE FROM sessions WHERE session_id = ?1",
-            params![session_id],
-        )?;
         let _ = conn.execute(
-            "DELETE FROM session_ai_summaries WHERE session_id = ?1",
+            "DELETE FROM session_ai_summaries
+             WHERE session_id = ?1
+                OR session_id IN (SELECT session_id FROM sessions WHERE parent_session_id = ?1)",
             params![session_id],
         );
+        conn.execute(
+            "DELETE FROM sessions WHERE session_id = ?1 OR parent_session_id = ?1",
+            params![session_id],
+        )?;
         if let Some(ref w) = wp {
             Self::recompute_disambiguation_locked(&conn, w)?;
         }
@@ -1053,6 +1056,17 @@ impl SessionStore {
         tz_offset_ms: i64,
         pricing: &PricingCatalog,
     ) -> Result<UsageReportPayload, StorageError> {
+        self.query_usage_report_with_day(days, None, now_ms, tz_offset_ms, pricing)
+    }
+
+    pub fn query_usage_report_with_day(
+        &self,
+        days: u32,
+        selected_day_start_ms: Option<i64>,
+        now_ms: i64,
+        tz_offset_ms: i64,
+        pricing: &PricingCatalog,
+    ) -> Result<UsageReportPayload, StorageError> {
         let clamped_days = match days {
             0..=1 => 1,
             2..=7 => 7,
@@ -1067,6 +1081,17 @@ impl SessionStore {
         // Always load at least 7 days so the daily bar chart renders a rich 7-day baseline even when viewing "Today"
         let chart_days: u32 = clamped_days.max(7);
         let query_cutoff_ms = today_start_ms.saturating_sub(((chart_days - 1) as i64) * 86_400_000);
+
+        let normalized_selected_day = selected_day_start_ms.and_then(|raw_ms| {
+            let day = local_day_start_epoch_ms(raw_ms, tz_offset_ms);
+            if day >= query_cutoff_ms && day <= today_start_ms {
+                Some(day)
+            } else {
+                None
+            }
+        });
+        let selected_day_label =
+            normalized_selected_day.map(|ds| format_local_mm_dd(ds, tz_offset_ms));
 
         struct RawRow {
             agent: AgentKind,
@@ -1120,10 +1145,12 @@ impl SessionStore {
                     day_label: format_local_mm_dd(ds, tz_offset_ms),
                     day_start_ms: ds,
                     uncached_input_tokens: 0,
+                    cache_write_tokens: 0,
                     cache_read_tokens: 0,
                     output_tokens: 0,
                     total_tokens: 0,
                     estimated_cost_usd: 0.0,
+                    turn_count: 0,
                 }
             })
             .collect();
@@ -1153,11 +1180,15 @@ impl SessionStore {
                 if let Some(b) = buckets.get_mut(idx) {
                     b.uncached_input_tokens = b
                         .uncached_input_tokens
-                        .saturating_add(row.uncached_in + row.cache_write);
+                        .saturating_add(row.uncached_in);
+                    b.cache_write_tokens = b
+                        .cache_write_tokens
+                        .saturating_add(row.cache_write);
                     b.cache_read_tokens = b.cache_read_tokens.saturating_add(row.cache_read);
                     b.output_tokens = b.output_tokens.saturating_add(row.out);
                     b.total_tokens = b.total_tokens.saturating_add(row_tot);
                     b.estimated_cost_usd += cost;
+                    b.turn_count = b.turn_count.saturating_add(1);
                 }
             }
 
@@ -1181,8 +1212,12 @@ impl SessionStore {
                 }
             }
 
-            // Populate selected period `totals`, `by_agent`, and `by_project`
-            if row.recorded_at_ms >= window_start_ms {
+            // Populate selected period (or clicked single-day drill-down) `totals`, `by_agent`, and `by_project`
+            let in_selected_slice = match normalized_selected_day {
+                Some(day_start) => row_day_start == day_start,
+                None => row.recorded_at_ms >= window_start_ms,
+            };
+            if in_selected_slice {
                 totals.uncached_input_tokens = totals
                     .uncached_input_tokens
                     .saturating_add(row.uncached_in);
@@ -1352,14 +1387,20 @@ impl SessionStore {
             daily_trend: buckets,
             by_agent,
             by_project,
+            selected_day_start_ms: normalized_selected_day,
+            selected_day_label,
         })
     }
 
     pub fn summary_counts(&self) -> Result<SessionSummaryCounts, StorageError> {
         let active = self.list_sessions(false)?;
         let mut counts = SessionSummaryCounts::default();
-        counts.total_active = active.len() as u32;
         for s in active {
+            // Child subagents fold underneath their parent conversation and never inflate counts.
+            if s.parent_session_id.is_some() {
+                continue;
+            }
+            counts.total_active += 1;
             match s.status {
                 SessionStatus::WaitingApproval
                     if s.approval_confidence == Some(ApprovalConfidence::Confirmed) =>

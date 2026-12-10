@@ -1,0 +1,219 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  formatElapsed,
+  isActionableSession,
+  isRunningSession,
+  type SessionRecord,
+  type SessionSummaryCounts,
+} from "../types";
+import { AgentLogo, JumpIcon } from "./Icons";
+
+function sessionSortWeight(s: SessionRecord): number {
+  if (s.status === "WAITING_APPROVAL" && s.risk_level === "high") return 6;
+  if (s.status === "ERROR") return 5;
+  if (s.status === "WAITING_APPROVAL") return 4;
+  if (s.status === "WAITING_INPUT") return 3;
+  if (s.status === "STALLED") return 2;
+  if (s.status === "RUNNING") return 1;
+  if (s.status === "COMPLETED" && s.flags.unread) return 0.5;
+  return 0;
+}
+
+function statusMeta(s: SessionRecord): {
+  label: string;
+  led: string;
+  color: string;
+} {
+  if (s.status === "ERROR") {
+    return { label: "异常", led: "led-error", color: "var(--st-error)" };
+  }
+  if (s.status === "WAITING_APPROVAL") {
+    const high = s.risk_level === "high";
+    return {
+      label: high ? "高危审批" : "待审批",
+      led: high ? "led-error" : "led-wait",
+      color: high ? "var(--st-error)" : "var(--st-wait)",
+    };
+  }
+  if (s.status === "WAITING_INPUT") {
+    return { label: "待回复", led: "led-wait", color: "var(--st-wait)" };
+  }
+  if (s.status === "STALLED") {
+    return { label: "疑似卡顿", led: "led-wait", color: "var(--st-wait)" };
+  }
+  if (isRunningSession(s)) {
+    return { label: "进行中", led: "led-running", color: "var(--st-running)" };
+  }
+  if (s.status === "COMPLETED") {
+    return { label: "已完成", led: "led-done", color: "var(--st-done)" };
+  }
+  return { label: "待命", led: "led-idle", color: "var(--ink-3)" };
+}
+
+export function computePeekStageHeight(activeCount: number): number {
+  const rows = Math.min(Math.max(activeCount, 1), 4);
+  if (activeCount === 0) return 108;
+  // Header 34 + rows * 34 + footer 34 + padding 14
+  return Math.min(234, 82 + rows * 34);
+}
+
+interface IslandPeekCardProps {
+  sessions: SessionRecord[];
+  counts: SessionSummaryCounts;
+  nowMs: number;
+  onClosePeek: () => void;
+}
+
+export function IslandPeekCard({
+  sessions,
+  counts,
+  nowMs,
+  onClosePeek,
+}: IslandPeekCardProps) {
+  const activeSessions = sessions
+    .filter((s) => !s.flags.archived && !s.parent_session_id)
+    .sort(
+      (a, b) =>
+        sessionSortWeight(b) - sessionSortWeight(a) ||
+        b.status_changed_at_ms - a.status_changed_at_ms,
+    );
+  const topSessions = activeSessions.slice(0, 4);
+  const hiddenCount = Math.max(0, activeSessions.length - topSessions.length);
+
+  const handleJump = (sessionId: string) => {
+    void invoke("cmd_jump_to_session", { sessionId }).catch(() => {});
+    onClosePeek();
+  };
+
+  const handleOpenDrawer = () => {
+    onClosePeek();
+    void invoke("cmd_toggle_drawer").catch(() => {});
+  };
+
+  return (
+    <div className="island-content-enter flex h-full w-full flex-col justify-between px-3 py-2.5">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 pb-1.5">
+        <div className="flex items-center gap-1.5">
+          <span
+            className="text-[11.5px] font-semibold tracking-tight"
+            style={{ color: "var(--ink)" }}
+          >
+            TrackA 速览
+          </span>
+          <span
+            className="font-mono-tabular text-[10.5px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            {counts.waiting_action + counts.error > 0
+              ? `${counts.waiting_action + counts.error} 待处理 · ${counts.running} 运行`
+              : counts.running > 0
+                ? `${counts.running} 进行中`
+                : counts.completed_unread > 0
+                  ? `${counts.completed_unread} 已完成`
+                  : "当前空闲"}
+          </span>
+        </div>
+        {hiddenCount > 0 && (
+          <span
+            className="font-mono-tabular text-[10px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            +{hiddenCount} 更多
+          </span>
+        )}
+      </div>
+
+      {/* Compact Top-4 Sessions */}
+      {topSessions.length > 0 ? (
+        <div className="flex flex-1 flex-col gap-1 overflow-hidden">
+          {topSessions.map((s) => {
+            const meta = statusMeta(s);
+            const urgent = isActionableSession(s);
+            return (
+              <button
+                key={s.session_id}
+                type="button"
+                data-pill-no-drag
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleJump(s.session_id);
+                }}
+                className="hud-row-interactive group flex h-[30px] w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left"
+                style={{
+                  background: urgent ? "var(--well)" : "transparent",
+                }}
+                title={`点击秒跳 ${s.project_name}`}
+              >
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className={`led-dot ${meta.led}`} />
+                  <AgentLogo agent={s.agent} size={13} />
+                  <span
+                    className="max-w-[120px] truncate text-[11.5px] font-medium"
+                    style={{ color: "var(--ink)" }}
+                  >
+                    {s.project_name}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span
+                    className="text-[10.5px] font-medium"
+                    style={{ color: meta.color }}
+                  >
+                    {meta.label}
+                  </span>
+                  <span
+                    className="font-mono-tabular text-[10px]"
+                    style={{ color: "var(--ink-3)" }}
+                  >
+                    {formatElapsed(s.status_changed_at_ms, nowMs)}
+                  </span>
+                  <span
+                    className="opacity-0 transition-opacity group-hover:opacity-100 group-data-[native-hover=true]:opacity-100"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <JumpIcon size={10} />
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div
+          className="flex flex-1 items-center justify-center text-[11px]"
+          style={{ color: "var(--ink-3)" }}
+        >
+          暂无活跃 Agent 会话，点击下方打开控制面板
+        </div>
+      )}
+
+      {/* Footer */}
+      <div
+        className="mt-1.5 flex items-center justify-between border-t pt-1.5"
+        style={{ borderColor: "var(--hairline)" }}
+      >
+        <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+          点击任意会话秒跳窗口
+        </span>
+        <button
+          type="button"
+          data-pill-no-drag
+          onClick={(e) => {
+            e.stopPropagation();
+            handleOpenDrawer();
+          }}
+          className="hud-btn cursor-pointer rounded px-2 py-0.5 text-[10.5px] font-medium"
+          style={{
+            background: "var(--accent-soft)",
+            color: "var(--accent)",
+            border: "1px solid var(--accent-border)",
+          }}
+        >
+          打开完整面板
+        </button>
+      </div>
+    </div>
+  );
+}

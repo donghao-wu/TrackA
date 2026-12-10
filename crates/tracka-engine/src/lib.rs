@@ -11,11 +11,12 @@ pub mod watchdog;
 
 pub use digest::build_daily_digest;
 pub use engine::{
-    default_adapters, default_phase1_adapters, validate_and_normalize_hotkey, AppSettings,
-    CommunityPresetStatus, EngineConfig, InstantJumpDecision, PingPongJumpTracker,
-    StatusTransitionEvent, TrackaEngine, DEFAULT_CONTEXT_CRITICAL_TOKENS,
-    DEFAULT_CONTEXT_WARN_TOKENS, DEFAULT_HOTKEY_INSTANT_JUMP, DEFAULT_HOTKEY_TOGGLE_DRAWER,
-    DEFAULT_HOTKEY_TOGGLE_PILL,
+    clear_custom_pill_avatar_in, default_adapters, default_phase1_adapters,
+    load_custom_pill_avatar_data_url_in, sanitize_avatar_filename, save_custom_pill_avatar_in,
+    sniff_safe_raster_image, validate_and_normalize_hotkey, AppSettings, CommunityPresetStatus,
+    EngineConfig, InstantJumpDecision, PingPongJumpTracker, StatusTransitionEvent, TrackaEngine,
+    DEFAULT_CONTEXT_CRITICAL_TOKENS, DEFAULT_CONTEXT_WARN_TOKENS, DEFAULT_HOTKEY_INSTANT_JUMP,
+    DEFAULT_HOTKEY_TOGGLE_DRAWER, DEFAULT_HOTKEY_TOGGLE_PILL, MAX_CUSTOM_AVATAR_BYTES,
 };
 pub use git_diff::{
     build_ide_file_deep_link, collect_file_diff_preview, collect_workspace_git_diff,

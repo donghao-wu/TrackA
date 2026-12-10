@@ -30,8 +30,11 @@ export interface FontPreset {
   hint: string;
 }
 
+export type MotionLevelId = "full" | "subtle" | "off";
+
 export const DEFAULT_THEME: ThemeId = "mono";
 export const DEFAULT_FONT_PRESET: FontPresetId = "editorial";
+export const DEFAULT_MOTION_LEVEL: MotionLevelId = "full";
 
 export const THEME_PRESETS: readonly ThemePreset[] = [
   {
@@ -115,9 +118,11 @@ export const FONT_PRESETS: readonly FontPreset[] = [
 
 const THEME_IDS = new Set<string>(THEME_PRESETS.map((t) => t.id));
 const FONT_IDS = new Set<string>(FONT_PRESETS.map((f) => f.id));
+const MOTION_IDS = new Set<string>(["full", "subtle", "off"]);
 
 const STORAGE_THEME_KEY = "tracka.appearance.theme";
 const STORAGE_FONT_KEY = "tracka.appearance.font";
+const STORAGE_MOTION_KEY = "tracka.appearance.motion";
 
 export function sanitizeTheme(raw?: string | null): ThemeId {
   if (raw && THEME_IDS.has(raw)) return raw as ThemeId;
@@ -129,14 +134,25 @@ export function sanitizeFontPreset(raw?: string | null): FontPresetId {
   return DEFAULT_FONT_PRESET;
 }
 
-export function applyAppearance(themeRaw?: string | null, fontRaw?: string | null): void {
+export function sanitizeMotionLevel(raw?: string | null): MotionLevelId {
+  if (raw && MOTION_IDS.has(raw)) return raw as MotionLevelId;
+  return DEFAULT_MOTION_LEVEL;
+}
+
+export function applyAppearance(
+  themeRaw?: string | null,
+  fontRaw?: string | null,
+  motionRaw?: string | null,
+): void {
   const theme = sanitizeTheme(themeRaw);
   const font = sanitizeFontPreset(fontRaw);
+  const motion = sanitizeMotionLevel(motionRaw);
   const preset = THEME_PRESETS.find((t) => t.id === theme) ?? THEME_PRESETS[0];
 
   const root = document.documentElement;
   root.dataset.theme = theme;
   root.dataset.font = font;
+  root.dataset.motion = motion;
   // IMPORTANT: Never set `color-scheme: dark` on `:root` (`<html>`) in WebView2/Chromium!
   // Blink paints an opaque `#121212` rectangular root canvas when `:root` has `color-scheme: dark`,
   // breaking window transparency behind the rounded capsule. Keep `:root` `normal` and scope
@@ -147,6 +163,7 @@ export function applyAppearance(themeRaw?: string | null, fontRaw?: string | nul
   try {
     localStorage.setItem(STORAGE_THEME_KEY, theme);
     localStorage.setItem(STORAGE_FONT_KEY, font);
+    localStorage.setItem(STORAGE_MOTION_KEY, motion);
   } catch {
     // Ignore storage quota/privacy errors
   }
@@ -155,21 +172,24 @@ export function applyAppearance(themeRaw?: string | null, fontRaw?: string | nul
 export function getCachedAppearance(): {
   theme: ThemeId;
   font_preset: FontPresetId;
+  motion_level: MotionLevelId;
 } {
   try {
     return {
       theme: sanitizeTheme(localStorage.getItem(STORAGE_THEME_KEY)),
       font_preset: sanitizeFontPreset(localStorage.getItem(STORAGE_FONT_KEY)),
+      motion_level: sanitizeMotionLevel(localStorage.getItem(STORAGE_MOTION_KEY)),
     };
   } catch {
     return {
       theme: DEFAULT_THEME,
       font_preset: DEFAULT_FONT_PRESET,
+      motion_level: DEFAULT_MOTION_LEVEL,
     };
   }
 }
 
 export function initAppearanceFromCache(): void {
   const cached = getCachedAppearance();
-  applyAppearance(cached.theme, cached.font_preset);
+  applyAppearance(cached.theme, cached.font_preset, cached.motion_level);
 }

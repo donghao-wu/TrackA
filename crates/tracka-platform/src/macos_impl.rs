@@ -1,6 +1,6 @@
 use crate::{
     FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorChangeCallback, MonitorRect,
-    PlatformBridge, PlatformError,
+    NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
 };
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -204,6 +204,8 @@ extern "C" {
         callback: extern "C" fn(u32, u32, *mut c_void),
         user_info: *mut c_void,
     ) -> i32;
+    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+    fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -743,6 +745,32 @@ unsafe fn ensure_converted_to_panel_main(ns_win: *mut AnyObject, target_cls: *co
     }
 }
 
+unsafe fn find_wkwebview_recursive_main(
+    view: *mut AnyObject,
+    wk_cls: *const AnyClass,
+) -> *mut AnyObject {
+    if view.is_null() || wk_cls.is_null() {
+        return ptr::null_mut();
+    }
+    let is_wk: Bool = msg_send![view, isKindOfClass: wk_cls];
+    if is_wk.as_bool() {
+        return view;
+    }
+    let subviews: *mut AnyObject = msg_send![view, subviews];
+    if subviews.is_null() {
+        return ptr::null_mut();
+    }
+    let count: usize = msg_send![subviews, count];
+    for idx in 0..count {
+        let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: idx];
+        let found = find_wkwebview_recursive_main(sub, wk_cls);
+        if !found.is_null() {
+            return found;
+        }
+    }
+    ptr::null_mut()
+}
+
 /// Routes `firstResponder` directly to the embedded `WKWebView` (or `contentView` fallback)
 /// so keyboard shortcuts (`Esc`, `/`, `j`/`k`) and text inputs work immediately after
 /// `setStyleMask:` or showing a non-activating panel.
@@ -756,33 +784,33 @@ unsafe fn focus_webview_first_responder_main(ns_win: *mut AnyObject) {
     }
     let mut target = content_view;
     if let Some(wk_cls) = AnyClass::get(c"WKWebView") {
-        let wk_ptr = wk_cls as *const AnyClass;
-        let subviews: *mut AnyObject = msg_send![content_view, subviews];
-        if !subviews.is_null() {
-            let count: usize = msg_send![subviews, count];
-            for idx in 0..count {
-                let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: idx];
-                if !sub.is_null() {
-                    let is_wk: Bool = msg_send![sub, isKindOfClass: wk_ptr];
-                    if is_wk.as_bool() {
-                        target = sub;
-                        break;
-                    }
-                }
-            }
+        let found = find_wkwebview_recursive_main(content_view, wk_cls as *const AnyClass);
+        if !found.is_null() {
+            target = found;
         }
     }
     let _: Bool = msg_send![ns_win, makeFirstResponder: target];
 }
 
 static ACTIVE_PILL_NSWINDOW: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+static ACTIVE_DRAWER_NSWINDOW: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
 
 fn active_pill_slot() -> &'static Mutex<Option<usize>> {
     ACTIVE_PILL_NSWINDOW.get_or_init(|| Mutex::new(None))
 }
 
+fn active_drawer_slot() -> &'static Mutex<Option<usize>> {
+    ACTIVE_DRAWER_NSWINDOW.get_or_init(|| Mutex::new(None))
+}
+
 fn track_pill_handle(handle: Option<usize>) {
     if let Ok(mut guard) = active_pill_slot().lock() {
+        *guard = handle;
+    }
+}
+
+fn track_drawer_handle(handle: Option<usize>) {
+    if let Ok(mut guard) = active_drawer_slot().lock() {
         *guard = handle;
     }
 }
@@ -804,16 +832,158 @@ fn ensure_pill_visible_on_active_space() {
     });
 }
 
-unsafe fn apply_transparent_base_main(ns_win: *mut AnyObject) {
-    let _: () = msg_send![ns_win, setOpaque: Bool::NO];
-    if let Some(cls_color) = AnyClass::get(c"NSColor") {
-        let clear: *mut AnyObject = msg_send![cls_color, clearColor];
-        if !clear.is_null() {
-            let _: () = msg_send![ns_win, setBackgroundColor: clear];
+// AppKit NSTrackingAreaOptions bitflags
+const NS_TRACKING_ACTIVE_WHEN_FIRST_RESPONDER: usize = 0x10;
+const NS_TRACKING_ACTIVE_IN_KEY_WINDOW: usize = 0x20;
+const NS_TRACKING_ACTIVE_IN_ACTIVE_APP: usize = 0x40;
+const NS_TRACKING_ACTIVE_ALWAYS: usize = 0x80;
+
+unsafe fn upgrade_view_tracking_areas_to_always_main(view: *mut AnyObject) {
+    if view.is_null() {
+        return;
+    }
+    let Some(ta_cls) = AnyClass::get(c"NSTrackingArea") else {
+        return;
+    };
+    let areas: *mut AnyObject = msg_send![view, trackingAreas];
+    if areas.is_null() {
+        return;
+    }
+    let count: usize = msg_send![areas, count];
+    if count == 0 {
+        return;
+    }
+    let active_mask = NS_TRACKING_ACTIVE_WHEN_FIRST_RESPONDER
+        | NS_TRACKING_ACTIVE_IN_KEY_WINDOW
+        | NS_TRACKING_ACTIVE_IN_ACTIVE_APP
+        | NS_TRACKING_ACTIVE_ALWAYS;
+    let mut to_replace: Vec<(*mut AnyObject, CGRect, usize, *mut AnyObject, *mut AnyObject)> =
+        Vec::new();
+    for idx in 0..count {
+        let ta: *mut AnyObject = msg_send![areas, objectAtIndex: idx];
+        if ta.is_null() {
+            continue;
+        }
+        let opts: usize = msg_send![ta, options];
+        if (opts & NS_TRACKING_ACTIVE_ALWAYS) == 0 && (opts & active_mask) != 0 {
+            let rect: CGRect = msg_send![ta, rect];
+            let owner: *mut AnyObject = msg_send![ta, owner];
+            let user_info: *mut AnyObject = msg_send![ta, userInfo];
+            let new_opts = (opts & !active_mask) | NS_TRACKING_ACTIVE_ALWAYS;
+            to_replace.push((ta, rect, new_opts, owner, user_info));
         }
     }
+    for (old_ta, rect, new_opts, owner, user_info) in to_replace {
+        let alloc: *mut AnyObject = msg_send![ta_cls, alloc];
+        if alloc.is_null() {
+            continue;
+        }
+        let new_ta: *mut AnyObject = msg_send![
+            alloc,
+            initWithRect: rect,
+            options: new_opts,
+            owner: owner,
+            userInfo: user_info
+        ];
+        if !new_ta.is_null() {
+            let _: () = msg_send![view, removeTrackingArea: old_ta];
+            let _: () = msg_send![view, addTrackingArea: new_ta];
+            let _: () = msg_send![new_ta, release];
+        }
+    }
+}
+
+unsafe fn clear_view_and_webview_backgrounds_main(
+    view: *mut AnyObject,
+    clear_color: *mut AnyObject,
+    wk_cls: *const AnyClass,
+    num_no: *mut AnyObject,
+    key_draws_bg: *mut AnyObject,
+    sel_set_under_page: *const c_void,
+) {
+    if view.is_null() {
+        return;
+    }
+    let layer: *mut AnyObject = msg_send![view, layer];
+    if !layer.is_null() {
+        let _: () = msg_send![layer, setOpaque: Bool::NO];
+        let null_cg: *const c_void = ptr::null();
+        let _: () = msg_send![layer, setBackgroundColor: null_cg];
+    }
+
+    if !wk_cls.is_null() {
+        let is_wk: Bool = msg_send![view, isKindOfClass: wk_cls];
+        if is_wk.as_bool() {
+            if !num_no.is_null() && !key_draws_bg.is_null() {
+                let _: () = msg_send![view, setValue: num_no, forKey: key_draws_bg];
+            }
+            if !clear_color.is_null() && !sel_set_under_page.is_null() {
+                let responds: Bool = msg_send![view, respondsToSelector: sel_set_under_page];
+                if responds.as_bool() {
+                    let _: () = msg_send![view, setUnderPageBackgroundColor: clear_color];
+                }
+            }
+            upgrade_view_tracking_areas_to_always_main(view);
+        }
+    }
+
+    let subviews: *mut AnyObject = msg_send![view, subviews];
+    if !subviews.is_null() {
+        let count: usize = msg_send![subviews, count];
+        for idx in 0..count {
+            let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: idx];
+            clear_view_and_webview_backgrounds_main(
+                sub,
+                clear_color,
+                wk_cls,
+                num_no,
+                key_draws_bg,
+                sel_set_under_page,
+            );
+        }
+    }
+}
+
+unsafe fn apply_transparent_base_main(ns_win: *mut AnyObject) {
+    let _: () = msg_send![ns_win, setOpaque: Bool::NO];
+    let clear: *mut AnyObject = AnyClass::get(c"NSColor")
+        .map(|cls_color| msg_send![cls_color, clearColor])
+        .unwrap_or(ptr::null_mut());
+    if !clear.is_null() {
+        let _: () = msg_send![ns_win, setBackgroundColor: clear];
+    }
     let _: () = msg_send![ns_win, setHasShadow: Bool::NO];
+    let _: () = msg_send![ns_win, invalidateShadow];
     let _: () = msg_send![ns_win, setHidesOnDeactivate: Bool::NO];
+    let _: () = msg_send![ns_win, setTitlebarAppearsTransparent: Bool::YES];
+
+    let content_view: *mut AnyObject = msg_send![ns_win, contentView];
+    if !content_view.is_null() {
+        let superview: *mut AnyObject = msg_send![content_view, superview];
+        let root_view = if !superview.is_null() {
+            superview
+        } else {
+            content_view
+        };
+        let wk_cls = AnyClass::get(c"WKWebView")
+            .map(|c| c as *const AnyClass)
+            .unwrap_or(ptr::null());
+        let num_no: *mut AnyObject = AnyClass::get(c"NSNumber")
+            .map(|cls_num| msg_send![cls_num, numberWithBool: Bool::NO])
+            .unwrap_or(ptr::null_mut());
+        let key_draws_bg: *mut AnyObject = AnyClass::get(c"NSString")
+            .map(|cls_str| msg_send![cls_str, stringWithUTF8String: c"drawsBackground".as_ptr()])
+            .unwrap_or(ptr::null_mut());
+        let sel_set_under_page = sel_registerName(c"setUnderPageBackgroundColor:".as_ptr());
+        clear_view_and_webview_backgrounds_main(
+            root_view,
+            clear,
+            wk_cls,
+            num_no,
+            key_draws_bg,
+            sel_set_under_page,
+        );
+    }
 }
 
 unsafe fn apply_pill_style_main(ns_win: *mut AnyObject) {
@@ -1137,7 +1307,9 @@ fn query_foreground_native() -> Option<ForegroundInfo> {
 
 static FG_LISTENERS: OnceLock<Mutex<Vec<ForegroundCallback>>> = OnceLock::new();
 static MON_LISTENERS: OnceLock<Mutex<Vec<MonitorChangeCallback>>> = OnceLock::new();
+static HOVER_LISTENERS: OnceLock<Mutex<Vec<NativeHoverCallback>>> = OnceLock::new();
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+static HOVER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static DISPLAYS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn fg_listeners() -> &'static Mutex<Vec<ForegroundCallback>> {
@@ -1146,6 +1318,224 @@ fn fg_listeners() -> &'static Mutex<Vec<ForegroundCallback>> {
 
 fn mon_listeners() -> &'static Mutex<Vec<MonitorChangeCallback>> {
     MON_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn hover_listeners() -> &'static Mutex<Vec<NativeHoverCallback>> {
+    HOVER_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Reads the live cursor position in Quartz top-left logical points with zero permissions
+/// and zero AppKit main-thread contention.
+pub(crate) fn query_cursor_top_left_cg() -> Option<(f64, f64)> {
+    let ev = CfOwned::new(unsafe { CGEventCreate(ptr::null()) })?;
+    let pt = unsafe { CGEventGetLocation(ev.as_ptr()) };
+    if pt.x.is_finite() && pt.y.is_finite() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+/// Converts an AppKit bottom-left window frame to top-left logical `(x, y, w, h)` matching `CGEventGetLocation`.
+pub(crate) fn appkit_window_frame_to_top_left(
+    primary_h: f64,
+    frame: CGRect,
+) -> (f64, f64, f64, f64) {
+    (
+        frame.origin.x,
+        primary_h - (frame.origin.y + frame.size.height),
+        frame.size.width,
+        frame.size.height,
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PanelHoverBoundsSnapshot {
+    app_is_active: bool,
+    pill: Option<(f64, f64, f64, f64)>,
+    drawer: Option<(f64, f64, f64, f64)>,
+}
+
+fn query_panel_hover_bounds() -> Option<PanelHoverBoundsSnapshot> {
+    let pill_raw = active_pill_slot().lock().ok().and_then(|g| *g).unwrap_or(0);
+    let drawer_raw = active_drawer_slot().lock().ok().and_then(|g| *g).unwrap_or(0);
+    if pill_raw == 0 && drawer_raw == 0 {
+        return None;
+    }
+    run_on_main_sync(move || unsafe {
+        let app_is_active = if !NSApp.is_null() {
+            let active: Bool = msg_send![NSApp, isActive];
+            active.as_bool()
+        } else {
+            false
+        };
+        let primary_h = primary_screen_height_main();
+        let query_one = |raw: usize| -> Option<(f64, f64, f64, f64)> {
+            if raw == 0 {
+                return None;
+            }
+            let win = raw as *mut AnyObject;
+            let vis: Bool = msg_send![win, isVisible];
+            if !vis.as_bool() {
+                return None;
+            }
+            let frame: CGRect = msg_send![win, frame];
+            if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+                return None;
+            }
+            Some(appkit_window_frame_to_top_left(primary_h, frame))
+        };
+        PanelHoverBoundsSnapshot {
+            app_is_active,
+            pill: query_one(pill_raw),
+            drawer: query_one(drawer_raw),
+        }
+    })
+}
+
+fn ensure_macos_hover_watcher_thread() {
+    HOVER_WATCHER_STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("tracka-macos-hover-bridge".to_string())
+            .spawn(|| {
+                let mut last_cursor: Option<(f64, f64)> = None;
+                let mut pill_inside = false;
+                let mut pill_last_local: (f64, f64) = (-1.0, -1.0);
+                let mut drawer_inside = false;
+                let mut drawer_last_local: (f64, f64) = (-1.0, -1.0);
+                let mut idle_ticks: u32 = 0;
+
+                loop {
+                    thread::sleep(Duration::from_millis(33));
+                    let Some((mx, my)) = query_cursor_top_left_cg() else {
+                        continue;
+                    };
+                    let cursor_moved = match last_cursor {
+                        Some((lx, ly)) => (mx - lx).abs() >= 0.5 || (my - ly).abs() >= 0.5,
+                        None => true,
+                    };
+                    if cursor_moved {
+                        last_cursor = Some((mx, my));
+                        idle_ticks = 0;
+                    } else {
+                        idle_ticks = idle_ticks.saturating_add(1);
+                        // When cursor is stationary, only re-check every ~165ms if currently hovered
+                        // (so programmatic window hide/collapse cleanly emits hovered=false).
+                        if !(pill_inside || drawer_inside) || idle_ticks % 5 != 0 {
+                            continue;
+                        }
+                    }
+
+                    let Some(snap) = query_panel_hover_bounds() else {
+                        continue;
+                    };
+
+                    let mut events: Vec<(&'static str, NativeHoverEvent)> = Vec::new();
+
+                    // Pill is non-key / non-activating -> always bridge hover into PillView
+                    let next_pill = snap.pill.and_then(|(x, y, w, h)| {
+                        if mx >= x && mx <= x + w && my >= y && my <= y + h {
+                            Some((mx - x, my - y))
+                        } else {
+                            None
+                        }
+                    });
+                    match next_pill {
+                        Some((lx, ly)) => {
+                            let moved_enough = !pill_inside
+                                || (lx - pill_last_local.0).abs() >= 2.0
+                                || (ly - pill_last_local.1).abs() >= 2.0;
+                            if moved_enough {
+                                pill_inside = true;
+                                pill_last_local = (lx, ly);
+                                events.push((
+                                    "pill",
+                                    NativeHoverEvent {
+                                        hovered: true,
+                                        x: lx,
+                                        y: ly,
+                                    },
+                                ));
+                            }
+                        }
+                        None => {
+                            if pill_inside {
+                                pill_inside = false;
+                                pill_last_local = (-1.0, -1.0);
+                                events.push((
+                                    "pill",
+                                    NativeHoverEvent {
+                                        hovered: false,
+                                        x: -1.0,
+                                        y: -1.0,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+
+                    // Drawer: when NSApp is active, native WebKit :hover/mouseenter runs at 120fps;
+                    // when !NSApp.isActive (e.g. pinned drawer or macOS cooperative activation),
+                    // bridge cursor hover cleanly so tooltips and hover highlights never go dead!
+                    let next_drawer = if !snap.app_is_active {
+                        snap.drawer.and_then(|(x, y, w, h)| {
+                            if mx >= x && mx <= x + w && my >= y && my <= y + h {
+                                Some((mx - x, my - y))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    match next_drawer {
+                        Some((lx, ly)) => {
+                            let moved_enough = !drawer_inside
+                                || (lx - drawer_last_local.0).abs() >= 2.0
+                                || (ly - drawer_last_local.1).abs() >= 2.0;
+                            if moved_enough {
+                                drawer_inside = true;
+                                drawer_last_local = (lx, ly);
+                                events.push((
+                                    "drawer",
+                                    NativeHoverEvent {
+                                        hovered: true,
+                                        x: lx,
+                                        y: ly,
+                                    },
+                                ));
+                            }
+                        }
+                        None => {
+                            if drawer_inside {
+                                drawer_inside = false;
+                                drawer_last_local = (-1.0, -1.0);
+                                events.push((
+                                    "drawer",
+                                    NativeHoverEvent {
+                                        hovered: false,
+                                        x: -1.0,
+                                        y: -1.0,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+
+                    if !events.is_empty() {
+                        let cbs = hover_listeners()
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        for (label, ev) in events {
+                            for cb in &cbs {
+                                cb(label, ev);
+                            }
+                        }
+                    }
+                }
+            });
+    });
 }
 
 extern "C" fn display_reconfig_callback(_display: u32, flags: u32, _user_info: *mut c_void) {
@@ -1343,6 +1733,7 @@ impl PlatformBridge for MacosPlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null NSWindow pointer".to_string()));
         }
+        track_pill_handle(Some(raw_window_handle));
         let _ = run_on_main_sync(move || unsafe {
             apply_pill_style_main(raw_window_handle as *mut AnyObject);
         });
@@ -1356,6 +1747,7 @@ impl PlatformBridge for MacosPlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null NSWindow pointer".to_string()));
         }
+        track_drawer_handle(Some(raw_window_handle));
         let _ = run_on_main_sync(move || unsafe {
             apply_drawer_style_main(raw_window_handle as *mut AnyObject);
         });
@@ -1387,6 +1779,8 @@ impl PlatformBridge for MacosPlatformBridge {
             let _: () = msg_send![ns_win, setFrame: next_frame, display: Bool::YES, animate: Bool::NO];
             // Strictly orderFrontRegardless (NEVER makeKeyAndOrderFront) -> ZERO focus theft!
             let _: () = msg_send![ns_win, orderFrontRegardless];
+            // Re-clear backing layers AFTER orderFrontRegardless once NSNextStepFrame allocates its CALayer
+            apply_transparent_base_main(ns_win);
         });
         Ok(())
     }
@@ -1432,6 +1826,16 @@ impl PlatformBridge for MacosPlatformBridge {
             let primary_h = primary_screen_height_main();
             let next_frame = top_left_rect_to_appkit_rect(primary_h, x, y, width, height);
             let _: () = msg_send![ns_win, setFrame: next_frame, display: Bool::YES, animate: Bool::NO];
+            // Re-assert clear window backing & drop cached rectangular shadow after every morph resize
+            let _: () = msg_send![ns_win, setOpaque: Bool::NO];
+            if let Some(cls_color) = AnyClass::get(c"NSColor") {
+                let clear: *mut AnyObject = msg_send![cls_color, clearColor];
+                if !clear.is_null() {
+                    let _: () = msg_send![ns_win, setBackgroundColor: clear];
+                }
+            }
+            let _: () = msg_send![ns_win, setHasShadow: Bool::NO];
+            let _: () = msg_send![ns_win, invalidateShadow];
         });
         Ok(())
     }
@@ -1453,16 +1857,28 @@ impl PlatformBridge for MacosPlatformBridge {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null NSWindow pointer".to_string()));
         }
+        track_drawer_handle(Some(raw_window_handle));
         let handled = run_on_main_sync(move || unsafe {
             let ns_win = raw_window_handle as *mut AnyObject;
             apply_drawer_style_main(ns_win);
             let nil: *const AnyObject = ptr::null();
-            // Order front, make the non-activating panel key, and route firstResponder straight
-            // to WKWebView WITHOUT calling `NSApp.activateIgnoringOtherApps:` so macOS NEVER
-            // switches out of a Fullscreen Space.
+            // Activate our Accessory NSApp so WKWebView immediately receives native 120fps
+            // CSS `:hover`, `mouseenter`, and `<HudTooltip>` events with ZERO clicks required.
+            // Because TrackA runs with `ActivationPolicy::Accessory` and `TrackaDrawerPanel` is
+            // an `NSPanel` with `CanJoinAllSpaces | FullScreenAuxiliary`, macOS keeps the drawer
+            // overlaid on the current Desktop or Fullscreen Space without switching Spaces.
+            if !NSApp.is_null() {
+                let sel_act = sel_registerName(c"activate".as_ptr());
+                let responds_act: Bool = msg_send![NSApp, respondsToSelector: sel_act];
+                if responds_act.as_bool() {
+                    let _: () = msg_send![NSApp, activate];
+                }
+                let _: () = msg_send![NSApp, activateIgnoringOtherApps: Bool::YES];
+            }
             let _: () = msg_send![ns_win, orderFrontRegardless];
-            let _: () = msg_send![ns_win, makeKeyWindow];
             let _: () = msg_send![ns_win, makeKeyAndOrderFront: nil];
+            let _: () = msg_send![ns_win, makeKeyWindow];
+            apply_transparent_base_main(ns_win);
             focus_webview_first_responder_main(ns_win);
             true
         })
@@ -1499,6 +1915,14 @@ impl PlatformBridge for MacosPlatformBridge {
             list.push(callback);
         }
         ensure_macos_watcher_thread();
+        Ok(())
+    }
+
+    fn start_native_hover_watcher(&self, callback: NativeHoverCallback) -> Result<(), PlatformError> {
+        if let Ok(mut list) = hover_listeners().lock() {
+            list.push(callback);
+        }
+        ensure_macos_hover_watcher_thread();
         Ok(())
     }
 
@@ -1752,5 +2176,15 @@ mod tests {
         assert!(!pill_panel_class().is_null());
         assert!(!drawer_panel_class().is_null());
         assert_ne!(pill_panel_class(), drawer_panel_class());
+    }
+
+    #[test]
+    fn cg_cursor_and_window_frame_top_left_conversion_align_for_hover() {
+        // Window at top-left (2000, 90) size 110x38 on primary height 1080 -> AppKit y = 1080 - 128 = 952
+        let frame = top_left_rect_to_appkit_rect(1080.0, 2000, 90, 110, 38);
+        let (x, y, w, h) = appkit_window_frame_to_top_left(1080.0, frame);
+        assert_eq!((x, y, w, h), (2000.0, 90.0, 110.0, 38.0));
+        // CGEvent cursor query should succeed cleanly without Accessibility prompts
+        assert!(query_cursor_top_left_cg().is_some());
     }
 }

@@ -2,13 +2,16 @@ import {
   useEffect,
   useRef,
   useState,
+  type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   FONT_PRESETS,
   THEME_PRESETS,
   sanitizeFontPreset,
+  sanitizeMotionLevel,
   sanitizeTheme,
 } from "../theme";
 import {
@@ -22,14 +25,27 @@ import {
   type LlmKeyStatus,
   type LlmTestResult,
   type MacosPermissionStatus,
+  type MotionLevelId,
+  type NotificationStyleId,
+  type PillAvatarId,
+  type PillDensityId,
+  type PillStyleId,
 } from "../types";
 import { AgentLogo, RefreshIcon } from "./Icons";
+import {
+  avatarMoodColor,
+  avatarMoodGlow,
+  IslandAvatar,
+  type AvatarMood,
+} from "./IslandAvatars";
+import { SlidingSegmented } from "./SlidingTabs";
 import {
   formatHotkeyDisplay,
   modifierKeysHint,
   traySurfaceLabel,
   vaultBackendLabel,
 } from "../utils/platform";
+import { playTrackaSound } from "../utils/sound";
 
 function envParam(env: DetectReport["environment"]): string | null {
   if (env.type === "wsl" && env.distro) {
@@ -282,6 +298,79 @@ export function AgentsSettingsPanel({
   const [llmTestResult, setLlmTestResult] = useState<LlmTestResult | null>(null);
   const [macPermissions, setMacPermissions] =
     useState<MacosPermissionStatus | null>(null);
+  const [customAvatarUrl, setCustomAvatarUrl] = useState<string | null>(null);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [previewMood, setPreviewMood] = useState<AvatarMood>("running");
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    void invoke<string | null>("cmd_load_pill_avatar")
+      .then((url) => setCustomAvatarUrl(url))
+      .catch(() => {});
+    let unlisten: (() => void) | null = null;
+    void listen<string | null>("pill:avatar_updated", (ev) => {
+      setCustomAvatarUrl(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleAvatarFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setNotice({
+        text: "自定义头像不能超过 2 MB，请选用更小的 PNG / JPG / WebP / GIF 图片",
+        isError: true,
+      });
+      return;
+    }
+    setUploadingAvatar(true);
+    setNotice(null);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(new Error("读取本地图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const savedUrl = await invoke<string>("cmd_save_pill_avatar", {
+        dataBase64: dataUrl,
+      });
+      setCustomAvatarUrl(savedUrl);
+      const latest = await invoke<AppSettings>("cmd_get_settings");
+      if (latest) onSettingsChange(latest);
+      setNotice({ text: "自定义胶囊头像已生效（仅本机存储）" });
+    } catch (err) {
+      setNotice({ text: `上传头像失败: ${String(err)}`, isError: true });
+    } finally {
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleClearCustomAvatar = async () => {
+    try {
+      const saved = await invoke<AppSettings>("cmd_clear_pill_avatar");
+      setCustomAvatarUrl(null);
+      if (saved) onSettingsChange(saved);
+      setNotice({ text: "已清除自定义头像并恢复精工雷达" });
+    } catch (err) {
+      setNotice({ text: `清除头像失败: ${String(err)}`, isError: true });
+    }
+  };
+
+  const handleSimulateIsland = async (kind: string) => {
+    try {
+      await invoke("cmd_simulate_island_alert", { kind });
+      setNotice({ text: "已向桌面胶囊发送灵动岛演练提醒（悬停可暂停倒计时）" });
+    } catch (err) {
+      setNotice({ text: `演练触发失败: ${String(err)}`, isError: true });
+    }
+  };
 
   const refreshMacPermissions = async () => {
     try {
@@ -402,6 +491,12 @@ export function AgentsSettingsPanel({
 
   const activeTheme = sanitizeTheme(settings.theme);
   const activeFont = sanitizeFontPreset(settings.font_preset);
+  const activeMotion = sanitizeMotionLevel(settings.motion_level);
+  const activePillStyle: PillStyleId = settings.pill_style || "capsule";
+  const activeAvatar: PillAvatarId = settings.pill_avatar || "radar";
+  const activeDensity: PillDensityId = settings.pill_density || "standard";
+  const activeNotifStyle: NotificationStyleId =
+    settings.notification_style || "island";
 
   const refresh = async () => {
     try {
@@ -679,6 +774,519 @@ export function AgentsSettingsPanel({
         </section>
       )}
 
+      {/* Dynamic Island & Capsule Persona Studio (v0.3) */}
+      <section
+        className="space-y-3 px-3.5 py-3"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center justify-between">
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            灵动岛与胶囊形态
+          </h2>
+          <button
+            type="button"
+            onClick={() => {
+              const simKind =
+                previewMood === "completed"
+                  ? "completed"
+                  : previewMood === "error"
+                    ? "high_risk"
+                    : "approval";
+              void handleSimulateIsland(simKind);
+            }}
+            className="hud-btn h-5.5 cursor-pointer rounded px-2 text-[10.5px] font-medium"
+            style={{
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent-border)",
+              color: "var(--accent)",
+            }}
+            title="在桌面真实悬浮胶囊上立即演示灵动岛变形提醒"
+          >
+            试看灵动岛提醒
+          </button>
+        </div>
+
+        {/* Interactive Live Preview Stage */}
+        <div
+          className="relative flex h-[78px] flex-col items-center justify-center overflow-hidden rounded-lg px-3"
+          style={{
+            background: "var(--well)",
+            border: "1px solid var(--hairline)",
+          }}
+        >
+          {/* Preview mood switcher */}
+          <div className="absolute left-2 top-1.5 flex items-center gap-1">
+            {(
+              [
+                ["running", "运行"],
+                ["waiting", "待审"],
+                ["completed", "完成"],
+                ["error", "异常"],
+              ] as [AvatarMood, string][]
+            ).map(([m, label]) => {
+              const selected = previewMood === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setPreviewMood(m)}
+                  className="hud-chip h-4.5 cursor-pointer rounded px-1.5 text-[9.5px]"
+                  style={{
+                    background: selected ? "var(--hover)" : "transparent",
+                    color: selected ? avatarMoodColor(m) : "var(--ink-3)",
+                    border: `1px solid ${selected ? "var(--rim)" : "transparent"}`,
+                    fontWeight: selected ? 600 : 400,
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <span
+            className="font-mono-tabular absolute right-2 top-1.5 text-[9.5px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            实时预览
+          </span>
+
+          {/* Live miniature of chosen pill style + avatar + glow + opacity */}
+          <div className="mt-3 flex items-center justify-center">
+            {activePillStyle === "edge_dock" ? (
+              <div className="flex items-center gap-2">
+                <span
+                  className="text-[10px]"
+                  style={{ color: "var(--ink-3)" }}
+                >
+                  贴边隐身条（悬停滑出）
+                </span>
+                <div
+                  className="h-10 w-1.5 rounded-l-full"
+                  style={{
+                    background: avatarMoodColor(previewMood),
+                    boxShadow: `0 0 12px ${avatarMoodGlow(previewMood)}`,
+                  }}
+                />
+              </div>
+            ) : activePillStyle === "orb" ? (
+              <div
+                className={`pill-shell relative flex h-9 w-9 items-center justify-center rounded-full ${
+                  settings.pill_border_glow ? "island-border-shimmer" : ""
+                }`}
+                style={{
+                  background: "var(--shell-pill)",
+                  border: `1px solid ${
+                    previewMood === "error"
+                      ? "var(--st-error-border)"
+                      : previewMood === "waiting"
+                        ? "var(--st-wait-border)"
+                        : "var(--rim)"
+                  }`,
+                  boxShadow: settings.pill_border_glow
+                    ? `0 0 14px ${avatarMoodGlow(previewMood)}`
+                    : "var(--pill-shadow)",
+                  opacity:
+                    previewMood === "idle"
+                      ? settings.pill_idle_opacity / 100
+                      : 1,
+                }}
+              >
+                <IslandAvatar
+                  avatar={activeAvatar}
+                  mood={previewMood}
+                  size={20}
+                  customAvatarUrl={customAvatarUrl}
+                />
+                <span
+                  className="font-mono-tabular absolute -bottom-0.5 -right-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-0.5 text-[9px] font-bold"
+                  style={{
+                    background: avatarMoodColor(previewMood),
+                    color: "#090a0d",
+                  }}
+                >
+                  2
+                </span>
+              </div>
+            ) : (
+              <div
+                className={`pill-shell flex items-center justify-between gap-2 px-2.5 ${
+                  activePillStyle === "notch_island"
+                    ? "h-7 rounded-b-2xl rounded-t-none border-t-0"
+                    : "h-7.5 rounded-full"
+                } ${settings.pill_border_glow ? "island-border-shimmer" : ""}`}
+                style={{
+                  background: "var(--shell-pill)",
+                  minWidth: activeDensity === "compact" ? 68 : 138,
+                  border: `1px solid ${
+                    previewMood === "error"
+                      ? "var(--st-error-border)"
+                      : previewMood === "waiting"
+                        ? "var(--st-wait-border)"
+                        : "var(--rim)"
+                  }`,
+                  boxShadow: settings.pill_border_glow
+                    ? `0 0 14px ${avatarMoodGlow(previewMood)}`
+                    : "var(--pill-shadow)",
+                  opacity:
+                    previewMood === "idle"
+                      ? settings.pill_idle_opacity / 100
+                      : 1,
+                }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <IslandAvatar
+                    avatar={activeAvatar}
+                    mood={previewMood}
+                    size={16}
+                    customAvatarUrl={customAvatarUrl}
+                  />
+                  {activeDensity === "compact" ? (
+                    <span
+                      className="font-mono-tabular text-[11.5px] font-semibold"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      2
+                    </span>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-0.5">
+                        <AgentLogo agent="claude_code" size={12} />
+                        <span
+                          className="font-mono-tabular text-[11px] font-semibold"
+                          style={{ color: "var(--ink)" }}
+                        >
+                          1
+                        </span>
+                      </span>
+                      <span className="inline-flex items-center gap-0.5">
+                        <AgentLogo agent="cursor" size={12} />
+                        <span
+                          className="font-mono-tabular text-[11px] font-semibold"
+                          style={{ color: "var(--ink)" }}
+                        >
+                          1
+                        </span>
+                      </span>
+                    </div>
+                  )}
+                </div>
+                {activeDensity !== "compact" && (
+                  <span
+                    className="text-[10px] font-medium"
+                    style={{ color: avatarMoodColor(previewMood) }}
+                  >
+                    {previewMood === "waiting"
+                      ? "待审批"
+                      : previewMood === "error"
+                        ? "异常"
+                        : previewMood === "completed"
+                          ? "完成"
+                          : "运行"}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 4 Form Factors */}
+        <div className="space-y-1.5">
+          <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            胶囊形态
+          </span>
+          <div className="grid grid-cols-4 gap-1">
+            {(
+              [
+                ["capsule", "经典胶囊", "自由悬浮全功能胶囊"],
+                ["orb", "迷你雷达球", "极简圆球 + 角标"],
+                ["edge_dock", "侧边磁吸", "贴紧屏幕侧边发光条"],
+                ["notch_island", "顶部灵动岛", "贴齐顶部居中对称绽放"],
+              ] as [PillStyleId, string, string][]
+            ).map(([styleId, label, hint]) => {
+              const selected = activePillStyle === styleId;
+              return (
+                <button
+                  key={styleId}
+                  type="button"
+                  onClick={() => void updateSetting({ pill_style: styleId })}
+                  className="hud-chip h-6.5 cursor-pointer rounded px-1.5 text-[10.5px]"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                    fontWeight: selected ? 600 : 400,
+                  }}
+                  title={hint}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 4 Avatar Personas + Custom Upload */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+              胶囊形象
+            </span>
+            <div className="flex items-center gap-1.5">
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                onChange={(e) => void handleAvatarFileChange(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={uploadingAvatar}
+                onClick={() => avatarInputRef.current?.click()}
+                className="hud-btn h-5.5 cursor-pointer rounded px-2 text-[10.5px] disabled:opacity-45"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-2)",
+                }}
+              >
+                {uploadingAvatar
+                  ? "处理中..."
+                  : customAvatarUrl
+                    ? "更换图片"
+                    : "上传图片"}
+              </button>
+              {customAvatarUrl && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearCustomAvatar()}
+                  className="cursor-pointer text-[10.5px] transition-opacity hover:opacity-80"
+                  style={{ color: "var(--st-error)" }}
+                >
+                  清除
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {(
+              [
+                ["radar", "精工雷达"],
+                ["companion_eye", "机甲微眼"],
+                ["companion_cat", "像素猫"],
+                ["custom_image", "自定义图"],
+              ] as [PillAvatarId, string][]
+            ).map(([avId, label]) => {
+              const selected = activeAvatar === avId;
+              return (
+                <button
+                  key={avId}
+                  type="button"
+                  onClick={() => {
+                    if (avId === "custom_image" && !customAvatarUrl) {
+                      avatarInputRef.current?.click();
+                      return;
+                    }
+                    void updateSetting({ pill_avatar: avId });
+                  }}
+                  className="hud-chip flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded px-1.5 text-[10.5px]"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                    fontWeight: selected ? 600 : 400,
+                  }}
+                >
+                  <IslandAvatar
+                    avatar={avId}
+                    mood={previewMood}
+                    size={15}
+                    customAvatarUrl={customAvatarUrl}
+                  />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Density, Idle Opacity & Border Glow */}
+        <div className="grid grid-cols-2 gap-2 pt-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+              信息密度
+            </span>
+            <SlidingSegmented<PillDensityId>
+              value={activeDensity}
+              onChange={(v) => void updateSetting({ pill_density: v })}
+              items={[
+                { id: "standard", label: "标准" },
+                { id: "compact", label: "极简" },
+              ]}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+              流光光环
+            </span>
+            <ToggleSwitch
+              checked={settings.pill_border_glow !== false}
+              onChange={(v) => void updateSetting({ pill_border_glow: v })}
+              label="胶囊状态流光光环"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-3">
+          <span className="shrink-0 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            闲置透明度
+          </span>
+          <input
+            type="range"
+            min={35}
+            max={100}
+            step={5}
+            value={settings.pill_idle_opacity ?? 55}
+            onChange={(e) =>
+              void updateSetting({ pill_idle_opacity: Number(e.target.value) })
+            }
+            aria-label="闲置透明度"
+            className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
+          />
+          <span
+            className="font-mono-tabular w-9 text-right text-[10.5px]"
+            style={{ color: "var(--ink-2)" }}
+          >
+            {settings.pill_idle_opacity ?? 55}%
+          </span>
+        </div>
+      </section>
+
+      {/* Alerts, Hover Peek, Motion & Sound Cues (v0.3) */}
+      <section
+        className="space-y-2.5 px-3.5 py-3"
+        style={{ borderBottom: "1px solid var(--hairline)" }}
+      >
+        <div className="flex items-center justify-between">
+          <h2
+            className="text-[11px] font-medium tracking-wide"
+            style={{ color: "var(--ink-3)" }}
+          >
+            提醒方式与动效
+          </h2>
+          <span
+            className="font-mono-tabular text-[10px]"
+            style={{ color: "var(--ink-3)" }}
+          >
+            零抢焦点
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+            提醒载体
+          </span>
+          <SlidingSegmented<NotificationStyleId>
+            value={activeNotifStyle}
+            onChange={(v) => void updateSetting({ notification_style: v })}
+            items={[
+              { id: "island", label: "灵动岛" },
+              { id: "both", label: "岛 + 系统" },
+              { id: "native", label: "仅系统" },
+            ]}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+            自动收起
+          </span>
+          <div className="flex items-center gap-1">
+            {[4, 6, 10, 15].map((secs) => {
+              const selected = (settings.island_auto_dismiss_secs || 6) === secs;
+              return (
+                <button
+                  key={secs}
+                  type="button"
+                  onClick={() =>
+                    void updateSetting({ island_auto_dismiss_secs: secs })
+                  }
+                  className="hud-chip font-mono-tabular h-6 cursor-pointer rounded px-2 text-[10.5px]"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                  }}
+                >
+                  {secs}s
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="shrink-0 text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+            动效强度
+          </span>
+          <SlidingSegmented<MotionLevelId>
+            value={activeMotion}
+            onChange={(v) => void updateSetting({ motion_level: v })}
+            items={[
+              { id: "full", label: "灵动" },
+              { id: "subtle", label: "精简" },
+              { id: "off", label: "关闭" },
+            ]}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+            悬停胶囊速览活跃会话
+          </span>
+          <ToggleSwitch
+            checked={settings.island_hover_peek !== false}
+            onChange={(v) => void updateSetting({ island_hover_peek: v })}
+            label="悬停胶囊速览活跃会话"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-[11.5px]" style={{ color: "var(--ink)" }}>
+              轻盈提示音效
+            </span>
+            <button
+              type="button"
+              onClick={() => playTrackaSound("completed")}
+              className="hud-btn h-5 cursor-pointer rounded px-1.5 text-[10px]"
+              style={{
+                background: "var(--well)",
+                border: "1px solid var(--hairline)",
+                color: "var(--ink-3)",
+              }}
+              title="试听本地 Web Audio 合成提示音"
+            >
+              试听
+            </button>
+          </div>
+          <ToggleSwitch
+            checked={Boolean(settings.sound_cues)}
+            onChange={(v) => {
+              void updateSetting({ sound_cues: v });
+              if (v) playTrackaSound("completed");
+            }}
+            label="轻盈提示音效"
+          />
+        </div>
+      </section>
+
       {/* Compact Appearance Picker (6 Themes x 6 Local CJK/Latin Fonts) */}
       <section
         className="space-y-2.5 px-3.5 py-3"
@@ -711,7 +1319,7 @@ export function AgentsSettingsPanel({
                   key={t.id}
                   type="button"
                   onClick={() => void updateSetting({ theme: t.id })}
-                  className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded px-2 text-[11px] transition-colors"
+                  className="hud-chip inline-flex h-6 cursor-pointer items-center gap-1.5 rounded px-2 text-[11px]"
                   style={{
                     background: selected ? "var(--accent-soft)" : "var(--well)",
                     border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -745,7 +1353,7 @@ export function AgentsSettingsPanel({
                   key={f.id}
                   type="button"
                   onClick={() => void updateSetting({ font_preset: f.id })}
-                  className="h-6 cursor-pointer rounded px-2 text-[11px] transition-colors"
+                  className="hud-chip h-6 cursor-pointer rounded px-2 text-[11px]"
                   style={{
                     background: selected ? "var(--accent-soft)" : "var(--well)",
                     border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,

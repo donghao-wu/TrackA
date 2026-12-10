@@ -1,0 +1,410 @@
+import { useState, type WheelEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  formatAgentLabel,
+  type IslandTransitionPayload,
+  type SessionRecord,
+} from "../types";
+import { AgentLogo, CheckIcon, CloseIcon, JumpIcon } from "./Icons";
+
+function statusShortLabel(status: SessionRecord["status"] | null): string {
+  switch (status) {
+    case "RUNNING":
+      return "进行中";
+    case "WAITING_APPROVAL":
+      return "待审批";
+    case "WAITING_INPUT":
+      return "待回复";
+    case "COMPLETED":
+      return "已完成";
+    case "ERROR":
+      return "执行异常";
+    case "STALLED":
+      return "疑似卡顿";
+    case "IDLE":
+      return "待命";
+    case "ARCHIVED":
+      return "已归档";
+    default:
+      return "状态变更";
+  }
+}
+
+export function islandAlertTone(item: IslandTransitionPayload): {
+  accent: string;
+  border: string;
+  soft: string;
+  ledClass: string;
+  isHighRisk: boolean;
+} {
+  const s = item.session;
+  const isHighRisk =
+    s.status === "WAITING_APPROVAL" && s.risk_level === "high";
+  if (isHighRisk || s.status === "ERROR") {
+    return {
+      accent: "var(--st-error)",
+      border: "var(--st-error-border)",
+      soft: "var(--st-error-soft)",
+      ledClass: "led-error",
+      isHighRisk,
+    };
+  }
+  if (
+    s.status === "WAITING_APPROVAL" ||
+    s.status === "WAITING_INPUT" ||
+    s.status === "STALLED"
+  ) {
+    return {
+      accent: "var(--st-wait)",
+      border: "var(--st-wait-border)",
+      soft: "var(--st-wait-soft)",
+      ledClass: "led-wait",
+      isHighRisk: false,
+    };
+  }
+  if (s.status === "COMPLETED") {
+    return {
+      accent: "var(--st-done)",
+      border: "var(--st-done-border)",
+      soft: "var(--st-done-soft)",
+      ledClass: "led-done",
+      isHighRisk: false,
+    };
+  }
+  return {
+    accent: "var(--st-running)",
+    border: "var(--st-running-border)",
+    soft: "var(--st-running-soft)",
+    ledClass: "led-running",
+    isHighRisk: false,
+  };
+}
+
+interface IslandAlertCardProps {
+  queue: IslandTransitionPayload[];
+  activeIndex: number;
+  onSelectIndex: (index: number) => void;
+  onDismissCurrent: () => void;
+  autoDismissSecs: number;
+  paused: boolean;
+  progressRatio: number;
+}
+
+export function IslandAlertCard({
+  queue,
+  activeIndex,
+  onSelectIndex,
+  onDismissCurrent,
+  autoDismissSecs,
+  paused,
+  progressRatio,
+}: IslandAlertCardProps) {
+  const [simNotice, setSimNotice] = useState<string | null>(null);
+  const safeIdx = Math.min(Math.max(activeIndex, 0), Math.max(queue.length - 1, 0));
+  const item = queue[safeIdx];
+  if (!item) return null;
+
+  const s = item.session;
+  const tone = islandAlertTone(item);
+  const total = queue.length;
+
+  const transitionChip = (() => {
+    if (item.is_nag && item.waited_ms) {
+      const mins = Math.max(1, Math.round(item.waited_ms / 60_000));
+      return `已搁置 ${mins}m`;
+    }
+    if (item.previous_status && item.previous_status !== s.status) {
+      return `${statusShortLabel(item.previous_status)} → ${statusShortLabel(s.status)}`;
+    }
+    return statusShortLabel(s.status);
+  })();
+
+  const primaryLine =
+    s.status_reason ||
+    s.context.last_agent_conclusion ||
+    s.context.last_tool_call ||
+    s.context.current_focus ||
+    s.context.goal ||
+    `${formatAgentLabel(s.agent)} 状态已更新`;
+
+  const secondaryMeta = (() => {
+    if (simNotice) return simNotice;
+    if (item.is_simulation) {
+      return "演练提醒 · 悬停自动暂停倒计时";
+    }
+    if (s.context.modified_files.length > 0) {
+      const firstFile = s.context.modified_files[0].split(/[\\/]/).pop() ?? s.context.modified_files[0];
+      return s.context.modified_files.length > 1
+        ? `改动 ${s.context.modified_files.length} 个文件 · ${firstFile} 等`
+        : `改动文件 · ${firstFile}`;
+    }
+    if (
+      s.context.last_tool_call &&
+      s.context.last_tool_call !== primaryLine
+    ) {
+      return s.context.last_tool_call;
+    }
+    return `${formatAgentLabel(s.agent)}${s.git_branch ? ` · ${s.git_branch}` : ""}`;
+  })();
+
+  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
+    if (total <= 1) return;
+    e.stopPropagation();
+    const next =
+      e.deltaY > 0
+        ? (safeIdx + 1) % total
+        : (safeIdx - 1 + total) % total;
+    onSelectIndex(next);
+  };
+
+  const handleJump = () => {
+    if (item.is_simulation) {
+      setSimNotice("演练模式：真实会话点击此处将直接聚焦对应 IDE 窗口");
+      return;
+    }
+    void invoke("cmd_jump_to_session", { sessionId: s.session_id }).catch(
+      () => {},
+    );
+    onDismissCurrent();
+  };
+
+  const handleOpenDrawer = () => {
+    if (item.is_simulation) {
+      void invoke("cmd_toggle_drawer").catch(() => {});
+    } else {
+      void invoke("cmd_open_drawer_for_session", {
+        sessionId: s.session_id,
+      }).catch(() => {});
+    }
+    onDismissCurrent();
+  };
+
+  const handleMarkRead = () => {
+    if (!item.is_simulation) {
+      void invoke("cmd_mark_read", { sessionId: s.session_id }).catch(() => {});
+    }
+    onDismissCurrent();
+  };
+
+  const showCountdown = autoDismissSecs > 0 && !tone.isHighRisk;
+
+  return (
+    <div
+      key={item.event_id}
+      onWheel={handleWheel}
+      className="island-content-enter relative flex h-full w-full flex-col justify-between px-3.5 pb-2.5 pt-2.5"
+    >
+      {/* Row 1: Semantic dot + Agent + Project + Transition Chip + Close */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`led-dot ${tone.ledClass}`} />
+          <AgentLogo agent={s.agent} size={14} />
+          <span
+            className="max-w-[116px] truncate text-[12.5px] font-semibold tracking-tight"
+            style={{ color: "var(--ink)" }}
+            title={s.project_name}
+          >
+            {s.project_name}
+          </span>
+          {s.git_branch && (
+            <span
+              className="font-mono-tabular hidden max-w-[66px] truncate rounded px-1 py-0.5 text-[10px] sm:inline-block"
+              style={{
+                background: "var(--well)",
+                color: "var(--ink-3)",
+              }}
+              title={s.git_branch}
+            >
+              {s.git_branch}
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {tone.isHighRisk && (
+            <span
+              className="rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+              style={{
+                background: "var(--st-error-soft)",
+                color: "var(--st-error)",
+                border: "1px solid var(--st-error-border)",
+              }}
+            >
+              高危
+            </span>
+          )}
+          <span
+            className="rounded-full px-2 py-0.5 text-[10px] font-medium leading-none"
+            style={{
+              background: tone.soft,
+              color: tone.accent,
+              border: `1px solid ${tone.border}`,
+            }}
+          >
+            {transitionChip}
+          </span>
+          <button
+            type="button"
+            data-pill-no-drag
+            onClick={(e) => {
+              e.stopPropagation();
+              onDismissCurrent();
+            }}
+            className="hud-icon-btn flex h-5 w-5 cursor-pointer items-center justify-center rounded-full"
+            style={{ color: "var(--ink-3)" }}
+            title="收起提醒"
+            aria-label="收起提醒"
+          >
+            <CloseIcon size={10} />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Actionable summary + secondary file/tool metadata */}
+      <div className="my-1.5 min-w-0 space-y-0.5">
+        <p
+          className="line-clamp-2 text-[12px] leading-[1.4]"
+          style={{ color: "var(--ink)" }}
+          title={primaryLine}
+        >
+          {primaryLine}
+        </p>
+        <p
+          className="truncate text-[10.5px]"
+          style={{ color: simNotice ? tone.accent : "var(--ink-3)" }}
+          title={secondaryMeta}
+        >
+          {secondaryMeta}
+        </p>
+      </div>
+
+      {/* Row 3: Quick Actions + Queue Pager */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-pill-no-drag
+            onClick={(e) => {
+              e.stopPropagation();
+              handleJump();
+            }}
+            className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium"
+            style={{
+              background: tone.soft,
+              color: tone.accent,
+              border: `1px solid ${tone.border}`,
+            }}
+          >
+            <JumpIcon size={11} />
+            <span>秒跳窗口</span>
+          </button>
+
+          <button
+            type="button"
+            data-pill-no-drag
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenDrawer();
+            }}
+            className="hud-btn inline-flex h-6 cursor-pointer items-center rounded-md px-2 text-[11px] font-medium"
+            style={{
+              background: "var(--well)",
+              color: "var(--ink-2)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            展开详情
+          </button>
+
+          <button
+            type="button"
+            data-pill-no-drag
+            onClick={(e) => {
+              e.stopPropagation();
+              handleMarkRead();
+            }}
+            className="hud-btn inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px]"
+            style={{
+              background: "transparent",
+              color: "var(--ink-3)",
+              border: "1px solid transparent",
+            }}
+            title="标记已阅并收起"
+          >
+            <CheckIcon size={10} />
+            <span>已阅</span>
+          </button>
+        </div>
+
+        {total > 1 ? (
+          <div
+            data-pill-no-drag
+            className="flex shrink-0 items-center gap-0.5 rounded-md px-1 py-0.5"
+            style={{
+              background: "var(--well)",
+              border: "1px solid var(--hairline)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectIndex((safeIdx - 1 + total) % total);
+              }}
+              className="hud-icon-btn flex h-4 w-4 cursor-pointer items-center justify-center rounded text-[10px]"
+              style={{ color: "var(--ink-2)" }}
+              aria-label="上一条提醒"
+            >
+              &lsaquo;
+            </button>
+            <span
+              className="font-mono-tabular px-0.5 text-[10px]"
+              style={{ color: "var(--ink-2)" }}
+            >
+              {safeIdx + 1}/{total}
+            </span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectIndex((safeIdx + 1) % total);
+              }}
+              className="hud-icon-btn flex h-4 w-4 cursor-pointer items-center justify-center rounded text-[10px]"
+              style={{ color: "var(--ink-2)" }}
+              aria-label="下一条提醒"
+            >
+              &rsaquo;
+            </button>
+          </div>
+        ) : (
+          tone.isHighRisk && (
+            <span
+              className="shrink-0 text-[10px]"
+              style={{ color: "var(--ink-3)" }}
+            >
+              需手动确认
+            </span>
+          )
+        )}
+      </div>
+
+      {/* Bottom 2px live countdown bar (pauses cleanly on hover) */}
+      {showCountdown && (
+        <div
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden"
+          style={{ background: "var(--hairline)" }}
+        >
+          <div
+            className="h-full origin-left"
+            style={{
+              background: tone.accent,
+              opacity: paused ? 0.5 : 0.9,
+              transform: `scaleX(${Math.max(0, Math.min(1, progressRatio))})`,
+              transition: paused ? "opacity 120ms ease" : "transform 100ms linear",
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}

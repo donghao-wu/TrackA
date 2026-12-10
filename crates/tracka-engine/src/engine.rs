@@ -30,9 +30,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracka_adapters::{
     builtin_community_presets, discover_wsl_distros, load_custom_adapters_from_dir,
-    validate_custom_adapter_spec, AgentAdapter, AntigravityAdapter, ClaudeCodeAdapter,
-    CodexAdapter, CursorAdapter, CustomAdapterSpec, DeclarativeCustomAdapter, DetectReport,
-    GeminiCliAdapter,
+    sniff_antigravity_parent_and_role, validate_custom_adapter_spec, AgentAdapter,
+    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, CustomAdapterSpec,
+    DeclarativeCustomAdapter, DetectReport, GeminiCliAdapter,
 };
 use tracka_platform::{
     create_credential_vault, foreground_matches_session, mask_api_key, CredentialVault,
@@ -113,6 +113,67 @@ pub struct AppSettings {
     /// Whether to automatically distill 3-line Memory Anchors in background on key transitions when LLM is enabled.
     #[serde(default = "default_true")]
     pub llm_auto_summarize: bool,
+    /// Status notification delivery style: `"island"` (default) | `"both"` | `"native"`.
+    #[serde(default = "default_notification_style")]
+    pub notification_style: String,
+    /// Dynamic Island auto-dismiss duration in seconds (`3..=30`, default `6`).
+    #[serde(default = "default_island_auto_dismiss_secs")]
+    pub island_auto_dismiss_secs: u32,
+    /// Whether hovering the resting capsule opens the Quick-Peek mini session island.
+    #[serde(default = "default_true")]
+    pub island_hover_peek: bool,
+    /// Capsule form factor: `"capsule"` (default) | `"orb"` | `"edge_dock"` | `"notch_island"`.
+    #[serde(default = "default_pill_style")]
+    pub pill_style: String,
+    /// Capsule avatar persona: `"radar"` (default) | `"companion_eye"` | `"companion_cat"` | `"custom_image"`.
+    #[serde(default = "default_pill_avatar")]
+    pub pill_avatar: String,
+    /// Fixed sanitized filename inside `~/.tracka/avatars/` (e.g. `"custom.png"`), NEVER a user-supplied path.
+    #[serde(default)]
+    pub pill_custom_avatar_file: Option<String>,
+    /// Resting capsule opacity percentage (`35..=100`, default `55`).
+    #[serde(default = "default_pill_idle_opacity")]
+    pub pill_idle_opacity: u8,
+    /// Capsule info density: `"standard"` (default) | `"compact"`.
+    #[serde(default = "default_pill_density")]
+    pub pill_density: String,
+    /// Semantic edge glow sweep when running / waiting / error.
+    #[serde(default = "default_true")]
+    pub pill_border_glow: bool,
+    /// Global UI motion intensity: `"full"` (default) | `"subtle"` | `"off"`.
+    #[serde(default = "default_motion_level")]
+    pub motion_level: String,
+    /// Optional lightweight Web Audio acoustic feedback on key transitions (default `false`).
+    #[serde(default)]
+    pub sound_cues: bool,
+}
+
+fn default_notification_style() -> String {
+    "island".to_string()
+}
+
+fn default_island_auto_dismiss_secs() -> u32 {
+    6
+}
+
+fn default_pill_style() -> String {
+    "capsule".to_string()
+}
+
+fn default_pill_avatar() -> String {
+    "radar".to_string()
+}
+
+fn default_pill_idle_opacity() -> u8 {
+    55
+}
+
+fn default_pill_density() -> String {
+    "standard".to_string()
+}
+
+fn default_motion_level() -> String {
+    "full".to_string()
 }
 
 fn default_llm_mode() -> String {
@@ -336,6 +397,46 @@ impl AppSettings {
         self.llm_model = self.llm_model.trim().chars().take(128).collect();
         self.drawer_width = self.drawer_width.map(|w| w.clamp(380, 2400));
         self.drawer_height = self.drawer_height.map(|h| h.clamp(440, 1800));
+        self.notification_style = match self.notification_style.trim().to_ascii_lowercase().as_str() {
+            "both" => "both".to_string(),
+            "native" => "native".to_string(),
+            _ => default_notification_style(),
+        };
+        if self.island_auto_dismiss_secs == 0 {
+            self.island_auto_dismiss_secs = default_island_auto_dismiss_secs();
+        } else {
+            self.island_auto_dismiss_secs = self.island_auto_dismiss_secs.clamp(3, 30);
+        }
+        self.pill_style = match self.pill_style.trim().to_ascii_lowercase().as_str() {
+            "orb" => "orb".to_string(),
+            "edge_dock" => "edge_dock".to_string(),
+            "notch_island" => "notch_island".to_string(),
+            _ => default_pill_style(),
+        };
+        self.pill_avatar = match self.pill_avatar.trim().to_ascii_lowercase().as_str() {
+            "companion_eye" => "companion_eye".to_string(),
+            "companion_cat" => "companion_cat".to_string(),
+            "custom_image" => "custom_image".to_string(),
+            _ => default_pill_avatar(),
+        };
+        self.pill_custom_avatar_file = self
+            .pill_custom_avatar_file
+            .as_deref()
+            .and_then(sanitize_avatar_filename);
+        if self.pill_idle_opacity == 0 {
+            self.pill_idle_opacity = default_pill_idle_opacity();
+        } else {
+            self.pill_idle_opacity = self.pill_idle_opacity.clamp(35, 100);
+        }
+        self.pill_density = match self.pill_density.trim().to_ascii_lowercase().as_str() {
+            "compact" => "compact".to_string(),
+            _ => default_pill_density(),
+        };
+        self.motion_level = match self.motion_level.trim().to_ascii_lowercase().as_str() {
+            "subtle" => "subtle".to_string(),
+            "off" => "off".to_string(),
+            _ => default_motion_level(),
+        };
     }
 
     /// Validates optional LLM URL configuration immediately when saving settings (BH2-07).
@@ -447,6 +548,17 @@ impl Default for AppSettings {
             llm_model: String::new(),
             llm_cli_tool: default_llm_cli_tool(),
             llm_auto_summarize: true,
+            notification_style: default_notification_style(),
+            island_auto_dismiss_secs: default_island_auto_dismiss_secs(),
+            island_hover_peek: true,
+            pill_style: default_pill_style(),
+            pill_avatar: default_pill_avatar(),
+            pill_custom_avatar_file: None,
+            pill_idle_opacity: default_pill_idle_opacity(),
+            pill_density: default_pill_density(),
+            pill_border_glow: true,
+            motion_level: default_motion_level(),
+            sound_cues: false,
         }
     }
 }
@@ -510,6 +622,7 @@ impl PingPongJumpTracker {
             .iter()
             .filter(|s| {
                 !s.flags.archived
+                    && s.parent_session_id.is_none()
                     && ((s.status == SessionStatus::WaitingApproval
                         && s.approval_confidence == Some(ApprovalConfidence::Confirmed))
                         || s.status == SessionStatus::WaitingInput
@@ -522,7 +635,10 @@ impl PingPongJumpTracker {
             candidates = ordered_sessions
                 .iter()
                 .filter(|s| {
-                    !s.flags.archived && s.status == SessionStatus::Completed && s.flags.unread
+                    !s.flags.archived
+                        && s.parent_session_id.is_none()
+                        && s.status == SessionStatus::Completed
+                        && s.flags.unread
                 })
                 .collect();
         }
@@ -1005,6 +1121,7 @@ impl TrackaEngine {
         };
 
         let _ = store.prune_expired_history(30, now_epoch_ms());
+        reconcile_subagent_links_and_ghosts(&store);
         let data_dir = config.ingest.data_dir.clone();
         let ingest = IngestServer::start(config.ingest)?;
         let core = Arc::new(CoreShared {
@@ -1272,11 +1389,25 @@ impl TrackaEngine {
     }
 
     pub fn get_usage_report(&self, days: u32) -> UsageReportPayload {
+        self.get_usage_report_for_day(days, None)
+    }
+
+    pub fn get_usage_report_for_day(
+        &self,
+        days: u32,
+        selected_day_start_ms: Option<i64>,
+    ) -> UsageReportPayload {
         let pricing = PricingCatalog::load_from_data_dir(&self.core.data_dir);
         let tz_offset = current_local_tz_offset_ms();
         self.core
             .store
-            .query_usage_report(days, now_epoch_ms(), tz_offset, &pricing)
+            .query_usage_report_with_day(
+                days,
+                selected_day_start_ms,
+                now_epoch_ms(),
+                tz_offset,
+                &pricing,
+            )
             .unwrap_or_default()
     }
 
@@ -1286,11 +1417,50 @@ impl TrackaEngine {
         now_ms: i64,
         tz_offset_ms: i64,
     ) -> UsageReportPayload {
+        self.get_usage_report_for_day_at(days, None, now_ms, tz_offset_ms)
+    }
+
+    pub fn get_usage_report_for_day_at(
+        &self,
+        days: u32,
+        selected_day_start_ms: Option<i64>,
+        now_ms: i64,
+        tz_offset_ms: i64,
+    ) -> UsageReportPayload {
         let pricing = PricingCatalog::load_from_data_dir(&self.core.data_dir);
         self.core
             .store
-            .query_usage_report(days, now_ms, tz_offset_ms, &pricing)
+            .query_usage_report_with_day(days, selected_day_start_ms, now_ms, tz_offset_ms, &pricing)
             .unwrap_or_default()
+    }
+
+    pub fn save_custom_pill_avatar(&self, data_base64: &str) -> Result<String, String> {
+        let filename = save_custom_pill_avatar_in(&self.core.data_dir, data_base64)?;
+        let mut settings = self.get_settings();
+        settings.pill_custom_avatar_file = Some(filename.clone());
+        settings.pill_avatar = "custom_image".to_string();
+        self.update_settings(&settings)?;
+        load_custom_pill_avatar_data_url_in(&self.core.data_dir, Some(&filename))
+            .ok_or_else(|| "已保存头像但无法回读".to_string())
+    }
+
+    pub fn load_custom_pill_avatar(&self) -> Option<String> {
+        let settings = self.get_settings();
+        load_custom_pill_avatar_data_url_in(
+            &self.core.data_dir,
+            settings.pill_custom_avatar_file.as_deref(),
+        )
+    }
+
+    pub fn clear_custom_pill_avatar(&self) -> Result<AppSettings, String> {
+        clear_custom_pill_avatar_in(&self.core.data_dir);
+        let mut settings = self.get_settings();
+        settings.pill_custom_avatar_file = None;
+        if settings.pill_avatar == "custom_image" {
+            settings.pill_avatar = default_pill_avatar();
+        }
+        self.update_settings(&settings)?;
+        Ok(self.get_settings())
     }
 
     pub fn rescan_local_usage_logs(&self) -> usize {
@@ -1732,8 +1902,59 @@ impl Drop for TrackaEngine {
     }
 }
 
+/// Backfills missing `parent_session_id` links for pre-existing Antigravity subagent rows
+/// by inspecting line 0 of their transcripts, and silently archives empty `pid-*` ghost shells
+/// left behind by transient hook wrappers without a conversation ID.
+fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
+    let Ok(all_sessions) = store.list_sessions(true) else {
+        return;
+    };
+    for mut rec in all_sessions {
+        let mut changed = false;
+
+        if rec.agent == AgentKind::Antigravity && rec.parent_session_id.is_none() {
+            if let Some(ref tp) = rec.transcript_path {
+                if let Some((parent_id, role_opt)) = sniff_antigravity_parent_and_role(Path::new(tp))
+                {
+                    if parent_id != rec.session_id {
+                        rec.parent_session_id = Some(parent_id);
+                        rec.disambiguation_index = 0;
+                        rec.flags.unread = false;
+                        if rec.context.goal_source == tracka_protocol::GoalSource::FallbackWorkspace
+                            || rec.context.goal.is_none()
+                        {
+                            if let Some(role) = role_opt {
+                                rec.context.goal = Some(role);
+                                rec.context.goal_source = tracka_protocol::GoalSource::CleanedPrompt;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let is_empty_pid_ghost = !rec.flags.archived
+            && rec.status == SessionStatus::Completed
+            && rec.session_id.contains(":pid-")
+            && rec.transcript_path.is_none()
+            && rec.context.tool_call_count <= 1
+            && rec.context.modified_files.is_empty();
+        if is_empty_pid_ghost {
+            rec.status = SessionStatus::Archived;
+            rec.flags.archived = true;
+            rec.flags.unread = false;
+            changed = true;
+        }
+
+        if changed {
+            let _ = store.upsert_session(&rec);
+        }
+    }
+}
+
 fn is_notifiable_session(s: &SessionRecord) -> bool {
-    if s.flags.muted || s.flags.archived {
+    if s.flags.muted || s.flags.archived || s.parent_session_id.is_some() {
         return false;
     }
     match s.status {
@@ -1758,4 +1979,151 @@ pub fn default_adapters() -> HashMap<AgentKind, Box<dyn AgentAdapter>> {
 
 pub fn default_phase1_adapters() -> HashMap<AgentKind, Box<dyn AgentAdapter>> {
     default_adapters()
+}
+
+// ---------------------------------------------------------------------------
+// Secure Custom Pill Avatar Storage (Zero-Dep Base64 + Magic Byte Allowlist)
+// ---------------------------------------------------------------------------
+
+pub const MAX_CUSTOM_AVATAR_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn sanitize_avatar_filename(raw: &str) -> Option<String> {
+    match raw.trim() {
+        "custom.png" => Some("custom.png".to_string()),
+        "custom.jpg" => Some("custom.jpg".to_string()),
+        "custom.gif" => Some("custom.gif".to_string()),
+        "custom.webp" => Some("custom.webp".to_string()),
+        _ => None,
+    }
+}
+
+/// Sniffs magic bytes for safe raster image formats only (PNG, JPEG, GIF, WebP).
+/// Explicitly rejects SVG/HTML/arbitrary payloads to prevent XSS inside WKWebView/WebView2.
+pub fn sniff_safe_raster_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() < 12 || bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
+        return None;
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("custom.png", "image/png"));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("custom.jpg", "image/jpeg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("custom.gif", "image/gif"));
+    }
+    if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("custom.webp", "image/webp"));
+    }
+    None
+}
+
+fn decode_base64_clean(raw: &str) -> Result<Vec<u8>, String> {
+    // Strip optional `data:image/...;base64,` prefix if supplied by FileReader.readAsDataURL
+    let payload = match raw.trim().split_once(";base64,") {
+        Some((_, b64)) => b64,
+        None => raw.trim(),
+    };
+    let clean: Vec<u8> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return Err("无效的 Base64 图片数据".to_string());
+    }
+    // Pre-check max decoded length before allocating
+    let approx_len = (clean.len() / 4) * 3;
+    if approx_len > MAX_CUSTOM_AVATAR_BYTES + 4 {
+        return Err("自定义头像大小不能超过 2 MB".to_string());
+    }
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("图片 Base64 包含非法字符".to_string()),
+        }
+    };
+    let mut out = Vec::with_capacity(approx_len);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("无效的 Base64 填充".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn save_custom_pill_avatar_in(data_dir: &Path, data_base64: &str) -> Result<String, String> {
+    let bytes = decode_base64_clean(data_base64)?;
+    if bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
+        return Err("自定义头像大小不能超过 2 MB".to_string());
+    }
+    let Some((filename, _mime)) = sniff_safe_raster_image(&bytes) else {
+        return Err("仅支持 PNG / JPG / GIF / WebP 格式图片（出于安全限制不支持 SVG）".to_string());
+    };
+    let avatars_dir = data_dir.join("avatars");
+    fs::create_dir_all(&avatars_dir).map_err(|e| format!("创建头像目录失败: {e}"))?;
+    clear_custom_pill_avatar_in(data_dir);
+    let final_path = avatars_dir.join(filename);
+    let tmp_path = avatars_dir.join(format!("{filename}.tmp"));
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入头像临时文件失败: {e}"))?;
+    tracka_protocol::atomic_replace_file(&tmp_path, &final_path)
+        .map_err(|e| format!("落盘自定义头像失败: {e}"))?;
+    Ok(filename.to_string())
+}
+
+pub fn load_custom_pill_avatar_data_url_in(
+    data_dir: &Path,
+    filename: Option<&str>,
+) -> Option<String> {
+    let safe_name = sanitize_avatar_filename(filename?)?;
+    let path = data_dir.join("avatars").join(&safe_name);
+    let bytes = fs::read(&path).ok()?;
+    let (_, mime) = sniff_safe_raster_image(&bytes)?;
+    Some(format!(
+        "data:{mime};base64,{}",
+        encode_base64_standard(&bytes)
+    ))
+}
+
+pub fn clear_custom_pill_avatar_in(data_dir: &Path) {
+    let avatars_dir = data_dir.join("avatars");
+    for candidate in ["custom.png", "custom.jpg", "custom.gif", "custom.webp"] {
+        let _ = fs::remove_file(avatars_dir.join(candidate));
+    }
 }

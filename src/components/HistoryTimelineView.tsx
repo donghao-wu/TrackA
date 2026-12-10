@@ -9,12 +9,14 @@ import { copyTextToClipboard } from "../utils/clipboard";
 import {
   AgentLogo,
   CheckIcon,
+  ChevronDownIcon,
   CopyIcon,
   JumpIcon,
   NoteIcon,
   SearchIcon,
   TrashIcon,
 } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 
 function formatDayBucket(epochMs: number): string {
   const d = new Date(epochMs);
@@ -75,9 +77,13 @@ const INITIAL_FOLD_COUNT = 8;
 export function HistoryTimelineView({
   liveSignal,
   llmEnabled = false,
+  externalProjectFilter = null,
+  onConsumeExternalProject,
 }: {
   liveSignal: number;
   llmEnabled?: boolean;
+  externalProjectFilter?: string | null;
+  onConsumeExternalProject?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("");
@@ -89,6 +95,14 @@ export function HistoryTimelineView({
     "today",
   );
   const [exportingDigest, setExportingDigest] = useState(false);
+  const [collapsedDays, setCollapsedDays] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (externalProjectFilter) {
+      setProjectFilter(externalProjectFilter);
+      onConsumeExternalProject?.();
+    }
+  }, [externalProjectFilter, onConsumeExternalProject]);
 
   useEffect(() => {
     void invoke<SessionRecord[]>("cmd_search_history", {
@@ -97,9 +111,9 @@ export function HistoryTimelineView({
       project: null,
     })
       .then((all) => {
-        const names = Array.from(new Set(all.map((r) => r.project_name))).sort(
-          (a, b) => a.localeCompare(b),
-        );
+        const names = Array.from(
+          new Set(all.filter((r) => !r.parent_session_id).map((r) => r.project_name)),
+        ).sort((a, b) => a.localeCompare(b));
         setAllProjects(names);
       })
       .catch(() => {});
@@ -118,12 +132,28 @@ export function HistoryTimelineView({
     return () => window.clearTimeout(timer);
   }, [query, projectFilter, liveSignal]);
 
+  const { rootRecords, subagentCountByParent } = useMemo(() => {
+    const roots: SessionRecord[] = [];
+    const childCounts = new Map<string, number>();
+    for (const r of records) {
+      if (r.parent_session_id) {
+        childCounts.set(
+          r.parent_session_id,
+          (childCounts.get(r.parent_session_id) ?? 0) + 1,
+        );
+      } else {
+        roots.push(r);
+      }
+    }
+    return { rootRecords: roots, subagentCountByParent: childCounts };
+  }, [records]);
+
   const groupedByDay = useMemo(() => {
     const buckets: {
       day: string;
       items: { rec: SessionRecord; flatIdx: number }[];
     }[] = [];
-    records.forEach((rec, flatIdx) => {
+    rootRecords.forEach((rec, flatIdx) => {
       const day = formatDayBucket(rec.status_changed_at_ms);
       const last = buckets[buckets.length - 1];
       if (last && last.day === day) {
@@ -133,7 +163,7 @@ export function HistoryTimelineView({
       }
     });
     return buckets;
-  }, [records]);
+  }, [rootRecords]);
 
   const handleCopySummary = async (sessionId: string) => {
     try {
@@ -257,7 +287,7 @@ export function HistoryTimelineView({
             {feedback ? (
               <span style={{ color: "var(--st-done)" }}>{feedback}</span>
             ) : (
-              `近 30 天 · ${records.length} 条`
+              `近 30 天 · ${rootRecords.length} 条`
             )}
           </span>
           <div className="flex shrink-0 items-center gap-1">
@@ -311,172 +341,213 @@ export function HistoryTimelineView({
             暂无匹配的 30 天记录
           </div>
         ) : (
-          groupedByDay.map((bucket) => (
-            <section key={bucket.day}>
-              <div
-                className="sticky top-0 z-10 flex items-center justify-between px-3.5 py-1.5 text-[10.5px] font-medium backdrop-blur-md"
-                style={{
-                  background: "var(--well)",
-                  borderBottom: "1px solid var(--hairline)",
-                  color: "var(--ink-3)",
-                }}
-              >
-                <span>{bucket.day}</span>
-                <span className="font-mono-tabular">{bucket.items.length}</span>
-              </div>
+          groupedByDay.map((bucket) => {
+            const isCollapsed = Boolean(collapsedDays[bucket.day]);
+            return (
+              <section key={bucket.day}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedDays((prev) => ({
+                      ...prev,
+                      [bucket.day]: !prev[bucket.day],
+                    }))
+                  }
+                  className="hud-row-interactive sticky top-0 z-10 flex w-full cursor-pointer items-center justify-between px-3.5 py-1.5 text-left text-[10.5px] font-medium backdrop-blur-md"
+                  style={{
+                    background: "var(--well)",
+                    borderBottom: "1px solid var(--hairline)",
+                    color: "var(--ink-3)",
+                  }}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <span
+                      className="hud-chevron inline-flex"
+                      data-open={!isCollapsed ? "true" : "false"}
+                    >
+                      <ChevronDownIcon size={10} />
+                    </span>
+                    <span>{bucket.day}</span>
+                  </span>
+                  <span className="font-mono-tabular">{bucket.items.length}</span>
+                </button>
 
-              {bucket.items.map(({ rec: s, flatIdx }) => {
-                const vis = historyStatusVisual(s);
-                const isActive = !s.flags.archived && s.status !== "ARCHIVED";
-                const deferredClass =
-                  flatIdx >= INITIAL_FOLD_COUNT ? "history-deferred" : "";
+                <div className="accordion-shell" data-open={!isCollapsed ? "true" : "false"}>
+                  <div className="accordion-inner">
+                    {!isCollapsed &&
+                      bucket.items.map(({ rec: s, flatIdx }) => {
+                        const vis = historyStatusVisual(s);
+                        const isActive = !s.flags.archived && s.status !== "ARCHIVED";
+                        const deferredClass =
+                          flatIdx >= INITIAL_FOLD_COUNT ? "history-deferred" : "";
 
-                return (
-                  <div
-                    key={s.session_id}
-                    className={`px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)] ${deferredClass}`}
-                    style={{ borderBottom: "1px solid var(--hairline)" }}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span
-                          className="font-mono-tabular shrink-0 text-[10.5px]"
-                          style={{ color: "var(--ink-3)" }}
-                        >
-                          {formatClock(s.status_changed_at_ms)}
-                        </span>
-                        <span
-                          className={`led-dot ${vis.ledClass}`}
-                          title={vis.label}
-                        />
-                        <span
-                          className="truncate text-[12px] font-semibold"
-                          style={{ color: "var(--ink)" }}
-                        >
-                          {s.project_name}
-                        </span>
-                        {s.git_branch && (
-                          <span
-                            className="font-mono-tabular truncate text-[10.5px]"
-                            style={{ color: "var(--ink-3)" }}
+                        return (
+                          <div
+                            key={s.session_id}
+                            className={`hud-row-interactive group px-3.5 py-2.5 ${deferredClass}`}
+                            style={{ borderBottom: "1px solid var(--hairline)" }}
                           >
-                            ({s.git_branch})
-                          </span>
-                        )}
-                      </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="font-mono-tabular shrink-0 text-[10.5px]"
+                                  style={{ color: "var(--ink-3)" }}
+                                >
+                                  {formatClock(s.status_changed_at_ms)}
+                                </span>
+                                <HudTooltip content={vis.label} placement="top">
+                                  <span className={`led-dot ${vis.ledClass}`} />
+                                </HudTooltip>
+                                <HudTooltip
+                                  content={
+                                    projectFilter === s.project_name
+                                      ? "点击清除项目筛选"
+                                      : `点击按「${s.project_name}」筛选历史`
+                                  }
+                                  placement="top"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setProjectFilter((cur) =>
+                                        cur === s.project_name ? "" : s.project_name,
+                                      )
+                                    }
+                                    className="cursor-pointer truncate text-left text-[12px] font-semibold transition-colors hover:text-[var(--accent)]"
+                                    style={{ color: "var(--ink)" }}
+                                  >
+                                    {s.project_name}
+                                  </button>
+                                </HudTooltip>
+                                {s.git_branch && (
+                                  <span
+                                    className="font-mono-tabular truncate text-[10.5px]"
+                                    style={{ color: "var(--ink-3)" }}
+                                  >
+                                    ({s.git_branch})
+                                  </span>
+                                )}
+                              </div>
 
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        {s.environment.type === "wsl" && (
-                          <span
-                            className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
-                            style={{
-                              background: "var(--well)",
-                              border: "1px solid var(--hairline)",
-                              color: "var(--ink-2)",
-                            }}
-                          >
-                            WSL:{s.environment.distro || "Linux"}
-                          </span>
-                        )}
-                        <span title={formatAgentLabel(s.agent)}>
-                          <AgentLogo agent={s.agent} size={14} />
-                        </span>
-                      </div>
-                    </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {s.environment.type === "wsl" && (
+                                  <span
+                                    className="font-mono-tabular rounded px-1 py-px text-[9.5px]"
+                                    style={{
+                                      background: "var(--well)",
+                                      border: "1px solid var(--hairline)",
+                                      color: "var(--ink-2)",
+                                    }}
+                                  >
+                                    WSL:{s.environment.distro || "Linux"}
+                                  </span>
+                                )}
+                                <HudTooltip content={formatAgentLabel(s.agent)} placement="top">
+                                  <span className="inline-flex items-center">
+                                    <AgentLogo agent={s.agent} size={14} />
+                                  </span>
+                                </HudTooltip>
+                              </div>
+                            </div>
 
-                    {s.context.goal && (
-                      <p
-                        className="mt-1 line-clamp-2 text-[11.5px] leading-snug"
-                        style={{ color: "var(--ink-2)" }}
-                      >
-                        {s.context.goal}
-                      </p>
-                    )}
+                            {s.context.goal && (
+                              <p
+                                className="mt-1 line-clamp-2 text-[11.5px] leading-snug"
+                                style={{ color: "var(--ink-2)" }}
+                              >
+                                {s.context.goal}
+                              </p>
+                            )}
 
-                    {s.context.user_note && (
-                      <div
-                        className="mt-1 flex items-center gap-1.5 text-[11px]"
-                        style={{ color: "var(--ink)" }}
-                      >
-                        <NoteIcon size={11} className="shrink-0 opacity-70" />
-                        <span className="truncate">{s.context.user_note}</span>
-                      </div>
-                    )}
+                            {s.context.user_note && (
+                              <div
+                                className="mt-1 flex items-center gap-1.5 text-[11px]"
+                                style={{ color: "var(--ink)" }}
+                              >
+                                <NoteIcon size={11} className="shrink-0 opacity-70" />
+                                <span className="truncate">{s.context.user_note}</span>
+                              </div>
+                            )}
 
-                    {s.context.last_agent_conclusion && (
-                      <p
-                        className="mt-1 line-clamp-1 pl-2 text-[11px]"
-                        style={{
-                          borderLeft: "2px solid var(--hairline)",
-                          color: "var(--ink-3)",
-                        }}
-                      >
-                        {s.context.last_agent_conclusion}
-                      </p>
-                    )}
+                            {s.context.last_agent_conclusion && (
+                              <p
+                                className="mt-1 line-clamp-1 pl-2 text-[11px]"
+                                style={{
+                                  borderLeft: "2px solid var(--hairline)",
+                                  color: "var(--ink-3)",
+                                }}
+                              >
+                                {s.context.last_agent_conclusion}
+                              </p>
+                            )}
 
-                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]">
-                      <span
-                        className="font-mono-tabular"
-                        style={{ color: "var(--ink-3)" }}
-                      >
-                        {s.context.tool_call_count} tools ·{" "}
-                        {s.context.modified_files.length} files
-                      </span>
+                            <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                              <span
+                                className="font-mono-tabular"
+                                style={{ color: "var(--ink-3)" }}
+                              >
+                                {s.context.tool_call_count} tools ·{" "}
+                                {s.context.modified_files.length} files
+                                {(subagentCountByParent.get(s.session_id) ?? 0) > 0
+                                  ? ` · ${subagentCountByParent.get(s.session_id)} 子代理`
+                                  : ""}
+                              </span>
 
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopySummary(s.session_id)}
-                          className="inline-flex h-5.5 cursor-pointer items-center gap-1 rounded px-1.5 transition-colors hover:bg-[var(--well)]"
-                          style={{
-                            color:
-                              copiedId === s.session_id
-                                ? "var(--st-done)"
-                                : "var(--ink-2)",
-                          }}
-                          title="复制脱敏 Markdown 上下文摘要"
-                        >
-                          {copiedId === s.session_id ? (
-                            <CheckIcon size={11} />
-                          ) : (
-                            <CopyIcon size={11} />
-                          )}
-                          <span>
-                            {copiedId === s.session_id ? "已复制" : "复制摘要"}
-                          </span>
-                        </button>
+                              <div className="flex items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopySummary(s.session_id)}
+                                  className="hud-btn inline-flex h-5.5 cursor-pointer items-center gap-1 rounded px-1.5"
+                                  style={{
+                                    color:
+                                      copiedId === s.session_id
+                                        ? "var(--st-done)"
+                                        : "var(--ink-2)",
+                                  }}
+                                >
+                                  {copiedId === s.session_id ? (
+                                    <CheckIcon size={11} />
+                                  ) : (
+                                    <CopyIcon size={11} />
+                                  )}
+                                  <span>
+                                    {copiedId === s.session_id ? "已复制" : "复制摘要"}
+                                  </span>
+                                </button>
 
-                        {isActive && (
-                          <button
-                            type="button"
-                            onClick={() => void handleJump(s.session_id)}
-                            className="inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded px-1.5 transition-colors hover:bg-[var(--accent-soft)]"
-                            style={{ color: "var(--accent)" }}
-                            title="跳回窗口"
-                          >
-                            <span>跳回</span>
-                            <JumpIcon size={10} />
-                          </button>
-                        )}
+                                {isActive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleJump(s.session_id)}
+                                    className="hud-btn inline-flex h-5.5 cursor-pointer items-center gap-0.5 rounded px-1.5 hover:bg-[var(--accent-soft)]"
+                                    style={{ color: "var(--accent)" }}
+                                  >
+                                    <span>跳回</span>
+                                    <JumpIcon size={10} />
+                                  </button>
+                                )}
 
-                        <button
-                          type="button"
-                          onClick={() => void handleDelete(s.session_id)}
-                          className="flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--st-error-soft)] hover:text-[var(--st-error)]"
-                          style={{ color: "var(--ink-3)" }}
-                          title="删除记录"
-                          aria-label="删除历史记录"
-                        >
-                          <TrashIcon size={11} />
-                        </button>
-                      </div>
-                    </div>
+                                <HudTooltip content="删除记录" placement="top">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDelete(s.session_id)}
+                                    className="hud-icon-btn flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded hover:bg-[var(--st-error-soft)] hover:text-[var(--st-error)]"
+                                    style={{ color: "var(--ink-3)" }}
+                                    aria-label="删除历史记录"
+                                  >
+                                    <TrashIcon size={11} />
+                                  </button>
+                                </HudTooltip>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                   </div>
-                );
-              })}
-            </section>
-          ))
+                </div>
+              </section>
+            );
+          })
         )}
       </div>
     </div>

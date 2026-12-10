@@ -9,7 +9,7 @@ pub mod installer;
 pub mod risk;
 pub mod wsl;
 
-pub use antigravity::AntigravityAdapter;
+pub use antigravity::{sniff_antigravity_parent_and_role, AntigravityAdapter};
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::CursorAdapter;

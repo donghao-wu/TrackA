@@ -415,10 +415,14 @@ pub struct UsageDailyBucket {
     pub day_label: String,
     pub day_start_ms: i64,
     pub uncached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub turn_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +458,10 @@ pub struct UsageReportPayload {
     pub daily_trend: Vec<UsageDailyBucket>,
     pub by_agent: Vec<UsageAgentRow>,
     pub by_project: Vec<UsageProjectRow>,
+    #[serde(default)]
+    pub selected_day_start_ms: Option<i64>,
+    #[serde(default)]
+    pub selected_day_label: Option<String>,
 }
 
 /// Emitted by Watchdog when an actionable or unread session exceeds its stale reminder threshold.

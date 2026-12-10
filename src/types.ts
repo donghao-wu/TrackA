@@ -113,6 +113,39 @@ export interface SessionsPayload {
   counts: SessionSummaryCounts;
 }
 
+export type NotificationStyleId = "island" | "both" | "native";
+export type PillStyleId = "capsule" | "orb" | "edge_dock" | "notch_island";
+export type PillAvatarId =
+  | "radar"
+  | "companion_eye"
+  | "companion_cat"
+  | "custom_image";
+export type PillDensityId = "standard" | "compact";
+export type MotionLevelId = "full" | "subtle" | "off";
+
+export type IslandStageMode = "resting" | "alert" | "peek" | "edge_expanded";
+
+export interface IslandStageResponse {
+  anchor_x: "left" | "center" | "right";
+  anchor_y: "top" | "bottom";
+  resting_w: number;
+  resting_h: number;
+  stage_w: number;
+  stage_h: number;
+  dock_edge: "left" | "right" | "top_center" | null;
+}
+
+export interface IslandTransitionPayload {
+  event_id: string;
+  session: SessionRecord;
+  previous_status: SessionRecord["status"] | null;
+  timestamp_ms: number;
+  suppressed_by_focus: boolean;
+  is_nag: boolean;
+  waited_ms: number | null;
+  is_simulation: boolean;
+}
+
 export interface AppSettings {
   dnd: boolean;
   notify_on_completed: boolean;
@@ -135,6 +168,17 @@ export interface AppSettings {
   llm_model: string;
   llm_cli_tool: string;
   llm_auto_summarize: boolean;
+  notification_style: NotificationStyleId;
+  island_auto_dismiss_secs: number;
+  island_hover_peek: boolean;
+  pill_style: PillStyleId;
+  pill_avatar: PillAvatarId;
+  pill_custom_avatar_file: string | null;
+  pill_idle_opacity: number;
+  pill_density: PillDensityId;
+  pill_border_glow: boolean;
+  motion_level: MotionLevelId;
+  sound_cues: boolean;
 }
 
 export interface UsageTotals {
@@ -153,10 +197,12 @@ export interface UsageDailyBucket {
   day_label: string;
   day_start_ms: number;
   uncached_input_tokens: number;
+  cache_write_tokens?: number;
   cache_read_tokens: number;
   output_tokens: number;
   total_tokens: number;
   estimated_cost_usd: number;
+  turn_count?: number;
 }
 
 export interface UsageAgentRow {
@@ -189,6 +235,8 @@ export interface UsageReportPayload {
   daily_trend: UsageDailyBucket[];
   by_agent: UsageAgentRow[];
   by_project: UsageProjectRow[];
+  selected_day_start_ms?: number | null;
+  selected_day_label?: string | null;
 }
 
 export interface InstantJumpResult {

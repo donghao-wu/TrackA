@@ -443,11 +443,21 @@ pub fn reconcile_active_sessions(
             if !is_wsl {
                 if let Some(agent_pid) = rec.host_window.agent_pid {
                     if proc_snap.snapshot_valid && !proc_snap.is_alive(agent_pid) {
-                        rec.status = SessionStatus::Completed;
+                        let is_empty_pid_ghost = rec.session_id.contains(":pid-")
+                            && rec.transcript_path.is_none()
+                            && rec.context.tool_call_count <= 1
+                            && rec.context.modified_files.is_empty();
+                        if is_empty_pid_ghost {
+                            rec.status = SessionStatus::Archived;
+                            rec.flags.archived = true;
+                            rec.flags.unread = false;
+                        } else {
+                            rec.status = SessionStatus::Completed;
+                            rec.status_reason = Some("宿主进程已退出".to_string());
+                        }
                         rec.approval_confidence = None;
                         rec.risk_level = None;
                         rec.active_subagent_count = 0;
-                        rec.status_reason = Some("宿主进程已退出".to_string());
                         rec.status_changed_at_ms = now_ms;
                         dirty = true;
                     } else if proc_snap.has_active_descendant(agent_pid) {
@@ -515,7 +525,8 @@ pub fn reconcile_active_sessions(
         }
 
         // 3) PRD §5 Stale Nag Scheduler (fires at most once per waiting/unread state until reset)
-        if !rec.nag_sent && !rec.flags.muted {
+        // Skip child subagents so parallel workers never spam nag alerts.
+        if !rec.nag_sent && !rec.flags.muted && rec.parent_session_id.is_none() {
             let waited_ms = now_ms.saturating_sub(rec.status_changed_at_ms);
             let threshold_opt = match rec.status {
                 SessionStatus::WaitingApproval

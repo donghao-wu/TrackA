@@ -1,9 +1,9 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,14 +26,15 @@ use tracka_engine::{
     TrackaEngine,
 };
 use tracka_platform::{
-    create_platform_bridge, foreground_matches_session, FocusOutcome, ForegroundInfo,
-    PlatformBridge,
+    create_platform_bridge, foreground_matches_session, DockSide, FocusOutcome, ForegroundInfo,
+    IslandAnchorX, IslandAnchorY, PlatformBridge,
 };
 use tracka_protocol::{
     clear_wake_slot_in, is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir,
-    write_launcher_config_in, AgentKind, CommandRiskLevel, EnvContext, GitDiffSnapshot,
-    LauncherConfig, LlmKeyStatus, LlmTestResult, MemoryAnchor, RawHookEnvelope, SessionRecord,
-    SessionStatus, SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
+    write_launcher_config_in, AgentKind, ApprovalConfidence, CommandRiskLevel, ContextSnapshot,
+    EnvContext, GitDiffSnapshot, GoalSource, HostWindowRef, LauncherConfig, LlmKeyStatus,
+    LlmTestResult, MemoryAnchor, RawHookEnvelope, SessionFlags, SessionRecord, SessionStatus,
+    SessionSummaryCounts, StaleNagEvent, UsageReportPayload,
 };
 
 const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -142,7 +143,7 @@ fn canonical_calm_physical_dims(scale: f64) -> (u32, u32) {
 fn count_distinct_active_agents(engine: &TrackaEngine) -> usize {
     let mut set = std::collections::HashSet::new();
     for s in engine.list_sessions(false) {
-        if !s.flags.archived {
+        if !s.flags.archived && s.parent_session_id.is_none() {
             set.insert(s.agent.as_str().to_ascii_lowercase());
         }
     }
@@ -150,24 +151,54 @@ fn count_distinct_active_agents(engine: &TrackaEngine) -> usize {
 }
 
 fn desired_pill_physical_dims(scale: f64, engine: &TrackaEngine) -> (u32, u32) {
+    let settings = engine.get_settings();
     let distinct = count_distinct_active_agents(engine);
     let visible = distinct.min(4);
     let has_overflow = distinct > 4;
+    let is_compact = settings.pill_density == "compact";
+    let is_alert = should_expand_alert_pill(engine);
 
-    let (logical_w, logical_h) = if should_expand_alert_pill(engine) {
-        let extra = if visible > 1 {
-            ((visible - 1) as f64) * 32.0 + if has_overflow { 24.0 } else { 0.0 }
-        } else {
-            0.0
-        };
-        (PILL_ALERT_LOGICAL_W + extra, PILL_ALERT_LOGICAL_H)
-    } else if visible == 0 {
-        (92.0, PILL_CALM_LOGICAL_H)
-    } else {
-        let w = 110.0
-            + ((visible - 1) as f64) * 36.0
-            + if has_overflow { 26.0 } else { 0.0 };
-        (w, PILL_CALM_LOGICAL_H)
+    let (logical_w, logical_h) = match settings.pill_style.as_str() {
+        "orb" => (46.0, 46.0),
+        "edge_dock" => (14.0, 68.0),
+        "notch_island" => {
+            if is_compact {
+                (96.0, 32.0)
+            } else if is_alert {
+                (238.0, 34.0)
+            } else if visible == 0 {
+                (118.0, 32.0)
+            } else {
+                let w = 128.0
+                    + ((visible - 1) as f64) * 32.0
+                    + if has_overflow { 24.0 } else { 0.0 };
+                (w.min(238.0), 32.0)
+            }
+        }
+        _ => {
+            // Classic floating capsule
+            if is_compact {
+                if is_alert {
+                    (218.0, 40.0)
+                } else {
+                    (78.0, PILL_CALM_LOGICAL_H)
+                }
+            } else if is_alert {
+                let extra = if visible > 1 {
+                    ((visible - 1) as f64) * 32.0 + if has_overflow { 24.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+                (PILL_ALERT_LOGICAL_W + extra, PILL_ALERT_LOGICAL_H)
+            } else if visible == 0 {
+                (92.0, PILL_CALM_LOGICAL_H)
+            } else {
+                let w = 110.0
+                    + ((visible - 1) as f64) * 36.0
+                    + if has_overflow { 26.0 } else { 0.0 };
+                (w, PILL_CALM_LOGICAL_H)
+            }
+        }
     };
 
     (
@@ -202,6 +233,56 @@ struct TrayHotkeyItems {
     toggle_pill: MenuItem<tauri::Wry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IslandStageMode {
+    Resting,
+    Alert,
+    Peek,
+    EdgeExpanded,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IslandStageResponse {
+    anchor_x: &'static str,
+    anchor_y: &'static str,
+    resting_w: u32,
+    resting_h: u32,
+    stage_w: u32,
+    stage_h: u32,
+    dock_edge: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IslandTransitionPayload {
+    event_id: String,
+    session: SessionRecord,
+    previous_status: Option<SessionStatus>,
+    timestamp_ms: i64,
+    suppressed_by_focus: bool,
+    is_nag: bool,
+    waited_ms: Option<i64>,
+    is_simulation: bool,
+}
+
+struct PillIslandState {
+    mode: IslandStageMode,
+    resting_rect: Option<(i32, i32, u32, u32)>,
+    suppress_move_save_until: Option<Instant>,
+    docked_side: Option<DockSide>,
+}
+
+impl Default for PillIslandState {
+    fn default() -> Self {
+        Self {
+            mode: IslandStageMode::Resting,
+            resting_rect: None,
+            suppress_move_save_until: None,
+            docked_side: None,
+        }
+    }
+}
+
 struct AppState {
     engine: Arc<TrackaEngine>,
     platform: Arc<dyn PlatformBridge>,
@@ -215,6 +296,8 @@ struct AppState {
     tray_hotkey_items: Mutex<Option<TrayHotkeyItems>>,
     jump_tracker: Arc<Mutex<PingPongJumpTracker>>,
     last_external_fg: Arc<Mutex<Option<ForegroundInfo>>>,
+    island_state: Arc<Mutex<PillIslandState>>,
+    island_event_seq: Arc<AtomicU64>,
 }
 
 fn format_hotkey_for_os_label(hotkey: &str) -> String {
@@ -638,8 +721,14 @@ fn cmd_export_handoff_markdown(
 }
 
 #[tauri::command]
-fn cmd_get_usage_report(state: State<'_, AppState>, days: Option<u32>) -> UsageReportPayload {
-    state.engine.get_usage_report(days.unwrap_or(1))
+fn cmd_get_usage_report(
+    state: State<'_, AppState>,
+    days: Option<u32>,
+    selected_day_start_ms: Option<i64>,
+) -> UsageReportPayload {
+    state
+        .engine
+        .get_usage_report_for_day(days.unwrap_or(1), selected_day_start_ms)
 }
 
 #[tauri::command]
@@ -799,13 +888,14 @@ fn cmd_update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let prev = state.engine.get_settings();
-    // Preserve authoritative pill_x / pill_y from SQLite so UI preference updates
-    // (theme, font, DND, notifications, hotkeys) never overwrite or teleport a dragged pill.
+    // Preserve authoritative window geometry & managed avatar filename from SQLite so UI
+    // preference updates never overwrite or teleport a dragged pill or drop the saved avatar.
     let mut merged = AppSettings {
         pill_x: prev.pill_x,
         pill_y: prev.pill_y,
         drawer_width: prev.drawer_width,
         drawer_height: prev.drawer_height,
+        pill_custom_avatar_file: prev.pill_custom_avatar_file.clone(),
         ..settings
     };
     merged.sanitize_appearance();
@@ -839,6 +929,9 @@ fn cmd_update_settings(
         refresh_tray_hotkey_labels(&state.tray_hotkey_items, &saved);
     }
 
+    let pill_style_changed =
+        prev.pill_style != saved.pill_style || prev.pill_density != saved.pill_density;
+
     // Restore pill visibility ONLY when `hide_pill_in_fullscreen` transitions true -> false while hidden
     let pill_currently_hidden = app
         .get_webview_window("pill")
@@ -850,6 +943,8 @@ fn cmd_update_settings(
         && pill_currently_hidden
     {
         show_pill_silently(&app, &state.engine, state.platform.as_ref());
+    } else if pill_style_changed {
+        reposition_pill_for_style(&app, &state.engine, state.platform.as_ref());
     } else {
         sync_pill_window_bounds(&app, &state.engine, state.platform.as_ref());
     }
@@ -960,7 +1055,391 @@ fn cmd_toggle_drawer(app: AppHandle, state: State<'_, AppState>) {
 fn cmd_hide_drawer(app: AppHandle) {
     if let Some(drawer) = app.get_webview_window("drawer") {
         let _ = drawer.hide();
+        let _ = app.emit("drawer:visibility_changed", false);
     }
+}
+
+#[tauri::command]
+fn cmd_get_drawer_visible(app: AppHandle) -> bool {
+    app.get_webview_window("drawer")
+        .and_then(|d| d.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn cmd_open_drawer_for_session(app: AppHandle, state: State<'_, AppState>, session_id: String) {
+    if let Some(drawer) = app.get_webview_window("drawer") {
+        if !drawer.is_visible().unwrap_or(false) {
+            toggle_drawer_window(&app, state.platform.as_ref());
+        } else if let Some(handle) = native_window_handle(&drawer) {
+            if !state.platform.show_and_focus_drawer(handle).unwrap_or(false) {
+                let _ = drawer.set_focus();
+            }
+        } else {
+            let _ = drawer.set_focus();
+        }
+        let _ = app.emit("drawer:focus_session", session_id);
+    }
+}
+
+#[tauri::command]
+fn cmd_save_pill_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    data_base64: String,
+) -> Result<String, String> {
+    let data_url = state.engine.save_custom_pill_avatar(&data_base64)?;
+    let saved = state.engine.get_settings();
+    let _ = app.emit("settings:updated", &saved);
+    let _ = app.emit("pill:avatar_updated", &data_url);
+    Ok(data_url)
+}
+
+#[tauri::command]
+fn cmd_load_pill_avatar(state: State<'_, AppState>) -> Option<String> {
+    state.engine.load_custom_pill_avatar()
+}
+
+#[tauri::command]
+fn cmd_clear_pill_avatar(app: AppHandle, state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let saved = state.engine.clear_custom_pill_avatar()?;
+    let _ = app.emit("settings:updated", &saved);
+    let _ = app.emit("pill:avatar_updated", Option::<String>::None);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn cmd_get_pill_dock_info(state: State<'_, AppState>) -> Option<String> {
+    let settings = state.engine.get_settings();
+    if settings.pill_style == "notch_island" {
+        return Some("top_center".to_string());
+    }
+    if settings.pill_style == "edge_dock" {
+        let side = state
+            .island_state
+            .lock()
+            .ok()
+            .and_then(|g| g.docked_side)
+            .unwrap_or(DockSide::Right);
+        return Some(match side {
+            DockSide::Left => "left".to_string(),
+            DockSide::Right => "right".to_string(),
+        });
+    }
+    None
+}
+
+#[tauri::command]
+fn cmd_set_pill_island_bounds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: IslandStageMode,
+    width: u32,
+    height: u32,
+) -> Result<IslandStageResponse, String> {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return Err("未找到胶囊窗口".to_string());
+    };
+    if !pill_is_visible(&pill, state.platform.as_ref()) {
+        show_pill_silently(&app, &state.engine, state.platform.as_ref());
+    }
+
+    let settings = state.engine.get_settings();
+    let scale = window_coord_scale(&pill);
+    let stage_w = ((width.clamp(40, 440) as f64) * scale).round() as u32;
+    let stage_h = ((height.clamp(30, 320) as f64) * scale).round() as u32;
+
+    let (resting_x, resting_y, resting_w, resting_h, dock_edge) = {
+        let mut guard = state
+            .island_state
+            .lock()
+            .map_err(|_| "island_state lock poisoned".to_string())?;
+        let base = if let Some(saved) = guard.resting_rect {
+            saved
+        } else {
+            let cur_pos = window_outer_pos_coords(&pill);
+            let cur_sz = window_outer_size_coords(&pill);
+            let fallback = compute_pill_initial_bounds(&pill, &state.engine, state.platform.as_ref());
+            let rect = match (cur_pos, cur_sz) {
+                (Some((px, py)), Some((pw, ph))) => (px, py, pw, ph),
+                _ => fallback,
+            };
+            guard.resting_rect = Some(rect);
+            rect
+        };
+        guard.mode = mode;
+        guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
+        let dock_edge = match settings.pill_style.as_str() {
+            "notch_island" => Some("top_center"),
+            "edge_dock" => Some(match guard.docked_side.unwrap_or(DockSide::Right) {
+                DockSide::Left => "left",
+                DockSide::Right => "right",
+            }),
+            _ => None,
+        };
+        (base.0, base.1, base.2, base.3, dock_edge)
+    };
+
+    let force_center = settings.pill_style == "notch_island";
+    let allow_flush = settings.pill_style == "notch_island" || settings.pill_style == "edge_dock";
+    let geo = state.platform.compute_island_stage(
+        resting_x,
+        resting_y,
+        resting_w,
+        resting_h,
+        stage_w,
+        stage_h,
+        force_center,
+        allow_flush,
+    );
+
+    if let Some(handle) = native_window_handle(&pill) {
+        let _ = state
+            .platform
+            .resize_and_move_non_activating_pill(handle, geo.x, geo.y, geo.w, geo.h);
+    } else {
+        set_window_pos_coords(&pill, geo.x, geo.y);
+        set_window_size_coords(&pill, geo.w, geo.h);
+    }
+
+    Ok(IslandStageResponse {
+        anchor_x: match geo.anchor_x {
+            IslandAnchorX::Left => "left",
+            IslandAnchorX::Center => "center",
+            IslandAnchorX::Right => "right",
+        },
+        anchor_y: match geo.anchor_y {
+            IslandAnchorY::Top => "top",
+            IslandAnchorY::Bottom => "bottom",
+        },
+        resting_w: ((resting_w as f64) / scale).round() as u32,
+        resting_h: ((resting_h as f64) / scale).round() as u32,
+        stage_w: ((geo.w as f64) / scale).round() as u32,
+        stage_h: ((geo.h as f64) / scale).round() as u32,
+        dock_edge,
+    })
+}
+
+#[tauri::command]
+fn cmd_restore_pill_resting_bounds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<IslandStageResponse, String> {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return Err("未找到胶囊窗口".to_string());
+    };
+
+    let settings = state.engine.get_settings();
+    let scale = window_coord_scale(&pill);
+    let (target_w, target_h) = desired_pill_physical_dims(scale, &state.engine);
+
+    let (saved_rect, docked_side) = {
+        let mut guard = state
+            .island_state
+            .lock()
+            .map_err(|_| "island_state lock poisoned".to_string())?;
+        let rect = guard.resting_rect.take();
+        guard.mode = IslandStageMode::Resting;
+        guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
+        (rect, guard.docked_side)
+    };
+
+    let (rx, ry, next_dock_side) = match settings.pill_style.as_str() {
+        "notch_island" => {
+            let (nx, ny) = state.platform.compute_notch_island(target_w, target_h);
+            (nx, ny, None)
+        }
+        "edge_dock" => {
+            let (bx, by) = saved_rect
+                .map(|r| (r.0, r.1))
+                .or_else(|| window_outer_pos_coords(&pill))
+                .unwrap_or((16, 120));
+            let (dx, dy, side) =
+                state
+                    .platform
+                    .compute_edge_dock(bx, by, target_w, target_h, docked_side);
+            (dx, dy, Some(side))
+        }
+        _ => {
+            if let Some((ox, oy, ow, oh)) = saved_rect {
+                let (nx, ny) = if ow.abs_diff(target_w) > 2 || oh.abs_diff(target_h) > 2 {
+                    state
+                        .platform
+                        .compute_morphed_pill_pos(ox, oy, ow, oh, target_w, target_h)
+                } else {
+                    state
+                        .platform
+                        .clamp_to_visible_monitors(ox, oy, target_w, target_h)
+                };
+                (nx, ny, None)
+            } else {
+                let (ix, iy, _, _) =
+                    compute_pill_initial_bounds(&pill, &state.engine, state.platform.as_ref());
+                (ix, iy, None)
+            }
+        }
+    };
+
+    if let Ok(mut guard) = state.island_state.lock() {
+        if let Some(side) = next_dock_side {
+            guard.docked_side = Some(side);
+        }
+    }
+
+    if pill_is_visible(&pill, state.platform.as_ref()) {
+        if let Some(handle) = native_window_handle(&pill) {
+            let _ = state
+                .platform
+                .resize_and_move_non_activating_pill(handle, rx, ry, target_w, target_h);
+        } else {
+            set_window_pos_coords(&pill, rx, ry);
+            set_window_size_coords(&pill, target_w, target_h);
+        }
+    }
+
+    let dock_edge = match settings.pill_style.as_str() {
+        "notch_island" => Some("top_center"),
+        "edge_dock" => Some(match next_dock_side.or(docked_side).unwrap_or(DockSide::Right) {
+            DockSide::Left => "left",
+            DockSide::Right => "right",
+        }),
+        _ => None,
+    };
+
+    let logical_w = ((target_w as f64) / scale).round() as u32;
+    let logical_h = ((target_h as f64) / scale).round() as u32;
+    Ok(IslandStageResponse {
+        anchor_x: match dock_edge {
+            Some("top_center") => "center",
+            Some("left") => "left",
+            _ => "right",
+        },
+        anchor_y: "top",
+        resting_w: logical_w,
+        resting_h: logical_h,
+        stage_w: logical_w,
+        stage_h: logical_h,
+        dock_edge,
+    })
+}
+
+#[tauri::command]
+fn cmd_simulate_island_alert(app: AppHandle, state: State<'_, AppState>, kind: Option<String>) {
+    let now = now_epoch_ms();
+    let mode = kind
+        .as_deref()
+        .unwrap_or("approval")
+        .trim()
+        .to_ascii_lowercase();
+    let (status, prev_status, risk, reason, conclusion, agent) = match mode.as_str() {
+        "completed" => (
+            SessionStatus::Completed,
+            Some(SessionStatus::Running),
+            None,
+            Some("已完成重构并通过全部 48 项单元测试".to_string()),
+            Some("已更新 4 个模块并清理遗留警告，可直接审查合入".to_string()),
+            AgentKind::ClaudeCode,
+        ),
+        "high_risk" => (
+            SessionStatus::WaitingApproval,
+            Some(SessionStatus::Running),
+            Some(CommandRiskLevel::High),
+            Some("请求执行: git reset --hard HEAD~2 && rm -rf dist/".to_string()),
+            None,
+            AgentKind::CodexCli,
+        ),
+        "error" => (
+            SessionStatus::Error,
+            Some(SessionStatus::Running),
+            None,
+            Some("编译检查失败：src-tauri/src/lib.rs 存在未解析符号".to_string()),
+            None,
+            AgentKind::Cursor,
+        ),
+        _ => (
+            SessionStatus::WaitingApproval,
+            Some(SessionStatus::Running),
+            Some(CommandRiskLevel::Medium),
+            Some("请求执行: npm run build && cargo test --workspace".to_string()),
+            None,
+            AgentKind::ClaudeCode,
+        ),
+    };
+
+    // Ensure the pill is visible so the user immediately sees the live Dynamic Island morph
+    state.user_hid_pill.store(false, Ordering::Relaxed);
+    state.idle_stealth_until_active.store(false, Ordering::Relaxed);
+    if let Some(pill) = app.get_webview_window("pill") {
+        if !pill_is_visible(&pill, state.platform.as_ref()) {
+            show_pill_silently(&app, &state.engine, state.platform.as_ref());
+        }
+    }
+
+    let seq = state.island_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let mock_session = SessionRecord {
+        session_id: format!("__sim_island_{seq}"),
+        parent_session_id: None,
+        active_subagent_count: 0,
+        agent,
+        environment: EnvContext::current_native(),
+        project_name: "TrackA".to_string(),
+        disambiguation_index: 0,
+        workspace_path: None,
+        git_branch: Some("main".to_string()),
+        model_name: Some("claude-sonnet-4".to_string()),
+        status,
+        approval_confidence: if status == SessionStatus::WaitingApproval {
+            Some(ApprovalConfidence::Confirmed)
+        } else {
+            None
+        },
+        risk_level: risk,
+        status_reason: reason,
+        host_window: HostWindowRef::default(),
+        transcript_path: None,
+        transcript_offset: 0,
+        latest_context_tokens: 42_600,
+        total_session_tokens: 128_400,
+        memory_anchor: None,
+        context: ContextSnapshot {
+            goal: Some("优化 TrackA 灵动岛状态变形与交互细节".to_string()),
+            goal_source: GoalSource::AgentSummary,
+            current_focus: Some("验证非激活全屏灵动岛交互".to_string()),
+            steps: Vec::new(),
+            tool_call_count: 14,
+            modified_files: vec![
+                "src/components/PillView.tsx".to_string(),
+                "src/components/UsageAnalyticsView.tsx".to_string(),
+                "src/styles.css".to_string(),
+            ],
+            last_tool_call: Some("Bash(cargo test --workspace)".to_string()),
+            last_agent_conclusion: conclusion,
+            user_note: None,
+        },
+        flags: SessionFlags {
+            pinned: false,
+            unread: true,
+            muted: false,
+            archived: false,
+        },
+        nag_sent: false,
+        created_at_ms: now - 120_000,
+        turn_started_at_ms: Some(now - 38_000),
+        status_changed_at_ms: now,
+        last_heartbeat_at_ms: now,
+    };
+
+    let payload = IslandTransitionPayload {
+        event_id: format!("sim-{seq}-{now}"),
+        session: mock_session,
+        previous_status: prev_status,
+        timestamp_ms: now,
+        suppressed_by_focus: false,
+        is_nag: false,
+        waited_ms: None,
+        is_simulation: true,
+    };
+    let _ = app.emit("island:transition", payload);
 }
 
 #[tauri::command]
@@ -1178,19 +1657,147 @@ fn stage_stable_hook_binary(app: &AppHandle) -> Result<PathBuf, String> {
     }
 }
 
+fn is_pill_move_save_suppressed(app: &AppHandle) -> bool {
+    let Some(st) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let Ok(guard) = st.island_state.lock() else {
+        return false;
+    };
+    if guard.mode != IslandStageMode::Resting {
+        return true;
+    }
+    if let Some(until) = guard.suppress_move_save_until {
+        if Instant::now() < until {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_pill_programmatic_move(app: &AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = st.island_state.lock() {
+            guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(600));
+        }
+    }
+}
+
+fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return;
+    };
+    let settings = engine.get_settings();
+    let scale = window_coord_scale(&pill);
+    let (tw, th) = desired_pill_physical_dims(scale, engine);
+
+    let (tx, ty, dock_edge_label, next_side) = match settings.pill_style.as_str() {
+        "notch_island" => {
+            let (nx, ny) = platform.compute_notch_island(tw, th);
+            (nx, ny, Some("top_center"), None)
+        }
+        "edge_dock" => {
+            let (bx, by) = window_outer_pos_coords(&pill)
+                .or_else(|| settings.pill_x.zip(settings.pill_y))
+                .unwrap_or((16, 120));
+            let (dx, dy, side) = platform.compute_edge_dock(bx, by, tw, th, None);
+            let label = match side {
+                DockSide::Left => "left",
+                DockSide::Right => "right",
+            };
+            (dx, dy, Some(label), Some(side))
+        }
+        _ => {
+            let (ix, iy, _, _) = compute_pill_initial_bounds(&pill, engine, platform);
+            (ix, iy, None, None)
+        }
+    };
+
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = st.island_state.lock() {
+            guard.mode = IslandStageMode::Resting;
+            guard.resting_rect = None;
+            guard.docked_side = next_side;
+            guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
+        }
+    }
+
+    if pill_is_visible(&pill, platform) {
+        if let Some(handle) = native_window_handle(&pill) {
+            let _ = platform.resize_and_move_non_activating_pill(handle, tx, ty, tw, th);
+        } else {
+            set_window_pos_coords(&pill, tx, ty);
+            set_window_size_coords(&pill, tw, th);
+        }
+    }
+    let _ = app.emit("pill:dock_changed", dock_edge_label);
+}
+
 fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    if is_pill_move_save_suppressed(app) {
+        return;
+    }
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
     if !pill_is_visible(&pill, platform) {
         return;
     }
+    let settings_cur = engine.get_settings();
     if let (Some((px, py)), Some((pw, ph))) = (
         window_outer_pos_coords(&pill),
         window_outer_size_coords(&pill),
     ) {
+        // Notch-docked island always snaps back to top-center without overwriting saved free-floating coordinates
+        if settings_cur.pill_style == "notch_island" {
+            let (nx, ny) = platform.compute_notch_island(pw, ph);
+            if nx != px || ny != py {
+                mark_pill_programmatic_move(app);
+                if let Some(handle) = native_window_handle(&pill) {
+                    let _ = platform.move_non_activating_pill(handle, nx, ny);
+                } else {
+                    set_window_pos_coords(&pill, nx, ny);
+                }
+            }
+            let _ = app.emit("pill:dock_changed", Some("top_center"));
+            return;
+        }
+
+        // Edge-dock mode magnetically snaps flush against the nearest left/right monitor bezel
+        if settings_cur.pill_style == "edge_dock" {
+            let (dx, dy, side) = platform.compute_edge_dock(px, py, pw, ph, None);
+            if dx != px || dy != py {
+                mark_pill_programmatic_move(app);
+                if let Some(handle) = native_window_handle(&pill) {
+                    let _ = platform.move_non_activating_pill(handle, dx, dy);
+                } else {
+                    set_window_pos_coords(&pill, dx, dy);
+                }
+            }
+            if let Some(st) = app.try_state::<AppState>() {
+                if let Ok(mut guard) = st.island_state.lock() {
+                    guard.docked_side = Some(side);
+                }
+            }
+            let edge_label = match side {
+                DockSide::Left => "left",
+                DockSide::Right => "right",
+            };
+            let _ = app.emit("pill:dock_changed", Some(edge_label));
+            let mut settings = engine.get_settings();
+            if settings.pill_x != Some(dx) || settings.pill_y != Some(dy) {
+                settings.pill_x = Some(dx);
+                settings.pill_y = Some(dy);
+                if engine.update_settings(&settings).is_ok() {
+                    let _ = app.emit("settings:updated", &engine.get_settings());
+                }
+            }
+            return;
+        }
+
         let (cx, cy) = platform.clamp_to_visible_monitors(px, py, pw, ph);
         if cx != px || cy != py {
+            mark_pill_programmatic_move(app);
             if let Some(handle) = native_window_handle(&pill) {
                 let _ = platform.move_non_activating_pill(handle, cx, cy);
             } else {
@@ -1237,6 +1844,23 @@ fn compute_pill_initial_bounds(
     let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
     let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
+    if settings.pill_style == "notch_island" {
+        let (nx, ny) = platform.compute_notch_island(target_w, target_h);
+        return (nx, ny, target_w, target_h);
+    }
+
+    if settings.pill_style == "edge_dock" {
+        let (bx, by) = settings.pill_x.zip(settings.pill_y).unwrap_or_else(|| {
+            platform
+                .monitor_work_rects()
+                .first()
+                .map(|m| (m.right - target_w as i32, m.top + 140))
+                .unwrap_or((1200, 140))
+        });
+        let (dx, dy, _) = platform.compute_edge_dock(bx, by, target_w, target_h, None);
+        return (dx, dy, target_w, target_h);
+    }
+
     let (base_x, base_y) = if let (Some(sx), Some(sy)) = (settings.pill_x, settings.pill_y) {
         platform.clamp_to_visible_monitors(sx, sy, calm_w, calm_h)
     } else if let Some(primary) = platform.monitor_work_rects().first() {
@@ -1259,7 +1883,15 @@ fn compute_pill_initial_bounds(
 /// multi-agent logo+count mode (`110..244×38`), and expanded action-required ticker (`296+×44`),
 /// anchored to whichever horizontal monitor edge the pill sits near — strictly non-activating
 /// (`SWP_NOACTIVATE` on Windows, `setFrame:display:animate:NO` on macOS) so fullscreen apps never lose focus.
+/// Never interrupts an active Dynamic Island expansion (`PillIslandState.mode != Resting`).
 fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(guard) = st.island_state.lock() {
+            if guard.mode != IslandStageMode::Resting {
+                return;
+            }
+        }
+    }
     let Some(pill) = app.get_webview_window("pill") else {
         return;
     };
@@ -1267,6 +1899,7 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
         return;
     }
 
+    let settings = engine.get_settings();
     let scale = window_coord_scale(&pill);
     let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
 
@@ -1280,15 +1913,21 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
         return;
     }
 
-    let (nx, ny) = platform.compute_morphed_pill_pos(
-        cur_x,
-        cur_y,
-        cur_w,
-        cur_h,
-        target_w,
-        target_h,
-    );
+    let (nx, ny) = match settings.pill_style.as_str() {
+        "notch_island" => platform.compute_notch_island(target_w, target_h),
+        "edge_dock" => {
+            let pref = app
+                .try_state::<AppState>()
+                .and_then(|st| st.island_state.lock().ok().and_then(|g| g.docked_side));
+            let (dx, dy, _) = platform.compute_edge_dock(cur_x, cur_y, target_w, target_h, pref);
+            (dx, dy)
+        }
+        _ => platform.compute_morphed_pill_pos(
+            cur_x, cur_y, cur_w, cur_h, target_w, target_h,
+        ),
+    };
 
+    mark_pill_programmatic_move(app);
     if let Some(handle) = native_window_handle(&pill) {
         let _ = platform.resize_and_move_non_activating_pill(
             handle,
@@ -1317,6 +1956,18 @@ fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
         return;
     };
     let (tx, ty, tw, th) = compute_pill_initial_bounds(&pill, engine, platform);
+    let settings = engine.get_settings();
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = st.island_state.lock() {
+            guard.mode = IslandStageMode::Resting;
+            guard.resting_rect = None;
+            guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
+            if settings.pill_style == "edge_dock" {
+                let (_, _, side) = platform.compute_edge_dock(tx, ty, tw, th, guard.docked_side);
+                guard.docked_side = Some(side);
+            }
+        }
+    }
     if let Some(handle) = native_window_handle(&pill) {
         let _ = platform.resize_and_move_non_activating_pill(handle, tx, ty, tw, th);
         let _ = platform.show_non_activating_pill(handle, tx, ty);
@@ -1473,6 +2124,7 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
 
     if drawer.is_visible().unwrap_or(false) {
         let _ = drawer.hide();
+        let _ = app.emit("drawer:visibility_changed", false);
         return;
     }
 
@@ -1500,11 +2152,59 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
 
     if let Some(handle) = native_window_handle(&drawer) {
         if platform.show_and_focus_drawer(handle).unwrap_or(false) {
+            let _ = app.emit("drawer:visibility_changed", true);
+            let _ = app.emit("drawer:shown", now_epoch_ms());
             return;
         }
     }
     let _ = drawer.show();
     let _ = drawer.set_focus();
+    let _ = app.emit("drawer:visibility_changed", true);
+    let _ = app.emit("drawer:shown", now_epoch_ms());
+}
+
+fn emit_island_transition_event(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+    session: SessionRecord,
+    previous_status: Option<SessionStatus>,
+    suppressed_by_focus: bool,
+    is_nag: bool,
+    waited_ms: Option<i64>,
+) {
+    let settings = engine.get_settings();
+    if settings.notification_style == "native" {
+        return;
+    }
+    if !suppressed_by_focus {
+        if let Some(st) = app.try_state::<AppState>() {
+            if !st.user_hid_pill.load(Ordering::Relaxed) {
+                if let Some(pill) = app.get_webview_window("pill") {
+                    if !pill_is_visible(&pill, platform) {
+                        st.idle_stealth_until_active.store(false, Ordering::Relaxed);
+                        show_pill_silently(app, engine, platform);
+                    }
+                }
+            }
+        }
+    }
+    let seq = app
+        .try_state::<AppState>()
+        .map(|st| st.island_event_seq.fetch_add(1, Ordering::Relaxed) + 1)
+        .unwrap_or(1);
+    let now = now_epoch_ms();
+    let payload = IslandTransitionPayload {
+        event_id: format!("tr-{seq}-{now}"),
+        session,
+        previous_status,
+        timestamp_ms: now,
+        suppressed_by_focus,
+        is_nag,
+        waited_ms,
+        is_simulation: false,
+    };
+    let _ = app.emit("island:transition", payload);
 }
 
 fn dispatch_status_toast(
@@ -1522,29 +2222,43 @@ fn dispatch_status_toast(
         return;
     }
     // Fine-grained focus suppression: suppress ONLY when exact active window + project title matches!
-    if let Some(fg) = platform.get_foreground_window_info() {
-        if foreground_matches_session(&fg, s.host_window.host_app.as_deref(), &s.project_name) {
-            // If user was ALREADY focused on this session window when it finished, schedule 3s dwell auto-ack!
-            if s.flags.unread {
-                let sid = s.session_id.clone();
-                let proj = s.project_name.clone();
-                let host_app = s.host_window.host_app.clone();
-                let app_clone = app.clone();
-                let _ = thread::Builder::new()
-                    .name("tracka-inline-dwell-ack".to_string())
-                    .spawn(move || {
-                        thread::sleep(Duration::from_secs(DWELL_AUTO_ACK_SECS));
-                        if let Some(st) = app_clone.try_state::<AppState>() {
-                            if let Some(cur_fg) = st.platform.get_foreground_window_info() {
-                                if foreground_matches_session(&cur_fg, host_app.as_deref(), &proj) {
-                                    let _ = st.engine.mark_read(&sid);
-                                }
+    let focused_on_session = platform
+        .get_foreground_window_info()
+        .map(|fg| foreground_matches_session(&fg, s.host_window.host_app.as_deref(), &s.project_name))
+        .unwrap_or(false);
+
+    if focused_on_session {
+        // Still give a subtle silent rim-glow pulse on the capsule (no card expansion!)
+        emit_island_transition_event(
+            app,
+            engine,
+            platform,
+            s.clone(),
+            tr.previous_status,
+            true,
+            false,
+            None,
+        );
+        // If user was ALREADY focused on this session window when it finished, schedule 3s dwell auto-ack!
+        if s.flags.unread {
+            let sid = s.session_id.clone();
+            let proj = s.project_name.clone();
+            let host_app = s.host_window.host_app.clone();
+            let app_clone = app.clone();
+            let _ = thread::Builder::new()
+                .name("tracka-inline-dwell-ack".to_string())
+                .spawn(move || {
+                    thread::sleep(Duration::from_secs(DWELL_AUTO_ACK_SECS));
+                    if let Some(st) = app_clone.try_state::<AppState>() {
+                        if let Some(cur_fg) = st.platform.get_foreground_window_info() {
+                            if foreground_matches_session(&cur_fg, host_app.as_deref(), &proj) {
+                                let _ = st.engine.mark_read(&sid);
                             }
                         }
-                    });
-            }
-            return;
+                    }
+                });
         }
+        return;
     }
 
     let status_label = match s.status {
@@ -1555,6 +2269,22 @@ fn dispatch_status_toast(
         SessionStatus::Completed => "已完成",
         _ => return,
     };
+
+    // Trigger True Dynamic Island transition card (unless user explicitly chose native-only notifications)
+    emit_island_transition_event(
+        app,
+        engine,
+        platform,
+        s.clone(),
+        tr.previous_status,
+        false,
+        false,
+        None,
+    );
+
+    if settings.notification_style == "island" {
+        return;
+    }
 
     let idx_suffix = if s.disambiguation_index > 0 {
         format!(" #{}", s.disambiguation_index)
@@ -1597,7 +2327,8 @@ fn dispatch_nag_toast(
     if settings.dnd {
         return;
     }
-    if let Some(session) = engine.get_session(&nag.session_id) {
+    let session_opt = engine.get_session(&nag.session_id);
+    if let Some(ref session) = session_opt {
         if let Some(fg) = platform.get_foreground_window_info() {
             if foreground_matches_session(
                 &fg,
@@ -1608,6 +2339,19 @@ fn dispatch_nag_toast(
                 return;
             }
         }
+        emit_island_transition_event(
+            app,
+            engine,
+            platform,
+            session.clone(),
+            Some(session.status),
+            false,
+            true,
+            Some(nag.waited_ms),
+        );
+    }
+    if settings.notification_style == "island" {
+        return;
     }
     let mins = (nag.waited_ms / 60_000).max(1);
     let high_risk_prefix = if nag.status == SessionStatus::WaitingApproval
@@ -1962,6 +2706,8 @@ pub fn run() {
             // then reveal strictly via Win32 `SW_SHOWNOACTIVATE` (NEVER Tauri's `SW_SHOW`) so
             // fullscreen videos never lose foreground focus and never pop up the Windows taskbar!
             if let Some(pill) = app.get_webview_window("pill") {
+                #[cfg(target_os = "macos")]
+                let _ = pill.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                 let _ = pill.set_focusable(false);
                 if let Some(handle) = native_window_handle(&pill) {
                     let _ = platform.configure_non_activating_pill(handle);
@@ -2041,6 +2787,17 @@ pub fn run() {
                 }
             }));
 
+            // Native macOS cursor hover bridge for non-activating floating panels (zero focus theft)
+            let hover_handle = handle.clone();
+            let _ = platform.start_native_hover_watcher(Arc::new(move |label, ev| {
+                let event_name = if label == "drawer" {
+                    "drawer:native_hover"
+                } else {
+                    "pill:native_hover"
+                };
+                let _ = hover_handle.emit_to(label, event_name, ev);
+            }));
+
             // Register Customizable 3 Global Shortcuts:
             // - Toggle Drawer (default Alt+Shift+A)
             // - Batch Ping-Pong Instant Jump (default Alt+Shift+J)
@@ -2061,6 +2818,8 @@ pub fn run() {
             // Auto-hide drawer when clicking outside (unless pinned or fullscreen), persist user-resized
             // floating drawer dimensions (400ms Condvar debounce), and restore hotkeys on blur (AUD-07).
             if let Some(drawer) = app.get_webview_window("drawer") {
+                #[cfg(target_os = "macos")]
+                let _ = drawer.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
                 if let Some(handle) = native_window_handle(&drawer) {
                     let _ = platform.configure_transparent_undecorated_window(handle);
                 }
@@ -2146,6 +2905,7 @@ pub fn run() {
                         }
                         if !pin_flag.load(Ordering::Relaxed) && !fs_flag.load(Ordering::Relaxed) {
                             let _ = drawer_win.hide();
+                            let _ = blur_handle.emit("drawer:visibility_changed", false);
                         }
                     }
                     WindowEvent::Resized(_) => {
@@ -2382,6 +3142,8 @@ pub fn run() {
                 tray_hotkey_items: Mutex::new(Some(tray_hotkey_items)),
                 jump_tracker,
                 last_external_fg,
+                island_state: Arc::new(Mutex::new(PillIslandState::default())),
+                island_event_seq: Arc::new(AtomicU64::new(0)),
             });
             Ok(())
         })
@@ -2432,6 +3194,8 @@ pub fn run() {
             cmd_get_custom_adapters_dir,
             cmd_toggle_drawer,
             cmd_hide_drawer,
+            cmd_get_drawer_visible,
+            cmd_open_drawer_for_session,
             cmd_get_drawer_fullscreen,
             cmd_toggle_drawer_fullscreen,
             cmd_set_drawer_size_preset,
@@ -2439,7 +3203,14 @@ pub fn run() {
             cmd_get_pill_visible,
             cmd_toggle_pill,
             cmd_instant_jump,
-            cmd_snap_pill_position
+            cmd_snap_pill_position,
+            cmd_get_pill_dock_info,
+            cmd_set_pill_island_bounds,
+            cmd_restore_pill_resting_bounds,
+            cmd_save_pill_avatar,
+            cmd_load_pill_avatar,
+            cmd_clear_pill_avatar,
+            cmd_simulate_island_alert
         ])
         .build(tauri::generate_context!())
         .expect("error while building TrackA desktop application")

@@ -19,8 +19,13 @@
   --font-mono: "SF Mono", "Cascadia Code", "Menlo", "Consolas", ui-monospace, monospace;
   --ui-tracking: 0.015em;
 
-  /* Calibrated damped-spring curve for pill morphing (transform/size only, never opacity) */
+  /* Calibrated damped-spring curves & v0.3 unified motion tokens */
   --ease-pill-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-hover: 140ms;
+  --t-press: 90ms;
+  --t-morph: 260ms;
   --ease-pill-linear: linear(
     0, 0.014 1.6%, 0.058 3.4%, 0.215 7.4%, 0.562 14.8%,
     0.834 22.8%, 0.968 31.2%, 1.018 40.5%, 1.022 48.2%,
@@ -320,10 +325,19 @@ body,
 }
 
 .pill-calm:hover,
-.pill-calm:focus-within {
+.pill-calm:focus-within,
+.pill-calm[data-hovered="true"] {
   background: var(--shell-pill);
   border-color: var(--rim);
   opacity: 0.96;
+}
+
+[data-hovered="true"] .pill-hover-reveal {
+  display: flex;
+}
+
+[data-hovered="true"] .pill-hover-bright {
+  opacity: 1;
 }
 
 .pill-alert {
@@ -486,7 +500,8 @@ details.session-details:not([open])::details-content {
     align-items: start;
   }
 
-  .session-grid > details.session-details {
+  .session-grid > details.session-details,
+  .session-grid > article.session-details {
     border: 1px solid var(--hairline) !important;
     border-radius: 8px;
     background: var(--well);
@@ -499,6 +514,390 @@ details.session-details:not([open])::details-content {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 12px;
     padding: 14px;
+  }
+}
+
+/* ==========================================================================
+   v0.3 Living HUD Micro-Interactions, Accordion, Tooltips & True Dynamic Island
+   ========================================================================== */
+
+.hud-btn,
+.hud-icon-btn,
+.hud-chip {
+  transition:
+    background-color var(--t-hover) ease-out,
+    border-color var(--t-hover) ease-out,
+    color var(--t-hover) ease-out,
+    opacity var(--t-hover) ease-out,
+    transform var(--t-press) ease-out,
+    box-shadow var(--t-hover) ease-out;
+}
+
+.hud-btn:hover:not(:disabled),
+.hud-btn[data-native-hover="true"]:not(:disabled),
+.hud-icon-btn:hover:not(:disabled),
+.hud-icon-btn[data-native-hover="true"]:not(:disabled),
+.hud-chip:hover:not(:disabled),
+.hud-chip[data-native-hover="true"]:not(:disabled) {
+  background-color: var(--hover);
+  border-color: var(--rim);
+}
+
+.hud-btn:active:not(:disabled),
+.hud-icon-btn:active:not(:disabled),
+.hud-chip:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+.hud-tab-btn {
+  transition: color var(--t-hover) ease-out, opacity var(--t-hover) ease-out;
+}
+
+.hud-tab-btn:hover,
+.hud-tab-btn[data-native-hover="true"] {
+  color: var(--ink) !important;
+}
+
+.hud-sliding-inkbar,
+.hud-sliding-thumb {
+  transition:
+    transform 230ms var(--ease-smooth),
+    width 230ms var(--ease-smooth);
+  will-change: transform, width;
+}
+
+.hud-row-interactive {
+  transition:
+    background-color var(--t-hover) ease-out,
+    border-color var(--t-hover) ease-out;
+}
+
+.hud-row-interactive:hover,
+.hud-row-interactive[data-native-hover="true"] {
+  background-color: var(--hover);
+}
+
+/* Crisp 150ms drawer entrance animation */
+@keyframes tracka-drawer-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.986);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.drawer-enter {
+  animation: tracka-drawer-enter 160ms var(--ease-smooth) both;
+}
+
+/* Smooth 60fps WebKit + WebView2 grid accordion */
+.accordion-shell {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 210ms var(--ease-smooth),
+    opacity 160ms ease-out;
+}
+
+.accordion-shell[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.hud-chevron {
+  transition: transform 200ms var(--ease-smooth), opacity var(--t-hover) ease-out;
+}
+
+.hud-chevron[data-open="true"] {
+  transform: rotate(180deg);
+}
+
+/* Subtle life-sign shimmer on RUNNING sessions */
+@keyframes tracka-running-shimmer {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0);
+  }
+}
+
+.running-shimmer-track {
+  position: relative;
+  overflow: hidden;
+}
+
+.running-shimmer-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(56, 189, 248, 0.24),
+    transparent
+  );
+  animation: tracka-running-shimmer 2.8s ease-in-out infinite;
+}
+
+/* Session focus pulse when opening drawer from Dynamic Island */
+@keyframes tracka-focus-pulse {
+  0% {
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+    background-color: var(--accent-soft);
+  }
+  70% {
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+    background-color: var(--accent-soft);
+  }
+  100% {
+    box-shadow: inset 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.session-pulse-highlight {
+  animation: tracka-focus-pulse 900ms ease-out 1;
+}
+
+/* Zero-delay portal HUD tooltip */
+@keyframes tracka-tooltip-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.hud-tooltip {
+  animation: tracka-tooltip-in 110ms ease-out both;
+}
+
+/* Usage bar interactive elevation & hover dimming */
+.usage-bar-col {
+  transition: transform 150ms var(--ease-smooth), opacity 140ms ease-out;
+}
+
+.usage-bar-fill {
+  transition:
+    height 260ms var(--ease-smooth),
+    background-color 160ms ease-out,
+    opacity 150ms ease-out,
+    box-shadow 150ms ease-out,
+    transform 150ms var(--ease-smooth);
+}
+
+.usage-bar-col:hover .usage-bar-fill,
+.usage-bar-col[data-native-hover="true"] .usage-bar-fill {
+  transform: scaleY(1.04);
+  transform-origin: bottom;
+}
+
+/* ---------- True Dynamic Island Organic Morphing Surface ---------- */
+
+.island-surface {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    width var(--t-morph) var(--ease-spring),
+    height var(--t-morph) var(--ease-spring),
+    border-radius var(--t-morph) var(--ease-smooth),
+    background-color 180ms ease-out,
+    border-color 180ms ease-out,
+    opacity 180ms ease-out,
+    box-shadow 220ms ease-out,
+    transform 200ms var(--ease-spring);
+  will-change: width, height, border-radius, transform;
+}
+
+@keyframes tracka-island-content-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.island-content-enter {
+  animation: tracka-island-content-in 200ms var(--ease-smooth) 55ms both;
+}
+
+@keyframes tracka-island-rim-flash {
+  0% {
+    box-shadow: 0 0 0 0 var(--island-glow, rgba(56, 189, 248, 0.55)),
+      inset 0 0 0 0 var(--island-glow, rgba(56, 189, 248, 0.35));
+  }
+  35% {
+    box-shadow: 0 0 0 2px var(--island-glow, rgba(56, 189, 248, 0.55)),
+      inset 0 0 12px var(--island-glow, rgba(56, 189, 248, 0.25));
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent,
+      inset 0 0 0 0 transparent;
+  }
+}
+
+.island-rim-flash {
+  animation: tracka-island-rim-flash 760ms ease-out 1;
+}
+
+@keyframes tracka-island-sweep {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  100% {
+    transform: translate3d(240%, 0, 0);
+  }
+}
+
+.island-border-shimmer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    var(--island-shimmer, rgba(255, 255, 255, 0.12)) 50%,
+    transparent 80%
+  );
+  animation: tracka-island-sweep 2.6s ease-in-out infinite;
+}
+
+@keyframes tracka-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.island-countdown-bar {
+  transform-origin: left center;
+  animation-name: tracka-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+/* ---------- Capsule Persona Vector Micro-Animations ---------- */
+
+@keyframes tracka-radar-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.avatar-radar-sweep {
+  transform-origin: 50% 50%;
+  animation: tracka-radar-spin 2.8s linear infinite;
+}
+
+@keyframes tracka-eye-scan {
+  0%, 100% {
+    transform: translate3d(-1.1px, 0, 0);
+  }
+  50% {
+    transform: translate3d(1.1px, 0, 0);
+  }
+}
+
+.avatar-eye-scan {
+  animation: tracka-eye-scan 2.2s ease-in-out infinite;
+}
+
+@keyframes tracka-eye-blink {
+  0%, 90%, 100% {
+    transform: scaleY(1);
+  }
+  95% {
+    transform: scaleY(0.15);
+  }
+}
+
+.avatar-eye-blink {
+  transform-origin: 50% 50%;
+  animation: tracka-eye-blink 3.6s ease-in-out infinite;
+}
+
+@keyframes tracka-cat-perk {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -0.7px, 0);
+  }
+}
+
+.avatar-cat-perk {
+  animation: tracka-cat-perk 1.6s ease-in-out infinite;
+}
+
+/* ---------- Motion Intensity Profiles (`data-motion` + OS reduced motion) ---------- */
+
+[data-motion="subtle"] {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-morph: 190ms;
+}
+
+[data-motion="subtle"] .running-shimmer-track::after,
+[data-motion="subtle"] .island-border-shimmer::before,
+[data-motion="subtle"] .avatar-radar-sweep,
+[data-motion="subtle"] .avatar-eye-scan,
+[data-motion="subtle"] .avatar-cat-perk {
+  animation: none !important;
+}
+
+[data-motion="off"] *,
+[data-motion="off"] *::before,
+[data-motion="off"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .running-shimmer-track::after,
+  .island-border-shimmer::before,
+  .avatar-radar-sweep,
+  .avatar-eye-scan,
+  .avatar-eye-blink,
+  .avatar-cat-perk,
+  .drawer-enter,
+  .hud-tooltip,
+  .island-content-enter,
+  .island-rim-flash {
+    animation: none !important;
+  }
+  .island-surface,
+  .accordion-shell,
+  .hud-sliding-inkbar,
+  .hud-sliding-thumb {
+    transition-duration: 90ms !important;
   }
 }
 

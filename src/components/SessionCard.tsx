@@ -10,6 +10,7 @@ import {
   formatAgentLabel,
   formatElapsed,
   formatTokenCompact,
+  isRunningSession,
   toViewTransitionName,
   type CommandRiskLevel,
   type FocusOutcome,
@@ -30,7 +31,9 @@ import {
   NoteIcon,
   PinIcon,
   RefreshIcon,
+  SubagentBranchIcon,
 } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 
 interface StatusMeta {
   label: string;
@@ -142,9 +145,11 @@ function getRiskBadgeMeta(level: CommandRiskLevel | null | undefined): {
 
 export function SessionCard({
   session,
+  childSessions = [],
   nowMs,
   enableViewTransition = false,
   isSelected = false,
+  isPulsed = false,
   isExpanded,
   onToggleExpand,
   onSelect,
@@ -154,9 +159,11 @@ export function SessionCard({
   llmEnabled = false,
 }: {
   session: SessionRecord;
+  childSessions?: SessionRecord[];
   nowMs: number;
   enableViewTransition?: boolean;
   isSelected?: boolean;
+  isPulsed?: boolean;
   isExpanded?: boolean;
   onToggleExpand?: (open: boolean) => void;
   onSelect?: () => void;
@@ -173,6 +180,7 @@ export function SessionCard({
   const [refreshingAnchor, setRefreshingAnchor] = useState(false);
   const [localAnchor, setLocalAnchor] = useState<MemoryAnchor | null>(null);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [subagentsOpen, setSubagentsOpen] = useState(false);
   const [gitDiff, setGitDiff] = useState<GitDiffSnapshot | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [showAllGitFiles, setShowAllGitFiles] = useState(false);
@@ -180,7 +188,7 @@ export function SessionCard({
   const [diffPreviewText, setDiffPreviewText] = useState<string | null>(null);
   const [diffPreviewLoading, setDiffPreviewLoading] = useState(false);
   const skipNextBlurSaveRef = useRef(false);
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const detailsRef = useRef<HTMLElement | null>(null);
   const diffReqSeqRef = useRef(0);
   const previewReqSeqRef = useRef(0);
 
@@ -277,10 +285,10 @@ export function SessionCard({
   };
 
   useEffect(() => {
-    if (isSelected && detailsRef.current) {
-      detailsRef.current.scrollIntoView({ block: "nearest" });
+    if ((isSelected || isPulsed) && detailsRef.current) {
+      detailsRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
-  }, [isSelected]);
+  }, [isSelected, isPulsed]);
 
   const meta = getStatusMeta(session);
   const riskBadge =
@@ -416,38 +424,65 @@ export function SessionCard({
       : {}),
   };
 
+  const isRunning = session.status === "RUNNING";
+  const runningChildCount = childSessions.filter((c) => isRunningSession(c)).length;
+  const liveSubagentRunning = Math.max(session.active_subagent_count, runningChildCount);
+  const toggleOpen = () => {
+    onSelect?.();
+    if (controlledExpand && onToggleExpand) {
+      onToggleExpand(!isExpanded);
+    } else {
+      setUncontrolledOpen((o) => !o);
+    }
+  };
+
   return (
-    <details
+    <article
       ref={detailsRef}
-      {...(controlledExpand ? { open: isExpanded } : {})}
-      onToggle={(e) => {
-        if (!controlledExpand) {
-          setUncontrolledOpen((e.currentTarget as HTMLDetailsElement).open);
-        }
-      }}
       data-session-selected={isSelected ? "true" : undefined}
-      className={`session-details group/row relative ${enableViewTransition ? "session-vt-row" : ""}`}
+      className={`session-details group/row relative ${enableViewTransition ? "session-vt-row" : ""} ${
+        isPulsed ? "session-pulse-highlight" : ""
+      }`}
       style={rowStyle}
     >
-      {meta.railColor && (
+      {/* Semantic left accent rail: always visible for blockers, softly illuminates on hover for all rows */}
+      <span
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-y-0 left-0 w-[2px] transition-opacity duration-150 ${
+          meta.railColor
+            ? "opacity-100"
+            : isSelected || effectiveOpen
+              ? "opacity-80"
+              : "opacity-0 group-hover/row:opacity-75"
+        }`}
+        style={{ background: meta.railColor ?? (isRunning ? "var(--st-running)" : "var(--accent)") }}
+      />
+
+      {/* Subtle life-sign shimmer strip at bottom of header for RUNNING sessions */}
+      {isRunning && (
         <span
           aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 left-0 w-[2px]"
-          style={{ background: meta.railColor }}
+          className="running-shimmer-track pointer-events-none absolute inset-x-0 top-0 h-[1.5px]"
         />
       )}
 
       {/* Default Collapsed Row: 1-second scan (Status + Risk + Elapsed + Project/Branch + Official Logo + Jump) */}
-      <summary
+      <div
+        role="button"
+        tabIndex={0}
+        aria-expanded={effectiveOpen}
         onClick={(e) => {
           if ((e.target as HTMLElement).closest("button, a, input")) return;
-          onSelect?.();
-          if (controlledExpand && onToggleExpand) {
+          toggleOpen();
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            onToggleExpand(!isExpanded);
+            toggleOpen();
           }
         }}
-        className="cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-[var(--hover)]"
+        className="hud-row-interactive cursor-pointer px-3.5 py-2.5 focus:outline-none"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5 text-[12px]">
@@ -459,17 +494,18 @@ export function SessionCard({
               {meta.label}
             </span>
             {riskBadge && (
-              <span
-                title={riskBadge.title}
-                className="shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight"
-                style={{
-                  background: riskBadge.bg,
-                  border: `1px solid ${riskBadge.border}`,
-                  color: riskBadge.color,
-                }}
-              >
-                {riskBadge.label}
-              </span>
+              <HudTooltip content={riskBadge.title} placement="top">
+                <span
+                  className="shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight"
+                  style={{
+                    background: riskBadge.bg,
+                    border: `1px solid ${riskBadge.border}`,
+                    color: riskBadge.color,
+                  }}
+                >
+                  {riskBadge.label}
+                </span>
+              </HudTooltip>
             )}
             <span
               className="font-mono-tabular shrink-0 text-[11px]"
@@ -496,41 +532,46 @@ export function SessionCard({
               </span>
             )}
             {session.flags.pinned && (
-              <span
-                className="shrink-0"
-                style={{ color: "var(--st-wait)" }}
-                title="已置顶"
-              >
-                <PinIcon size={11} />
-              </span>
+              <HudTooltip content="已置顶" placement="top">
+                <span
+                  className="shrink-0"
+                  style={{ color: "var(--st-wait)" }}
+                >
+                  <PinIcon size={11} />
+                </span>
+              </HudTooltip>
             )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
             {(isCtxCritical || isCtxWarn) && (
-              <span
-                className="font-mono-tabular rounded px-1 py-px text-[9.5px] font-medium"
-                style={
-                  isCtxCritical
-                    ? {
-                        background: "var(--st-error-soft)",
-                        border: "1px solid var(--st-error-border)",
-                        color: "var(--st-error)",
-                      }
-                    : {
-                        background: "var(--st-wait-soft)",
-                        border: "1px solid var(--st-wait-border)",
-                        color: "var(--st-wait)",
-                      }
-                }
-                title={
+              <HudTooltip
+                placement="top"
+                content={
                   isCtxCritical
                     ? `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok（高膨胀衰减区），建议展开复制接力摘要新开会话`
                     : `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok，接近长上下文预警线`
                 }
               >
-                {formatTokenCompact(ctxTokens)} ctx
-              </span>
+                <span
+                  className="font-mono-tabular rounded px-1 py-px text-[9.5px] font-medium"
+                  style={
+                    isCtxCritical
+                      ? {
+                          background: "var(--st-error-soft)",
+                          border: "1px solid var(--st-error-border)",
+                          color: "var(--st-error)",
+                        }
+                      : {
+                          background: "var(--st-wait-soft)",
+                          border: "1px solid var(--st-wait-border)",
+                          color: "var(--st-wait)",
+                        }
+                  }
+                >
+                  {formatTokenCompact(ctxTokens)} ctx
+                </span>
+              </HudTooltip>
             )}
             {session.environment.type === "wsl" && (
               <span
@@ -544,37 +585,46 @@ export function SessionCard({
                 WSL:{session.environment.distro || "Linux"}
               </span>
             )}
-            <span
-              className="inline-flex items-center"
-              title={formatAgentLabel(session.agent)}
-            >
-              <AgentLogo agent={session.agent} size={14} />
-            </span>
-            {shortcutNumber !== null && shortcutNumber >= 1 && shortcutNumber <= 9 && (
-              <span
-                className={`font-mono-tabular rounded px-1 py-px text-[9.5px] transition-opacity ${
-                  isSelected ? "opacity-90" : "opacity-0 group-hover/row:opacity-70"
-                }`}
-                style={{
-                  background: "var(--well)",
-                  border: "1px solid var(--hairline)",
-                  color: "var(--ink-3)",
-                }}
-                title={`按数字键 ${shortcutNumber} 直接跳回此会话`}
-              >
-                {shortcutNumber}
+            <HudTooltip content={formatAgentLabel(session.agent)} placement="top">
+              <span className="inline-flex items-center">
+                <AgentLogo agent={session.agent} size={14} />
               </span>
+            </HudTooltip>
+            {shortcutNumber !== null && shortcutNumber >= 1 && shortcutNumber <= 9 && (
+              <HudTooltip content={`按数字键 ${shortcutNumber} 直接跳回此会话`} placement="top">
+                <span
+                  className={`font-mono-tabular rounded px-1 py-px text-[9.5px] transition-opacity ${
+                    isSelected ? "opacity-90" : "opacity-0 group-hover/row:opacity-75"
+                  }`}
+                  style={{
+                    background: "var(--well)",
+                    border: "1px solid var(--hairline)",
+                    color: "var(--ink-3)",
+                  }}
+                >
+                  {shortcutNumber}
+                </span>
+              </HudTooltip>
             )}
-            <button
-              type="button"
-              onClick={(e) => void handleJump(e)}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+            <HudTooltip content="跳回对应窗口" placement="top">
+              <button
+                type="button"
+                onClick={(e) => void handleJump(e)}
+                className="hud-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded-md hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                style={{ color: "var(--ink-3)" }}
+                aria-label={`跳回 ${session.project_name} 窗口`}
+              >
+                <JumpIcon size={12} />
+              </button>
+            </HudTooltip>
+            <span
+              className="hud-chevron inline-flex h-4 w-4 items-center justify-center opacity-45 group-hover/row:opacity-90"
+              data-open={effectiveOpen ? "true" : "false"}
               style={{ color: "var(--ink-3)" }}
-              title="跳回对应窗口"
-              aria-label={`跳回 ${session.project_name} 窗口`}
+              aria-hidden="true"
             >
-              <JumpIcon size={12} />
-            </button>
+              <ChevronDownIcon size={11} />
+            </span>
           </div>
         </div>
 
@@ -584,10 +634,13 @@ export function SessionCard({
         >
           {summaryLine}
         </p>
-      </summary>
+      </div>
 
-      {/* Click-to-Expand Detail Well (3-Second Full Context Recovery) */}
-      <div className="px-3.5 pb-3 pt-0.5">
+      {/* Click-to-Expand 60fps Grid Accordion Detail Well (3-Second Full Context Recovery) */}
+      <div className="accordion-shell" data-open={effectiveOpen ? "true" : "false"}>
+        <div className="accordion-inner">
+          {effectiveOpen && (
+            <div className="px-3.5 pb-3 pt-0.5">
         <div
           className="hud-well space-y-2.5 rounded-lg p-2.5 text-[11.5px]"
           style={{
@@ -782,7 +835,7 @@ export function SessionCard({
                   ? ` · ${session.context.last_tool_call}`
                   : ""}
               </span>
-              {session.active_subagent_count > 0 && (
+              {liveSubagentRunning > 0 && (
                 <span
                   className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
                   style={{
@@ -790,7 +843,7 @@ export function SessionCard({
                     color: "var(--st-running)",
                   }}
                 >
-                  +{session.active_subagent_count} sub
+                  +{liveSubagentRunning} sub
                 </span>
               )}
             </div>
@@ -1282,7 +1335,7 @@ export function SessionCard({
             <button
               type="button"
               onClick={(e) => void handleJump(e)}
-              className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md px-2.5 text-[11px] font-medium transition-opacity hover:opacity-90 active:scale-[0.98]"
+              className="hud-btn inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md px-2.5 text-[11px] font-medium hover:opacity-95"
               style={{
                 background: "var(--accent-soft)",
                 border: "1px solid var(--accent-border)",
@@ -1294,7 +1347,127 @@ export function SessionCard({
             </button>
           </div>
         </div>
+            </div>
+          )}
+        </div>
       </div>
-    </details>
+
+      {/* Collapsible Folded Subagents (collapsed by default, excluded from top-level counts) */}
+      {childSessions.length > 0 && (
+        <div className="px-3.5 pb-2">
+          <button
+            type="button"
+            aria-expanded={subagentsOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSubagentsOpen((v) => !v);
+            }}
+            className="hud-row-interactive flex h-6 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-[11px]"
+            style={{
+              background: subagentsOpen ? "var(--well)" : "transparent",
+              border: "1px solid var(--hairline)",
+              color: "var(--ink-2)",
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <SubagentBranchIcon size={11} className="shrink-0 text-[var(--ink-3)]" />
+              <span className="font-mono-tabular">
+                {childSessions.length} 个子代理
+              </span>
+              {runningChildCount > 0 && (
+                <span
+                  className="font-mono-tabular inline-flex items-center gap-1 text-[10.5px]"
+                  style={{ color: "var(--st-running)" }}
+                >
+                  <span className="led-dot led-running" />
+                  <span>{runningChildCount} 进行中</span>
+                </span>
+              )}
+            </span>
+            <span
+              className="hud-chevron inline-flex shrink-0"
+              data-open={subagentsOpen ? "true" : "false"}
+              style={{ color: "var(--ink-3)" }}
+              aria-hidden="true"
+            >
+              <ChevronDownIcon size={10} />
+            </span>
+          </button>
+
+          <div className="accordion-shell" data-open={subagentsOpen ? "true" : "false"}>
+            <div className="accordion-inner">
+              {subagentsOpen && (
+                <div
+                  className="mt-1.5 ml-2 space-y-1 pl-2.5"
+                  style={{ borderLeft: "1.5px solid var(--hairline)" }}
+                >
+                  {childSessions.map((child) => {
+                    const cMeta = getStatusMeta(child);
+                    const cTitle =
+                      child.context.goal ??
+                      child.context.current_focus ??
+                      child.context.last_tool_call ??
+                      "子代理任务";
+                    const cSub =
+                      child.context.last_agent_conclusion &&
+                      child.context.last_agent_conclusion !== cTitle
+                        ? child.context.last_agent_conclusion
+                        : child.context.current_focus &&
+                            child.context.current_focus !== cTitle
+                          ? child.context.current_focus
+                          : null;
+                    return (
+                      <div
+                        key={child.session_id}
+                        className="hud-row-interactive rounded-md px-2 py-1.5"
+                        style={{
+                          background: "var(--well)",
+                          border: "1px solid var(--hairline)",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className={`led-dot ${cMeta.ledClass}`} />
+                            <span
+                              className="truncate font-medium"
+                              style={{ color: "var(--ink)" }}
+                              title={cTitle}
+                            >
+                              {cTitle}
+                            </span>
+                          </div>
+                          <div className="font-mono-tabular flex shrink-0 items-center gap-1.5 text-[10px]">
+                            <span style={{ color: cMeta.textColor }}>
+                              {child.status === "COMPLETED" ? "已完成" : cMeta.label}
+                            </span>
+                            {child.context.tool_call_count > 0 && (
+                              <span style={{ color: "var(--ink-3)" }}>
+                                {child.context.tool_call_count} tools
+                              </span>
+                            )}
+                            <span style={{ color: "var(--ink-3)" }}>
+                              {formatElapsed(child.status_changed_at_ms, nowMs)}
+                            </span>
+                          </div>
+                        </div>
+                        {cSub && (
+                          <p
+                            className="mt-0.5 truncate pl-3 text-[10.5px]"
+                            style={{ color: "var(--ink-3)" }}
+                            title={cSub}
+                          >
+                            {cSub}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </article>
   );
 }

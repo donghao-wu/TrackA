@@ -16,6 +16,10 @@ import {
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import {
+  createNativeHoverController,
+  type NativeHoverPayload,
+} from "../utils/nativeHover";
+import {
   formatHotkeyDisplay,
   fullscreenHotkeyHint,
   traySurfaceLabel,
@@ -33,7 +37,9 @@ import {
   SearchIcon,
   TrackaRadarIcon,
 } from "./Icons";
+import { HudTooltip } from "./HudTooltip";
 import { SessionCard } from "./SessionCard";
+import { SlidingSegmented, SlidingTabBar } from "./SlidingTabs";
 import { UsageAnalyticsView } from "./UsageAnalyticsView";
 import {
   buildWorkspaceGroups,
@@ -42,6 +48,58 @@ import {
 
 type FilterMode = "all" | "action" | "running" | "done" | "archived";
 type ViewMode = "flat" | "grouped";
+
+function childSortWeight(s: SessionRecord): number {
+  if (isActionableSession(s)) return 3;
+  if (isRunningSession(s)) return 2;
+  if (s.status === "COMPLETED") return 1;
+  return 0;
+}
+
+function partitionSessionTree(list: SessionRecord[]): {
+  roots: SessionRecord[];
+  childrenByParent: Map<string, SessionRecord[]>;
+} {
+  const roots: SessionRecord[] = [];
+  const byId = new Map<string, SessionRecord>();
+  for (const s of list) {
+    byId.set(s.session_id, s);
+    if (!s.parent_session_id) {
+      roots.push(s);
+    }
+  }
+  const rootSet = new Set(roots.map((r) => r.session_id));
+  const childrenByParent = new Map<string, SessionRecord[]>();
+
+  for (const s of list) {
+    if (!s.parent_session_id) continue;
+    let anchor = s.parent_session_id;
+    const visited = new Set<string>([s.session_id]);
+    while (!rootSet.has(anchor)) {
+      if (visited.has(anchor)) break;
+      visited.add(anchor);
+      const parentRec = byId.get(anchor);
+      if (!parentRec?.parent_session_id) break;
+      anchor = parentRec.parent_session_id;
+    }
+    const bucket = childrenByParent.get(anchor);
+    if (bucket) {
+      bucket.push(s);
+    } else {
+      childrenByParent.set(anchor, [s]);
+    }
+  }
+
+  for (const children of childrenByParent.values()) {
+    children.sort(
+      (a, b) =>
+        childSortWeight(b) - childSortWeight(a) ||
+        b.last_heartbeat_at_ms - a.last_heartbeat_at_ms,
+    );
+  }
+
+  return { roots, childrenByParent };
+}
 
 export function DrawerView({
   stats,
@@ -85,7 +143,29 @@ export function DrawerView({
   >({});
   const [kbdFeedback, setKbdFeedback] = useState<string | null>(null);
   const [todayUsage, setTodayUsage] = useState<UsageTotals | null>(null);
+  const [enterNonce, setEnterNonce] = useState(0);
+  const [pulsedSessionId, setPulsedSessionId] = useState<string | null>(null);
+  const [historyExternalProject, setHistoryExternalProject] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // macOS fallback hover bridge when drawer is visible while NSApp is inactive (e.g. pinned mode)
+  useEffect(() => {
+    const controller = createNativeHoverController({ dispatchMouseEvents: true });
+    let unlisten: (() => void) | null = null;
+    void listen<NativeHoverPayload>("drawer:native_hover", (ev) => {
+      if (ev.payload.hovered) {
+        controller.update(ev.payload.x, ev.payload.y);
+      } else {
+        controller.clear();
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      controller.clear();
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   const changeViewMode = (next: ViewMode) => {
     setViewMode(next);
@@ -124,10 +204,29 @@ export function DrawerView({
         setTab(event.payload);
       }
     });
+    const unlistenShown = listen<number>("drawer:shown", () => {
+      setEnterNonce((n) => n + 1);
+    });
+    const unlistenFocusSession = listen<string>("drawer:focus_session", (event) => {
+      const targetId = event.payload;
+      if (!targetId) return;
+      setTab("sessions");
+      setFilter("all");
+      setQuery("");
+      setSelectedId(targetId);
+      setKeyboardNavActive(true);
+      setExpandedMap((prev) => ({ ...prev, [targetId]: true }));
+      setPulsedSessionId(targetId);
+      window.setTimeout(() => {
+        setPulsedSessionId((cur) => (cur === targetId ? null : cur));
+      }, 1000);
+    });
     return () => {
       void unlistenPill.then((u) => u());
       void unlistenFs.then((u) => u());
       void unlistenTab.then((u) => u());
+      void unlistenShown.then((u) => u());
+      void unlistenFocusSession.then((u) => u());
     };
   }, []);
 
@@ -152,14 +251,29 @@ export function DrawerView({
       .catch(() => {});
   }, [filter, sessions]);
 
+  const activeTree = useMemo(() => partitionSessionTree(sessions), [sessions]);
+  const archivedTree = useMemo(
+    () => partitionSessionTree(archivedSessions),
+    [archivedSessions],
+  );
+  const rootSessions = activeTree.roots;
+  const currentChildrenByParent =
+    filter === "archived"
+      ? archivedTree.childrenByParent
+      : activeTree.childrenByParent;
+
   const doneCount = useMemo(
-    () => sessions.filter((s) => s.status === "COMPLETED").length,
-    [sessions],
+    () => rootSessions.filter((s) => s.status === "COMPLETED").length,
+    [rootSessions],
   );
 
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const sourceList = filter === "archived" ? archivedSessions : sessions;
+    const sourceList = filter === "archived" ? archivedTree.roots : rootSessions;
+    const childMap =
+      filter === "archived"
+        ? archivedTree.childrenByParent
+        : activeTree.childrenByParent;
     return sourceList.filter((s) => {
       if (filter === "action") {
         if (!isActionableSession(s)) return false;
@@ -170,18 +284,24 @@ export function DrawerView({
       }
 
       if (!q) return true;
+      const children = childMap.get(s.session_id) ?? [];
       const hay = [
         s.project_name,
         s.git_branch ?? "",
         s.context.goal ?? "",
         s.context.user_note ?? "",
         s.status_reason ?? "",
+        ...children.flatMap((c) => [
+          c.context.goal ?? "",
+          c.context.current_focus ?? "",
+          c.context.last_agent_conclusion ?? "",
+        ]),
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [sessions, archivedSessions, filter, query]);
+  }, [rootSessions, archivedTree, activeTree, filter, query]);
 
   // Visible & keyboard-navigable sessions in exact rendered order (excludes collapsed groups in grouped mode, AUD-06)
   const navigableSessions = useMemo(() => {
@@ -514,7 +634,8 @@ export function DrawerView({
       )}
 
       <div
-        className={`hud-shell relative flex h-full w-full flex-col overflow-hidden ${
+        key={enterNonce}
+        className={`hud-shell drawer-enter relative flex h-full w-full flex-col overflow-hidden ${
           isFullscreen ? "rounded-none" : "rounded-xl"
         }`}
         style={{
@@ -553,140 +674,144 @@ export function DrawerView({
           </div>
 
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => void toggleSizePreset()}
-              className="font-mono-tabular h-6.5 cursor-pointer rounded-md px-1.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
-              style={{
-                color: isWideFloating ? "var(--accent)" : "var(--ink-2)",
-                background: isWideFloating ? "var(--accent-soft)" : "transparent",
-                border: `1px solid ${isWideFloating ? "var(--accent-border)" : "var(--hairline)"}`,
-              }}
-              title={
+            <HudTooltip
+              placement="bottom"
+              content={
                 isWideFloating
-                  ? "恢复紧凑尺寸 (444×584)，也可直接拖拽任意边框自由调节大小"
-                  : "切换双栏宽屏看板 (860×680)，也可直接拖拽任意边框自由调节大小"
+                  ? "恢复紧凑尺寸 (444×584)，也可拖拽任意边框自由调节"
+                  : "切换双栏宽屏看板 (860×680)，也可拖拽任意边框自由调节"
               }
-              aria-label={isWideFloating ? "恢复紧凑尺寸" : "切换宽屏看板"}
             >
-              {isWideFloating ? "紧凑" : "宽屏"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void toggleFullscreen()}
-              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-              style={{
-                color: isFullscreen ? "var(--accent)" : "var(--ink-2)",
-                background: isFullscreen ? "var(--accent-soft)" : "transparent",
-              }}
-              title={
+              <button
+                type="button"
+                onClick={() => void toggleSizePreset()}
+                className="hud-btn font-mono-tabular h-6.5 cursor-pointer rounded-md px-1.5 text-[10.5px]"
+                style={{
+                  color: isWideFloating ? "var(--accent)" : "var(--ink-2)",
+                  background: isWideFloating ? "var(--accent-soft)" : "transparent",
+                  border: `1px solid ${isWideFloating ? "var(--accent-border)" : "var(--hairline)"}`,
+                }}
+                aria-label={isWideFloating ? "恢复紧凑尺寸" : "切换宽屏看板"}
+              >
+                {isWideFloating ? "紧凑" : "宽屏"}
+              </button>
+            </HudTooltip>
+            <HudTooltip
+              placement="bottom"
+              content={
                 isFullscreen
                   ? `还原浮动窗口 (${fullscreenHotkeyHint()} / Esc / 双击标题栏)`
                   : `全屏展开看板 (${fullscreenHotkeyHint()} / 双击标题栏)`
               }
-              aria-label={isFullscreen ? "还原浮动窗口" : "全屏展开看板"}
             >
-              {isFullscreen ? <RestoreIcon size={13} /> : <MaximizeIcon size={13} />}
-            </button>
-            <button
-              type="button"
-              onClick={() => void togglePillVisibility()}
-              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-              style={{
-                color: pillVisible ? "var(--ink-2)" : "var(--st-wait)",
-                background: pillVisible ? "transparent" : "var(--st-wait-soft)",
-              }}
-              title={
+              <button
+                type="button"
+                onClick={() => void toggleFullscreen()}
+                className="hud-icon-btn flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md"
+                style={{
+                  color: isFullscreen ? "var(--accent)" : "var(--ink-2)",
+                  background: isFullscreen ? "var(--accent-soft)" : "transparent",
+                }}
+                aria-label={isFullscreen ? "还原浮动窗口" : "全屏展开看板"}
+              >
+                {isFullscreen ? <RestoreIcon size={13} /> : <MaximizeIcon size={13} />}
+              </button>
+            </HudTooltip>
+            <HudTooltip
+              placement="bottom"
+              content={
                 pillVisible
                   ? `隐藏桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${formatHotkeyDisplay(settings.hotkey_toggle_pill)})` : ""}`
                   : `显示桌面悬浮胶囊${settings.hotkey_toggle_pill ? ` (${formatHotkeyDisplay(settings.hotkey_toggle_pill)})` : `（免${traySurfaceLabel()}一键召回）`}`
               }
-              aria-label={pillVisible ? "隐藏悬浮胶囊" : "显示悬浮胶囊"}
             >
-              <PillCapsuleIcon size={13} hidden={!pillVisible} />
-            </button>
-            <button
-              type="button"
-              onClick={() => void toggleDnd()}
-              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-              style={{
-                color: settings.dnd ? "var(--st-wait)" : "var(--ink-2)",
-                background: settings.dnd ? "var(--st-wait-soft)" : "transparent",
-              }}
-              title={settings.dnd ? "勿扰模式已开启（点击恢复提醒）" : "开启全局勿扰模式"}
-              aria-label="切换勿扰模式"
+              <button
+                type="button"
+                onClick={() => void togglePillVisibility()}
+                className="hud-icon-btn flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md"
+                style={{
+                  color: pillVisible ? "var(--ink-2)" : "var(--st-wait)",
+                  background: pillVisible ? "transparent" : "var(--st-wait-soft)",
+                }}
+                aria-label={pillVisible ? "隐藏悬浮胶囊" : "显示悬浮胶囊"}
+              >
+                <PillCapsuleIcon size={13} hidden={!pillVisible} />
+              </button>
+            </HudTooltip>
+            <HudTooltip
+              placement="bottom"
+              content={settings.dnd ? "勿扰模式已开启（点击恢复提醒）" : "开启全局勿扰模式"}
             >
-              {settings.dnd ? <BellOffIcon size={13} /> : <BellIcon size={13} />}
-            </button>
-            <button
-              type="button"
-              onClick={togglePinDrawer}
-              className="flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md transition-colors hover:bg-[var(--hover)]"
-              style={{
-                color: pinnedOpen ? "var(--accent)" : "var(--ink-2)",
-                background: pinnedOpen ? "var(--accent-soft)" : "transparent",
-              }}
-              title={pinnedOpen ? "已固定抽屉（失焦不自动隐藏）" : "固定抽屉"}
-              aria-label="固定抽屉"
+              <button
+                type="button"
+                onClick={() => void toggleDnd()}
+                className="hud-icon-btn flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md"
+                style={{
+                  color: settings.dnd ? "var(--st-wait)" : "var(--ink-2)",
+                  background: settings.dnd ? "var(--st-wait-soft)" : "transparent",
+                }}
+                aria-label="切换勿扰模式"
+              >
+                {settings.dnd ? <BellOffIcon size={13} /> : <BellIcon size={13} />}
+              </button>
+            </HudTooltip>
+            <HudTooltip
+              placement="bottom"
+              content={pinnedOpen ? "已固定抽屉（失焦不自动隐藏）" : "固定抽屉"}
             >
-              <PinIcon size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={() => void invoke("cmd_hide_drawer")}
-              className="font-mono-tabular cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] transition-colors hover:bg-[var(--hover)]"
-              style={{
-                background: "var(--well)",
-                border: "1px solid var(--hairline)",
-                color: "var(--ink-3)",
-              }}
-              title="隐藏抽屉 (Esc)"
-            >
-              Esc
-            </button>
+              <button
+                type="button"
+                onClick={togglePinDrawer}
+                className="hud-icon-btn flex h-6.5 w-6.5 cursor-pointer items-center justify-center rounded-md"
+                style={{
+                  color: pinnedOpen ? "var(--accent)" : "var(--ink-2)",
+                  background: pinnedOpen ? "var(--accent-soft)" : "transparent",
+                }}
+                aria-label="固定抽屉"
+              >
+                <PinIcon size={13} />
+              </button>
+            </HudTooltip>
+            <HudTooltip placement="bottom" content="隐藏抽屉 (Esc)">
+              <button
+                type="button"
+                onClick={() => void invoke("cmd_hide_drawer")}
+                className="hud-btn font-mono-tabular cursor-pointer rounded px-1.5 py-0.5 text-[10.5px]"
+                style={{
+                  background: "var(--well)",
+                  border: "1px solid var(--hairline)",
+                  color: "var(--ink-3)",
+                }}
+              >
+                Esc
+              </button>
+            </HudTooltip>
           </div>
         </header>
 
-        {/* Segmented 4-Tab Navigation */}
+        {/* Segmented 4-Tab Navigation with Smooth Sliding Inkbar */}
         <nav
           className="flex h-9 shrink-0 items-center justify-between px-3.5"
           style={{ borderBottom: "1px solid var(--hairline)" }}
           aria-label="主导航"
         >
-          <div className="flex h-full items-center gap-4">
-            {(
-              [
-                ["sessions", "活跃"],
-                ["history", "历史"],
-                ["usage", "用量"],
-                ["settings", "接入"],
-              ] as const
-            ).map(([id, label]) => {
-              const active = tab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className="flex h-full cursor-pointer items-center border-b-2 px-0.5 text-[12px] transition-colors"
-                  style={{
-                    borderBottomColor: active ? "var(--accent)" : "transparent",
-                    color: active ? "var(--ink)" : "var(--ink-2)",
-                    fontWeight: active ? 600 : 400,
-                  }}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
+          <SlidingTabBar
+            items={[
+              { id: "sessions", label: "活跃" },
+              { id: "history", label: "历史" },
+              { id: "usage", label: "用量" },
+              { id: "settings", label: "接入" },
+            ]}
+            activeId={tab}
+            onChange={setTab}
+          />
 
           <span
             className="font-mono-tabular text-[10.5px]"
             style={{ color: "var(--ink-3)" }}
           >
             {tab === "sessions"
-              ? `${sessions.length} 会话`
+              ? `${rootSessions.length} 会话`
               : tab === "history"
                 ? "近 30 天"
                 : tab === "usage"
@@ -723,46 +848,20 @@ export function DrawerView({
                   />
                 </div>
 
-                <div
-                  className="flex shrink-0 rounded-md p-0.5 text-[11px]"
-                  style={{
-                    background: "var(--well)",
-                    border: "1px solid var(--hairline)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => changeViewMode("flat")}
-                    className="h-6 cursor-pointer rounded px-2 transition-colors"
-                    style={{
-                      background: viewMode === "flat" ? "var(--hover)" : "transparent",
-                      color: viewMode === "flat" ? "var(--ink)" : "var(--ink-2)",
-                      fontWeight: viewMode === "flat" ? 500 : 400,
-                    }}
-                  >
-                    列表
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => changeViewMode("grouped")}
-                    className="h-6 cursor-pointer rounded px-2 transition-colors"
-                    style={{
-                      background:
-                        viewMode === "grouped" ? "var(--hover)" : "transparent",
-                      color:
-                        viewMode === "grouped" ? "var(--ink)" : "var(--ink-2)",
-                      fontWeight: viewMode === "grouped" ? 500 : 400,
-                    }}
-                  >
-                    仓库
-                  </button>
-                </div>
+                <SlidingSegmented
+                  items={[
+                    { id: "flat" as ViewMode, label: "列表" },
+                    { id: "grouped" as ViewMode, label: "仓库" },
+                  ]}
+                  value={viewMode}
+                  onChange={changeViewMode}
+                />
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 {(
                   [
-                    ["all", "全部", sessions.length, null],
+                    ["all", "全部", rootSessions.length, null],
                     ["action", "待处理", actionTotal, "led-wait"],
                     ["running", "进行中", counts.running, "led-running"],
                     ["done", "已完成", doneCount, "led-done"],
@@ -775,7 +874,7 @@ export function DrawerView({
                       key={key}
                       type="button"
                       onClick={() => setFilter(key)}
-                      className="inline-flex h-5.5 cursor-pointer items-center gap-1.5 rounded px-2 transition-colors hover:bg-[var(--hover)]"
+                      className="hud-chip inline-flex h-5.5 cursor-pointer items-center gap-1.5 rounded px-2"
                       style={{
                         background: active ? "var(--accent-soft)" : "transparent",
                         border: `1px solid ${active ? "var(--accent-border)" : "var(--hairline)"}`,
@@ -807,9 +906,9 @@ export function DrawerView({
                   style={{ color: "var(--ink-2)" }}
                 >
                   <p style={{ color: "var(--ink)" }}>
-                    {sessions.length === 0 ? "暂无活跃会话" : "无匹配结果"}
+                    {rootSessions.length === 0 ? "暂无活跃会话" : "无匹配结果"}
                   </p>
-                  {sessions.length === 0 && (
+                  {rootSessions.length === 0 && (
                     <button
                       type="button"
                       onClick={() => setTab("settings")}
@@ -827,10 +926,12 @@ export function DrawerView({
               ) : viewMode === "grouped" ? (
                 <WorkspaceGroupList
                   sessions={filteredSessions}
+                  childrenByParent={currentChildrenByParent}
                   nowMs={nowMs}
                   selectedSessionId={
                     keyboardNavActive ? effectiveSelectedId : null
                   }
+                  pulsedSessionId={pulsedSessionId}
                   expandedMap={expandedMap}
                   collapsedMap={collapsedGroups}
                   onToggleGroup={(groupKey) =>
@@ -857,11 +958,13 @@ export function DrawerView({
                     <SessionCard
                       key={s.session_id}
                       session={s}
+                      childSessions={currentChildrenByParent.get(s.session_id)}
                       nowMs={nowMs}
                       enableViewTransition
                       isSelected={
                         keyboardNavActive && effectiveSelectedId === s.session_id
                       }
+                      isPulsed={pulsedSessionId === s.session_id}
                       isExpanded={Boolean(expandedMap[s.session_id])}
                       onToggleExpand={(open) =>
                         handleToggleSessionExpand(s.session_id, open)
@@ -887,6 +990,8 @@ export function DrawerView({
             <HistoryTimelineView
               liveSignal={sessionsRev}
               llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+              externalProjectFilter={historyExternalProject}
+              onConsumeExternalProject={() => setHistoryExternalProject(null)}
             />
           </main>
         ) : tab === "usage" ? (
@@ -895,6 +1000,10 @@ export function DrawerView({
               liveSignal={sessionsRev}
               llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
               onReportLoaded={(rep) => setTodayUsage(rep.today_quick)}
+              onSelectProjectHistory={(projName) => {
+                setHistoryExternalProject(projName);
+                setTab("history");
+              }}
             />
           </main>
         ) : (

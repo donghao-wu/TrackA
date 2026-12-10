@@ -150,7 +150,15 @@ pub fn apply_normalized_event(
 
     rec.last_heartbeat_at_ms = ev.timestamp_ms;
 
-    // Update host metadata if newly discovered
+    // Update host metadata & late-discovered parent link
+    if rec.parent_session_id.is_none() {
+        if let Some(ref p) = ev.parent_session_key {
+            if p != &rec.session_id {
+                rec.parent_session_id = Some(p.clone());
+                rec.disambiguation_index = 0;
+            }
+        }
+    }
     if let Some(pid) = ev.agent_pid {
         rec.host_window.agent_pid = Some(pid);
     }
@@ -424,6 +432,11 @@ pub fn apply_normalized_event(
             rec.status_changed_at_ms = ev.timestamp_ms;
             rec.status_reason = Some("会话已结束".to_string());
         }
+    }
+
+    // Subagent children fold silently under their parent and never accumulate unread alert badges
+    if rec.parent_session_id.is_some() {
+        rec.flags.unread = false;
     }
 
     let status_changed = previous_status != Some(rec.status);

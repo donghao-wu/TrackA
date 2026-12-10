@@ -7,6 +7,7 @@ import { PillView } from "./components/PillView";
 import {
   applyAppearance,
   DEFAULT_FONT_PRESET,
+  DEFAULT_MOTION_LEVEL,
   DEFAULT_THEME,
   getCachedAppearance,
 } from "./theme";
@@ -48,6 +49,17 @@ const DEFAULT_SETTINGS: AppSettings = {
   llm_model: "",
   llm_cli_tool: "claude",
   llm_auto_summarize: true,
+  notification_style: "island",
+  island_auto_dismiss_secs: 6,
+  island_hover_peek: true,
+  pill_style: "capsule",
+  pill_avatar: "radar",
+  pill_custom_avatar_file: null,
+  pill_idle_opacity: 55,
+  pill_density: "standard",
+  pill_border_glow: true,
+  motion_level: DEFAULT_MOTION_LEVEL,
+  sound_cues: false,
 };
 
 export default function App() {
@@ -66,10 +78,10 @@ export default function App() {
   }));
   const lastOrderSigRef = useRef<string>("");
 
-  // Keep :root theme, font preset, and color-scheme synchronized across BOTH pill and drawer windows
+  // Keep :root theme, font preset, motion level, and color-scheme synchronized across BOTH pill and drawer windows
   useEffect(() => {
-    applyAppearance(settings.theme, settings.font_preset);
-  }, [settings.theme, settings.font_preset]);
+    applyAppearance(settings.theme, settings.font_preset, settings.motion_level);
+  }, [settings.theme, settings.font_preset, settings.motion_level]);
 
   useEffect(() => {
     const applySessions = (nextSessions: SessionRecord[], nextCounts?: SessionSummaryCounts) => {

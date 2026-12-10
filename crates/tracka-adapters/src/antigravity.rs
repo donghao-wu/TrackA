@@ -92,6 +92,128 @@ fn parse_agy_steps(args: &Value) -> Option<Vec<StepItem>> {
     }
 }
 
+fn is_canonical_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_subagent_role_hint(content: &str) -> Option<String> {
+    let (_, after_content) = content.split_once("content=")?;
+    let first_line = after_content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut cleaned = first_line
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    for prefix in ["You are ", "You're ", "Act as ", "Role: "] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.to_string();
+            break;
+        }
+    }
+    // Strip trailing boilerplate clauses like " implementing ..." when a parenthetical role already exists
+    if let (Some(open_paren), Some(end_paren)) = (cleaned.find('('), cleaned.find(')')) {
+        if open_paren < end_paren && end_paren >= 6 && end_paren <= 64 {
+            cleaned = cleaned[..=end_paren].to_string();
+        }
+    }
+    let trimmed = cleaned.trim().trim_end_matches(['.', ':', '。', '：', ',']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(scrub_secrets(&truncate_chars(trimmed, 56)))
+}
+
+/// Inspects line 0 of an Antigravity `transcript.jsonl` / `transcript_full.jsonl` to determine
+/// whether this conversation was spawned as a subagent of a parent conversation:
+/// Antigravity subagents begin with `step_index: 0, type: "SYSTEM_MESSAGE"` containing
+/// `[Message] ... sender=<36-char-parent-uuid> ... content=...`, whereas root user conversations
+/// begin with `type: "USER_INPUT"`.
+/// Returns `Some(("antigravity:<parent_uuid>", optional_role_label))`.
+pub fn sniff_antigravity_parent_and_role(transcript_path: &Path) -> Option<(String, Option<String>)> {
+    if !is_safe_transcript_path(transcript_path) {
+        return None;
+    }
+    // Prefer compact sibling `transcript.jsonl` when `transcript_full.jsonl` was recorded
+    let candidate = if transcript_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "transcript_full.jsonl")
+    {
+        let compact = transcript_path.with_file_name("transcript.jsonl");
+        if compact.is_file() {
+            compact
+        } else {
+            transcript_path.to_path_buf()
+        }
+    } else {
+        transcript_path.to_path_buf()
+    };
+
+    if !candidate.is_file() {
+        return None;
+    }
+    let file = File::open(&candidate).ok()?;
+    let mut reader = BufReader::new(file.take(64 * 1024));
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).ok()?;
+    if n == 0 {
+        return None;
+    }
+
+    let trimmed_line = first_line.trim();
+    if let Ok(obj) = serde_json::from_str::<Value>(trimmed_line) {
+        let msg_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
+        if msg_type != "SYSTEM_MESSAGE" && source != "SYSTEM" {
+            return None;
+        }
+        let content = obj.get("content").and_then(Value::as_str)?;
+        if !content.contains("[Message]") {
+            return None;
+        }
+        let (_, after_sender) = content.split_once("sender=")?;
+        let sender_token = after_sender.split_whitespace().next()?.trim();
+        if !is_canonical_uuid(sender_token) {
+            return None;
+        }
+        let role = extract_subagent_role_hint(content);
+        return Some((format!("antigravity:{}", sender_token), role));
+    }
+
+    // Bounded fallback when line 0 exceeds 64 KB (truncated JSON): still detect `[Message] ... sender=<uuid>`
+    if !(trimmed_line.contains("\"SYSTEM_MESSAGE\"") || trimmed_line.contains("\"SYSTEM\""))
+        || !trimmed_line.contains("[Message]")
+    {
+        return None;
+    }
+    let (_, after_sender) = trimmed_line.split_once("sender=")?;
+    let sender_token = after_sender
+        .split(|c: char| c.is_whitespace() || c == '\\' || c == '"')
+        .next()?
+        .trim();
+    if !is_canonical_uuid(sender_token) {
+        return None;
+    }
+    let role = extract_subagent_role_hint(after_sender)
+        .map(|s| s.replace("\\n", " ").replace("\\\"", "\""));
+    Some((format!("antigravity:{}", sender_token), role))
+}
+
 fn extract_agy_question(args: &Value) -> Option<String> {
     let first_q = args
         .get("questions")?
@@ -153,11 +275,25 @@ impl AgentAdapter for AntigravityAdapter {
             .map(str::to_string)
             .unwrap_or_else(|| format!("pid-{}", envelope.client_pid));
 
+        let transcript_path = j
+            .get("transcriptPath")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let session_key = format!("antigravity:{}", conv_id);
+        let mut sniffed_role: Option<String> = None;
         let parent_key = j
             .get("parentConversationId")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .map(|p| format!("antigravity:{}", p));
+            .map(|p| format!("antigravity:{}", p))
+            .or_else(|| {
+                let tp = transcript_path.as_deref()?;
+                let (parent_id, role) = sniff_antigravity_parent_and_role(Path::new(tp))?;
+                sniffed_role = role;
+                Some(parent_id)
+            })
+            .filter(|p| p != &session_key);
 
         let workspace_path = j
             .get("workspacePaths")
@@ -168,11 +304,6 @@ impl AgentAdapter for AntigravityAdapter {
             .or(envelope.cwd.as_deref())
             .map(normalize_workspace_path);
 
-        let transcript_path = j
-            .get("transcriptPath")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
         let model_name = j
             .get("modelName")
             .and_then(Value::as_str)
@@ -180,8 +311,15 @@ impl AgentAdapter for AntigravityAdapter {
 
         let is_child = parent_key.is_some();
 
+        let prompt_text = j
+            .get("lastUserInput")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or(sniffed_role);
+
         let mut ev = NormalizedEvent {
-            session_key: format!("antigravity:{}", conv_id),
+            session_key,
             parent_session_key: parent_key,
             agent: AgentKind::Antigravity,
             environment: envelope.environment.clone(),
@@ -200,10 +338,7 @@ impl AgentAdapter for AntigravityAdapter {
             approval_confidence: None,
             risk_level: None,
             status_reason: None,
-            prompt_text: j
-                .get("lastUserInput")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            prompt_text,
             native_summary_title: None,
             current_focus: None,
             steps_update: None,
@@ -212,7 +347,9 @@ impl AgentAdapter for AntigravityAdapter {
             increment_tool_count: false,
             agent_conclusion: None,
             subagent_delta: 0,
-            is_subagent_only: is_child,
+            // Keep Antigravity subagents as child SessionRecords (`parent_session_id = Some(...)`)
+            // so the drawer can fold them cleanly under their parent card without inflating counts.
+            is_subagent_only: false,
             is_session_end: false,
             is_new_turn: false,
             timestamp_ms: envelope.captured_at_ms,

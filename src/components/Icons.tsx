@@ -546,3 +546,23 @@ export function ResizeGripIcon({ size = 11, className = "" }: IconProps) {
     </svg>
   );
 }
+
+export function SubagentBranchIcon({ size = 11, className = "" }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M4.5 2.5v6.5a2 2 0 0 0 2 2h6" />
+      <polyline points="10 8.5 12.5 11 10 13.5" />
+    </svg>
+  );
+}

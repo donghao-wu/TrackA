@@ -82,9 +82,12 @@ pub fn build_daily_digest(
         ),
     };
 
-    let sessions = store
+    let sessions: Vec<SessionRecord> = store
         .list_sessions_in_time_range(start_ms, end_ms)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|s| s.parent_session_id.is_none())
+        .collect();
 
     let range_totals = store
         .query_usage_totals_in_range(start_ms, end_ms, pricing)
