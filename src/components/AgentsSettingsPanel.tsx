@@ -29,6 +29,7 @@ import {
   type NotificationStyleId,
   type PillAvatarId,
   type PillDensityId,
+  type PillDockInfo,
   type PillStyleId,
 } from "../types";
 import { AgentLogo, RefreshIcon } from "./Icons";
@@ -301,7 +302,32 @@ export function AgentsSettingsPanel({
   const [customAvatarUrl, setCustomAvatarUrl] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [previewMood, setPreviewMood] = useState<AvatarMood>("running");
+  const [notchInfo, setNotchInfo] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    void invoke<PillDockInfo>("cmd_get_pill_dock_info")
+      .then((info) => {
+        if (info) {
+          setNotchInfo({ w: info.notch_width ?? 0, h: info.notch_height ?? 0 });
+        }
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | null = null;
+    void listen<PillDockInfo>("pill:dock_changed", (ev) => {
+      if (ev.payload) {
+        setNotchInfo({
+          w: ev.payload.notch_width ?? 0,
+          h: ev.payload.notch_height ?? 0,
+        });
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [settings.pill_style]);
 
   useEffect(() => {
     void invoke<string | null>("cmd_load_pill_avatar")
@@ -1027,6 +1053,13 @@ export function AgentsSettingsPanel({
               );
             })}
           </div>
+          {activePillStyle === "notch_island" && (
+            <p className="text-[10.5px]" style={{ color: "var(--ink-3)" }}>
+              {notchInfo.w > 0 && notchInfo.h > 0
+                ? `已识别本机刘海屏（${notchInfo.w}×${notchInfo.h}pt），左右翼将自动无缝包裹物理刘海，展开时自动避让摄像头区域。`
+                : "当前主屏无物理刘海，灵动岛将居中贴齐顶部菜单栏下沿对称展开。"}
+            </p>
+          )}
         </div>
 
         {/* 4 Avatar Personas + Custom Upload */}

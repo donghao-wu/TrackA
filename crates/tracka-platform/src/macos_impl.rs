@@ -1,6 +1,6 @@
 use crate::{
-    FocusOutcome, ForegroundCallback, ForegroundInfo, MonitorChangeCallback, MonitorRect,
-    NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
+    FocusOutcome, ForegroundCallback, ForegroundInfo, HardwareNotchGeometry, MonitorChangeCallback,
+    MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
 };
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -46,6 +46,15 @@ pub(crate) struct CGRect {
     pub size: CGSize,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct NSEdgeInsets {
+    pub top: f64,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+}
+
 unsafe impl Encode for CGPoint {
     const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
 }
@@ -56,6 +65,13 @@ unsafe impl Encode for CGSize {
 
 unsafe impl Encode for CGRect {
     const ENCODING: Encoding = Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
+}
+
+unsafe impl Encode for NSEdgeInsets {
+    const ENCODING: Encoding = Encoding::Struct(
+        "NSEdgeInsets",
+        &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+    );
 }
 
 // AppKit NSWindowStyleMask bitflags
@@ -71,6 +87,10 @@ const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
 
 // AppKit window levels & activation options
 const NS_STATUS_WINDOW_LEVEL: isize = 25;
+// One level above the macOS status bar (25) and menu bar (24), yet far below
+// NSPopUpMenuWindowLevel (101), so notch-docked islands seamlessly wrap the physical
+// MacBook camera housing without hiding dropdown menus.
+const NS_PILL_NOTCH_WINDOW_LEVEL: isize = NS_STATUS_WINDOW_LEVEL + 1;
 const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
 const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
 
@@ -670,6 +690,84 @@ fn query_monitor_work_rects() -> Vec<MonitorRect> {
     query_monitors_via_coregraphics()
 }
 
+pub(crate) fn compute_hardware_notch_from_screen_metrics(
+    frame: CGRect,
+    insets: NSEdgeInsets,
+    aux_left: CGRect,
+    aux_right: CGRect,
+) -> Option<HardwareNotchGeometry> {
+    if frame.size.width <= 0.0 || frame.size.height <= 0.0 || insets.top < 12.0 {
+        return None;
+    }
+    let height = insets.top.round().clamp(24.0, 48.0) as u32;
+    let has_aux = aux_left.size.width > 0.0
+        && aux_right.size.width > 0.0
+        && aux_right.origin.x > aux_left.origin.x + aux_left.size.width;
+    let (width, center_x) = if has_aux {
+        let notch_left = aux_left.origin.x + aux_left.size.width;
+        let notch_right = aux_right.origin.x;
+        let w = (notch_right - notch_left).round().clamp(80.0, 360.0) as u32;
+        let cx = ((notch_left + notch_right) * 0.5).round() as i32;
+        (w, cx)
+    } else {
+        let cx = (frame.origin.x + frame.size.width * 0.5).round() as i32;
+        (184, cx)
+    };
+    Some(HardwareNotchGeometry {
+        screen_top: 0,
+        center_x,
+        width,
+        height,
+    })
+}
+
+fn query_primary_hardware_notch_main() -> Option<HardwareNotchGeometry> {
+    unsafe {
+        let cls = AnyClass::get(c"NSScreen")?;
+        let screens: *mut AnyObject = msg_send![cls, screens];
+        if screens.is_null() {
+            return None;
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return None;
+        }
+        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
+        if primary.is_null() {
+            return None;
+        }
+        let sel_insets = sel_registerName(c"safeAreaInsets".as_ptr());
+        let has_insets: Bool = msg_send![primary, respondsToSelector: sel_insets];
+        if !has_insets.as_bool() {
+            return None;
+        }
+        let frame: CGRect = msg_send![primary, frame];
+        let insets: NSEdgeInsets = msg_send![primary, safeAreaInsets];
+        if insets.top < 12.0 {
+            return None;
+        }
+        let sel_aux_l = sel_registerName(c"auxiliaryTopLeftArea".as_ptr());
+        let sel_aux_r = sel_registerName(c"auxiliaryTopRightArea".as_ptr());
+        let has_aux_l: Bool = msg_send![primary, respondsToSelector: sel_aux_l];
+        let has_aux_r: Bool = msg_send![primary, respondsToSelector: sel_aux_r];
+        let aux_l = if has_aux_l.as_bool() {
+            msg_send![primary, auxiliaryTopLeftArea]
+        } else {
+            CGRect::default()
+        };
+        let aux_r = if has_aux_r.as_bool() {
+            msg_send![primary, auxiliaryTopRightArea]
+        } else {
+            CGRect::default()
+        };
+        compute_hardware_notch_from_screen_metrics(frame, insets, aux_l, aux_r)
+    }
+}
+
+fn query_primary_hardware_notch() -> Option<HardwareNotchGeometry> {
+    run_on_main_sync(query_primary_hardware_notch_main).flatten()
+}
+
 // ---------------------------------------------------------------------------
 // Native NSWindow Non-Activating HUD Styling & Atomic Frame Control
 // ---------------------------------------------------------------------------
@@ -691,6 +789,17 @@ extern "C" fn panel_return_no(_this: *mut c_void, _cmd: *const c_void) -> u8 {
 
 extern "C" fn panel_return_yes(_this: *mut c_void, _cmd: *const c_void) -> u8 {
     1
+}
+
+/// Allows `TrackaPillPanel` to sit flush at physical screen top (`y = 0`) over the menu bar
+/// / MacBook hardware camera notch without AppKit clamping it down to `visibleFrame.top`.
+extern "C" fn panel_constrain_frame_rect(
+    _this: *mut c_void,
+    _cmd: *const c_void,
+    frame_rect: CGRect,
+    _screen: *mut c_void,
+) -> CGRect {
+    frame_rect
 }
 
 fn register_panel_subclass(name: &CStr, can_become_key: bool) -> *const c_void {
@@ -717,6 +826,16 @@ fn register_panel_subclass(name: &CStr, can_become_key: bool) -> *const c_void {
             panel_return_no as *const c_void
         };
         class_addMethod(cls, sel_key, key_imp, types);
+        if !can_become_key {
+            let sel_constrain = sel_registerName(c"constrainFrameRect:toScreen:".as_ptr());
+            let rect_types = c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@".as_ptr();
+            class_addMethod(
+                cls,
+                sel_constrain,
+                panel_constrain_frame_rect as *const c_void,
+                rect_types,
+            );
+        }
         objc_registerClassPair(cls);
         cls as *const c_void
     }
@@ -998,7 +1117,7 @@ unsafe fn apply_pill_style_main(ns_win: *mut AnyObject) {
     let _: () = msg_send![ns_win, setIgnoresMouseEvents: Bool::NO];
     let _: () = msg_send![ns_win, setAcceptsMouseMovedEvents: Bool::YES];
     apply_transparent_base_main(ns_win);
-    let _: () = msg_send![ns_win, setLevel: NS_STATUS_WINDOW_LEVEL];
+    let _: () = msg_send![ns_win, setLevel: NS_PILL_NOTCH_WINDOW_LEVEL];
     // CanJoinAllSpaces + FullScreenAuxiliary + NonactivatingPanel lets the pill follow across
     // ALL Desktop Spaces and float over native macOS Fullscreen Spaces without stealing focus.
     let behavior = NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
@@ -2046,6 +2165,10 @@ impl PlatformBridge for MacosPlatformBridge {
         query_monitor_work_rects()
     }
 
+    fn primary_hardware_notch(&self) -> Option<HardwareNotchGeometry> {
+        query_primary_hardware_notch()
+    }
+
     fn macos_accessibility_trusted(&self) -> bool {
         unsafe { AXIsProcessTrusted() != 0 }
     }
@@ -2186,5 +2309,53 @@ mod tests {
         assert_eq!((x, y, w, h), (2000.0, 90.0, 110.0, 38.0));
         // CGEvent cursor query should succeed cleanly without Accessibility prompts
         assert!(query_cursor_top_left_cg().is_some());
+    }
+
+    #[test]
+    fn hardware_notch_metrics_parse_macbook_pro_14_and_reject_non_notched() {
+        let frame = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 1512.0,
+                height: 982.0,
+            },
+        };
+        let aux_l = CGRect {
+            origin: CGPoint { x: 0.0, y: 950.0 },
+            size: CGSize {
+                width: 663.0,
+                height: 32.0,
+            },
+        };
+        let aux_r = CGRect {
+            origin: CGPoint { x: 848.0, y: 950.0 },
+            size: CGSize {
+                width: 664.0,
+                height: 32.0,
+            },
+        };
+        let insets = NSEdgeInsets {
+            top: 32.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        };
+        let parsed = compute_hardware_notch_from_screen_metrics(frame, insets, aux_l, aux_r)
+            .expect("notched 14-inch MBP must produce HardwareNotchGeometry");
+        assert_eq!(parsed.screen_top, 0);
+        assert_eq!(parsed.width, 185);
+        assert_eq!(parsed.height, 32);
+        assert_eq!(parsed.center_x, 756);
+
+        // Non-notched external display (safeAreaInsets.top == 0) returns None
+        assert_eq!(
+            compute_hardware_notch_from_screen_metrics(
+                frame,
+                NSEdgeInsets::default(),
+                CGRect::default(),
+                CGRect::default(),
+            ),
+            None
+        );
     }
 }

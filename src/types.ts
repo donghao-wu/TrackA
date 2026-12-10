@@ -125,6 +125,12 @@ export type MotionLevelId = "full" | "subtle" | "off";
 
 export type IslandStageMode = "resting" | "alert" | "peek" | "edge_expanded";
 
+export interface PillDockInfo {
+  dock_edge: "left" | "right" | "top_center" | null;
+  notch_width: number;
+  notch_height: number;
+}
+
 export interface IslandStageResponse {
   anchor_x: "left" | "center" | "right";
   anchor_y: "top" | "bottom";
@@ -133,6 +139,8 @@ export interface IslandStageResponse {
   stage_w: number;
   stage_h: number;
   dock_edge: "left" | "right" | "top_center" | null;
+  notch_width: number;
+  notch_height: number;
 }
 
 export interface IslandTransitionPayload {

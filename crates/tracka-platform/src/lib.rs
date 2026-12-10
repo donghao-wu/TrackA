@@ -195,6 +195,20 @@ pub struct IslandStageGeometry {
     pub anchor_y: IslandAnchorY,
 }
 
+/// Physical display camera housing (hardware notch) bounds on macOS notched MacBooks,
+/// expressed in global top-left logical points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareNotchGeometry {
+    /// Top Y edge of the display containing the hardware notch (0 on primary display).
+    pub screen_top: i32,
+    /// Horizontal midpoint of the physical camera housing.
+    pub center_x: i32,
+    /// Width of the physical camera housing in logical points (e.g. ~185pt on 14" MacBook Pro).
+    pub width: u32,
+    /// Height of the physical camera housing / `safeAreaInsets.top` (e.g. ~32pt).
+    pub height: u32,
+}
+
 fn find_monitor_for_point(monitors: &[MonitorRect], px: i32, py: i32) -> Option<MonitorRect> {
     if monitors.is_empty() {
         return None;
@@ -249,8 +263,13 @@ pub fn compute_island_stage_rect(
     };
 
     let margin = if allow_flush_edge { 0 } else { 8 };
+    let effective_top = if allow_flush_edge && force_center && resting_y < mon.top {
+        resting_y
+    } else {
+        mon.top
+    };
     let clamped_w = tw.min((mon.width() - margin * 2).max(1) as u32);
-    let clamped_h = th.min((mon.height() - margin * 2).max(1) as u32);
+    let clamped_h = th.min((mon.bottom - effective_top - margin * 2).max(1) as u32);
 
     let anchor_x = if force_center {
         IslandAnchorX::Center
@@ -262,12 +281,12 @@ pub fn compute_island_stage_rect(
 
     let raw_x = match anchor_x {
         IslandAnchorX::Left => resting_x,
-        IslandAnchorX::Center => resting_x + ((resting_w as i32) - (clamped_w as i32)) / 2,
+        IslandAnchorX::Center => resting_x + ((resting_w as i32) - (clamped_w as i32)).div_euclid(2),
         IslandAnchorX::Right => resting_x + (resting_w as i32) - (clamped_w as i32),
     };
 
     let space_below = mon.bottom - margin - resting_y;
-    let space_above = (resting_y + resting_h as i32) - (mon.top + margin);
+    let space_above = (resting_y + resting_h as i32) - (effective_top + margin);
     let anchor_y = if space_below >= clamped_h as i32 || space_below >= space_above {
         IslandAnchorY::Top
     } else {
@@ -281,7 +300,7 @@ pub fn compute_island_stage_rect(
 
     let min_x = mon.left + margin;
     let max_x = (mon.right - (clamped_w as i32) - margin).max(min_x);
-    let min_y = mon.top + margin;
+    let min_y = effective_top + margin;
     let max_y = (mon.bottom - (clamped_h as i32) - margin).max(min_y);
 
     IslandStageGeometry {
@@ -325,20 +344,49 @@ pub fn compute_edge_dock_rect(
     (dock_x, cur_y.clamp(min_y, max_y), side)
 }
 
-/// Computes top-center docking coordinates flush beneath the primary menu bar (`mon.top`)
-/// for `notch_island` mode.
-pub fn compute_notch_island_rect(monitors: &[MonitorRect], w: u32, h: u32) -> (i32, i32) {
+/// Computes top-center docking coordinates for `notch_island` mode:
+/// - On macOS displays with a physical hardware notch (`Some(notch)`), anchors flush to the
+///   physical display top (`notch.screen_top`, typically `0`) centered on `notch.center_x`;
+/// - On displays without a hardware notch (`None`), anchors flush beneath the menu bar (`mon.top`).
+pub fn compute_notch_island_rect_with_notch(
+    monitors: &[MonitorRect],
+    w: u32,
+    h: u32,
+    notch: Option<HardwareNotchGeometry>,
+) -> (i32, i32) {
     let Some(mon) = monitors
         .iter()
         .find(|m| m.is_primary)
         .or_else(|| monitors.first())
     else {
-        return (600, 28);
+        return match notch {
+            Some(n) if n.width > 0 && n.height > 0 => {
+                (n.center_x - (w as i32) / 2, n.screen_top)
+            }
+            _ => (600, 28),
+        };
     };
+
+    if let Some(n) = notch {
+        if n.width > 0 && n.height > 0 {
+            let max_x = (mon.right - w as i32).max(mon.left);
+            let x = (n.center_x - (w as i32) / 2).clamp(mon.left, max_x);
+            let max_y = (mon.bottom - h as i32).max(n.screen_top);
+            let y = n.screen_top.min(max_y);
+            return (x, y);
+        }
+    }
+
     let x = mon.left + ((mon.width() - w as i32) / 2).max(0);
     let max_y = (mon.bottom - h as i32).max(mon.top);
     let y = mon.top.min(max_y);
     (x, y)
+}
+
+/// Computes top-center docking coordinates flush beneath the primary menu bar (`mon.top`)
+/// for `notch_island` mode (non-notched fallback).
+pub fn compute_notch_island_rect(monitors: &[MonitorRect], w: u32, h: u32) -> (i32, i32) {
+    compute_notch_island_rect_with_notch(monitors, w, h, None)
 }
 
 /// Computes smart quadrant anchor coordinates for `drawer` relative to `pill`, guaranteed inside screen work area.
@@ -595,6 +643,12 @@ pub trait PlatformBridge: Send + Sync {
     }
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;
 
+    /// Detects the primary display's physical camera notch (macOS 12+ `NSScreen.safeAreaInsets`).
+    /// Returns `None` on non-notched screens and non-macOS platforms.
+    fn primary_hardware_notch(&self) -> Option<HardwareNotchGeometry> {
+        None
+    }
+
     /// Returns the OS desktop/session surface name when detectable (e.g. `"Default"` on Windows).
     fn current_desktop_name(&self) -> Option<String> {
         None
@@ -693,7 +747,8 @@ pub trait PlatformBridge: Send + Sync {
 
     fn compute_notch_island(&self, w: u32, h: u32) -> (i32, i32) {
         let monitors = self.monitor_work_rects();
-        compute_notch_island_rect(&monitors, w, h)
+        let notch = self.primary_hardware_notch();
+        compute_notch_island_rect_with_notch(&monitors, w, h, notch)
     }
 }
 
@@ -903,5 +958,50 @@ mod tests {
         assert_eq!(side, DockSide::Right);
         assert_eq!(dx, 1920 - 12);
         assert_eq!(dy, 320);
+    }
+
+    #[test]
+    fn hardware_notch_island_wraps_physical_notch_at_screen_top_and_expands_without_jumping() {
+        let mbp_14 = MonitorRect {
+            left: 0,
+            top: 33,
+            right: 1512,
+            bottom: 899,
+            is_primary: true,
+        };
+        let notch = HardwareNotchGeometry {
+            screen_top: 0,
+            center_x: 756,
+            width: 185,
+            height: 32,
+        };
+        let resting_w = notch.width + 108; // 293pt (54pt left wing + 185pt notch + 54pt right wing)
+        let resting_h = notch.height; // 32pt
+
+        let (nx, ny) =
+            compute_notch_island_rect_with_notch(&[mbp_14], resting_w, resting_h, Some(notch));
+        assert_eq!(ny, 0, "must anchor flush at physical screen top (y=0)");
+        assert_eq!(
+            nx + (resting_w as i32) / 2,
+            notch.center_x,
+            "resting island must center dead-on physical notch"
+        );
+
+        // Expanding into Alert card must remain glued to y=0 (no downward jump to mon.top=33!)
+        let expanded = compute_island_stage_rect(
+            &[mbp_14],
+            nx,
+            ny,
+            resting_w,
+            resting_h,
+            356,
+            158 + notch.height,
+            true,
+            true,
+        );
+        assert_eq!(expanded.anchor_x, IslandAnchorX::Center);
+        assert_eq!(expanded.anchor_y, IslandAnchorY::Top);
+        assert_eq!(expanded.y, 0, "expanded alert must stay glued to physical screen top");
+        assert_eq!(expanded.x + (expanded.w as i32) / 2, notch.center_x);
     }
 }

@@ -150,7 +150,11 @@ fn count_distinct_active_agents(engine: &TrackaEngine) -> usize {
     set.len()
 }
 
-fn desired_pill_physical_dims(scale: f64, engine: &TrackaEngine) -> (u32, u32) {
+fn desired_pill_physical_dims(
+    scale: f64,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) -> (u32, u32) {
     let settings = engine.get_settings();
     let distinct = count_distinct_active_agents(engine);
     let visible = distinct.min(4);
@@ -162,7 +166,23 @@ fn desired_pill_physical_dims(scale: f64, engine: &TrackaEngine) -> (u32, u32) {
         "orb" => (46.0, 46.0),
         "edge_dock" => (14.0, 68.0),
         "notch_island" => {
-            if is_compact {
+            if let Some(notch) = platform.primary_hardware_notch() {
+                // Symmetric wings flanking the physical MacBook hardware notch so the avatar
+                // sits cleanly on the left wing and agent badges sit cleanly on the right wing.
+                let wing_w = if is_compact {
+                    46.0
+                } else if is_alert {
+                    88.0
+                } else if visible <= 1 {
+                    58.0
+                } else {
+                    (58.0
+                        + ((visible - 1) as f64) * 28.0
+                        + if has_overflow { 20.0 } else { 0.0 })
+                    .min(116.0)
+                };
+                ((notch.width as f64) + wing_w * 2.0, (notch.height as f64).max(32.0))
+            } else if is_compact {
                 (96.0, 32.0)
             } else if is_alert {
                 (238.0, 34.0)
@@ -228,6 +248,7 @@ struct InstantJumpResult {
 }
 
 struct TrayHotkeyItems {
+    status_summary: MenuItem<tauri::Wry>,
     toggle_drawer: MenuItem<tauri::Wry>,
     instant_jump: MenuItem<tauri::Wry>,
     toggle_pill: MenuItem<tauri::Wry>,
@@ -243,6 +264,13 @@ enum IslandStageMode {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct PillDockInfo {
+    dock_edge: Option<&'static str>,
+    notch_width: u32,
+    notch_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct IslandStageResponse {
     anchor_x: &'static str,
     anchor_y: &'static str,
@@ -251,6 +279,8 @@ struct IslandStageResponse {
     stage_w: u32,
     stage_h: u32,
     dock_edge: Option<&'static str>,
+    notch_width: u32,
+    notch_height: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1108,25 +1138,48 @@ fn cmd_clear_pill_avatar(app: AppHandle, state: State<'_, AppState>) -> Result<A
     Ok(saved)
 }
 
+fn build_pill_dock_info(
+    pill_style: &str,
+    docked_side: Option<DockSide>,
+    platform: &dyn PlatformBridge,
+) -> PillDockInfo {
+    match pill_style {
+        "notch_island" => {
+            let notch = platform.primary_hardware_notch();
+            PillDockInfo {
+                dock_edge: Some("top_center"),
+                notch_width: notch.map(|n| n.width).unwrap_or(0),
+                notch_height: notch.map(|n| n.height).unwrap_or(0),
+            }
+        }
+        "edge_dock" => {
+            let side = docked_side.unwrap_or(DockSide::Right);
+            PillDockInfo {
+                dock_edge: Some(match side {
+                    DockSide::Left => "left",
+                    DockSide::Right => "right",
+                }),
+                notch_width: 0,
+                notch_height: 0,
+            }
+        }
+        _ => PillDockInfo {
+            dock_edge: None,
+            notch_width: 0,
+            notch_height: 0,
+        },
+    }
+}
+
 #[tauri::command]
-fn cmd_get_pill_dock_info(state: State<'_, AppState>) -> Option<String> {
+fn cmd_get_pill_dock_info(state: State<'_, AppState>) -> PillDockInfo {
     let settings = state.engine.get_settings();
-    if settings.pill_style == "notch_island" {
-        return Some("top_center".to_string());
-    }
-    if settings.pill_style == "edge_dock" {
-        let side = state
-            .island_state
-            .lock()
-            .ok()
-            .and_then(|g| g.docked_side)
-            .unwrap_or(DockSide::Right);
-        return Some(match side {
-            DockSide::Left => "left".to_string(),
-            DockSide::Right => "right".to_string(),
-        });
-    }
-    None
+    let docked_side = state
+        .island_state
+        .lock()
+        .ok()
+        .and_then(|g| g.docked_side);
+    build_pill_dock_info(&settings.pill_style, docked_side, state.platform.as_ref())
 }
 
 #[tauri::command]
@@ -1146,8 +1199,20 @@ fn cmd_set_pill_island_bounds(
 
     let settings = state.engine.get_settings();
     let scale = window_coord_scale(&pill);
-    let stage_w = ((width.clamp(40, 440) as f64) * scale).round() as u32;
-    let stage_h = ((height.clamp(30, 320) as f64) * scale).round() as u32;
+    let hw_notch = if settings.pill_style == "notch_island" {
+        state.platform.primary_hardware_notch()
+    } else {
+        None
+    };
+    let notch_w = hw_notch.map(|n| n.width).unwrap_or(0);
+    let notch_h = hw_notch.map(|n| n.height).unwrap_or(0);
+
+    // On notched MacBooks, reserve `notch_h` at the top of the expanded stage so alert/peek
+    // content starts cleanly below the physical camera housing without a single obscured pixel.
+    let eff_logical_w = width.clamp(40, 440).max(if notch_w > 0 { notch_w + 92 } else { 40 });
+    let eff_logical_h = height.clamp(30, 320).saturating_add(notch_h);
+    let stage_w = ((eff_logical_w as f64) * scale).round() as u32;
+    let stage_h = ((eff_logical_h as f64) * scale).round() as u32;
 
     let (resting_x, resting_y, resting_w, resting_h, dock_edge) = {
         let mut guard = state
@@ -1217,6 +1282,8 @@ fn cmd_set_pill_island_bounds(
         stage_w: ((geo.w as f64) / scale).round() as u32,
         stage_h: ((geo.h as f64) / scale).round() as u32,
         dock_edge,
+        notch_width: notch_w,
+        notch_height: notch_h,
     })
 }
 
@@ -1231,7 +1298,8 @@ fn cmd_restore_pill_resting_bounds(
 
     let settings = state.engine.get_settings();
     let scale = window_coord_scale(&pill);
-    let (target_w, target_h) = desired_pill_physical_dims(scale, &state.engine);
+    let (target_w, target_h) =
+        desired_pill_physical_dims(scale, &state.engine, state.platform.as_ref());
 
     let (saved_rect, docked_side) = {
         let mut guard = state
@@ -1297,19 +1365,16 @@ fn cmd_restore_pill_resting_bounds(
         }
     }
 
-    let dock_edge = match settings.pill_style.as_str() {
-        "notch_island" => Some("top_center"),
-        "edge_dock" => Some(match next_dock_side.or(docked_side).unwrap_or(DockSide::Right) {
-            DockSide::Left => "left",
-            DockSide::Right => "right",
-        }),
-        _ => None,
-    };
+    let dock_info = build_pill_dock_info(
+        &settings.pill_style,
+        next_dock_side.or(docked_side),
+        state.platform.as_ref(),
+    );
 
     let logical_w = ((target_w as f64) / scale).round() as u32;
     let logical_h = ((target_h as f64) / scale).round() as u32;
     Ok(IslandStageResponse {
-        anchor_x: match dock_edge {
+        anchor_x: match dock_info.dock_edge {
             Some("top_center") => "center",
             Some("left") => "left",
             _ => "right",
@@ -1319,7 +1384,9 @@ fn cmd_restore_pill_resting_bounds(
         resting_h: logical_h,
         stage_w: logical_w,
         stage_h: logical_h,
-        dock_edge,
+        dock_edge: dock_info.dock_edge,
+        notch_width: dock_info.notch_width,
+        notch_height: dock_info.notch_height,
     })
 }
 
@@ -1689,27 +1756,23 @@ fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, platform: &
     };
     let settings = engine.get_settings();
     let scale = window_coord_scale(&pill);
-    let (tw, th) = desired_pill_physical_dims(scale, engine);
+    let (tw, th) = desired_pill_physical_dims(scale, engine, platform);
 
-    let (tx, ty, dock_edge_label, next_side) = match settings.pill_style.as_str() {
+    let (tx, ty, next_side) = match settings.pill_style.as_str() {
         "notch_island" => {
             let (nx, ny) = platform.compute_notch_island(tw, th);
-            (nx, ny, Some("top_center"), None)
+            (nx, ny, None)
         }
         "edge_dock" => {
             let (bx, by) = window_outer_pos_coords(&pill)
                 .or_else(|| settings.pill_x.zip(settings.pill_y))
                 .unwrap_or((16, 120));
             let (dx, dy, side) = platform.compute_edge_dock(bx, by, tw, th, None);
-            let label = match side {
-                DockSide::Left => "left",
-                DockSide::Right => "right",
-            };
-            (dx, dy, Some(label), Some(side))
+            (dx, dy, Some(side))
         }
         _ => {
             let (ix, iy, _, _) = compute_pill_initial_bounds(&pill, engine, platform);
-            (ix, iy, None, None)
+            (ix, iy, None)
         }
     };
 
@@ -1730,7 +1793,8 @@ fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, platform: &
             set_window_size_coords(&pill, tw, th);
         }
     }
-    let _ = app.emit("pill:dock_changed", dock_edge_label);
+    let dock_info = build_pill_dock_info(&settings.pill_style, next_side, platform);
+    let _ = app.emit("pill:dock_changed", &dock_info);
 }
 
 fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
@@ -1759,7 +1823,8 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
                     set_window_pos_coords(&pill, nx, ny);
                 }
             }
-            let _ = app.emit("pill:dock_changed", Some("top_center"));
+            let dock_info = build_pill_dock_info("notch_island", None, platform);
+            let _ = app.emit("pill:dock_changed", &dock_info);
             return;
         }
 
@@ -1779,11 +1844,8 @@ fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn Pla
                     guard.docked_side = Some(side);
                 }
             }
-            let edge_label = match side {
-                DockSide::Left => "left",
-                DockSide::Right => "right",
-            };
-            let _ = app.emit("pill:dock_changed", Some(edge_label));
+            let dock_info = build_pill_dock_info("edge_dock", Some(side), platform);
+            let _ = app.emit("pill:dock_changed", &dock_info);
             let mut settings = engine.get_settings();
             if settings.pill_x != Some(dx) || settings.pill_y != Some(dy) {
                 settings.pill_x = Some(dx);
@@ -1842,7 +1904,7 @@ fn compute_pill_initial_bounds(
     let settings = engine.get_settings();
     let scale = window_coord_scale(pill);
     let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
-    let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
+    let (target_w, target_h) = desired_pill_physical_dims(scale, engine, platform);
 
     if settings.pill_style == "notch_island" {
         let (nx, ny) = platform.compute_notch_island(target_w, target_h);
@@ -1901,7 +1963,7 @@ fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dy
 
     let settings = engine.get_settings();
     let scale = window_coord_scale(&pill);
-    let (target_w, target_h) = desired_pill_physical_dims(scale, engine);
+    let (target_w, target_h) = desired_pill_physical_dims(scale, engine, platform);
 
     let (Some((cur_x, cur_y)), Some((cur_w, cur_h))) = (
         window_outer_pos_coords(&pill),
@@ -2445,6 +2507,43 @@ fn generate_tray_status_icon(core_rgb: (u8, u8, u8)) -> Image<'static> {
     Image::new_owned(rgba, DIM as u32, DIM as u32)
 }
 
+/// Compact zero-emoji macOS Menu Bar title rendered beside the status radar icon.
+/// Keeps notched MacBook menu bars clutter-free while surfacing live attention & running counts.
+pub fn format_macos_tray_title(counts: &SessionSummaryCounts, dnd: bool) -> String {
+    if dnd {
+        return String::new();
+    }
+    let urgent = counts.waiting_action + counts.error;
+    if urgent > 0 {
+        return format!(" {}!", urgent);
+    }
+    if counts.running > 0 {
+        if counts.total_active > counts.running {
+            return format!(" {}/{}", counts.running, counts.total_active);
+        }
+        return format!(" {}", counts.running);
+    }
+    if counts.total_active > 0 {
+        return format!(" {}", counts.total_active);
+    }
+    String::new()
+}
+
+/// Human-readable read-only summary row at the top of the Tray dropdown menu (strict 0 Emoji).
+pub fn format_tray_status_summary(counts: &SessionSummaryCounts, dnd: bool) -> String {
+    let urgent = counts.waiting_action + counts.error;
+    if dnd {
+        return format!("勿扰中 · {} 活跃会话", counts.total_active);
+    }
+    if counts.total_active == 0 {
+        return "待命中 · 暂无活跃会话".to_string();
+    }
+    format!(
+        "活跃 {} · 进行中 {} · 待处理 {}",
+        counts.total_active, counts.running, urgent
+    )
+}
+
 fn refresh_tray_appearance(app: &AppHandle, engine: &TrackaEngine) {
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
@@ -2466,6 +2565,22 @@ fn refresh_tray_appearance(app: &AppHandle, engine: &TrackaEngine) {
     };
     let _ = tray.set_icon(Some(generate_tray_status_icon(rgb)));
 
+    #[cfg(target_os = "macos")]
+    {
+        let title = format_macos_tray_title(&counts, dnd);
+        let _ = tray.set_title(Some(title));
+    }
+
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(guard) = st.tray_hotkey_items.lock() {
+            if let Some(ref items) = *guard {
+                let _ = items
+                    .status_summary
+                    .set_text(format_tray_status_summary(&counts, dnd));
+            }
+        }
+    }
+
     let dnd_tag = if dnd { " [勿扰]" } else { "" };
     let tip = format!(
         "TrackA{} · {} 待处理 · {} 进行中 · {} 已完成",
@@ -2485,7 +2600,15 @@ fn setup_system_tray(
     idle_stealth_until_active: Arc<AtomicBool>,
 ) -> tauri::Result<TrayHotkeyItems> {
     let init_hotkeys = engine.get_settings();
+    let init_counts = engine.summary_counts();
 
+    let status_summary_item = MenuItem::with_id(
+        app,
+        "status_summary",
+        format_tray_status_summary(&init_counts, init_hotkeys.dnd),
+        false,
+        None::<&str>,
+    )?;
     let toggle_drawer_item = MenuItem::with_id(
         app,
         "toggle_drawer",
@@ -2526,6 +2649,7 @@ fn setup_system_tray(
     let menu = Menu::with_items(
         app,
         &[
+            &status_summary_item,
             &toggle_drawer_item,
             &instant_jump_item,
             &toggle_pill_item,
@@ -2604,6 +2728,7 @@ fn setup_system_tray(
     let _ = builder.build(app)?;
     refresh_tray_appearance(app, &engine);
     Ok(TrayHotkeyItems {
+        status_summary: status_summary_item,
         toggle_drawer: toggle_drawer_item,
         instant_jump: instant_jump_item,
         toggle_pill: toggle_pill_item,
@@ -2783,7 +2908,11 @@ pub fn run() {
             let mon_platform = Arc::clone(&platform);
             let _ = platform.start_monitor_watcher(Arc::new(move |_monitors| {
                 if let Some(eng) = mon_engine.upgrade() {
-                    snap_and_save_pill(&mon_handle, &eng, mon_platform.as_ref());
+                    if eng.get_settings().pill_style == "notch_island" {
+                        reposition_pill_for_style(&mon_handle, &eng, mon_platform.as_ref());
+                    } else {
+                        snap_and_save_pill(&mon_handle, &eng, mon_platform.as_ref());
+                    }
                 }
             }));
 
@@ -3242,4 +3371,65 @@ pub fn run() {
             }
             let _ = (app, event);
         });
+}
+
+#[cfg(test)]
+mod tray_format_tests {
+    use super::*;
+
+    #[test]
+    fn macos_tray_title_and_summary_cover_all_states_with_zero_emoji() {
+        let idle = SessionSummaryCounts::default();
+        assert_eq!(format_macos_tray_title(&idle, false), "");
+        assert_eq!(format_tray_status_summary(&idle, false), "待命中 · 暂无活跃会话");
+
+        let running_subset = SessionSummaryCounts {
+            waiting_action: 0,
+            running: 1,
+            completed_unread: 2,
+            error: 0,
+            total_active: 3,
+        };
+        assert_eq!(format_macos_tray_title(&running_subset, false), " 1/3");
+        assert_eq!(
+            format_tray_status_summary(&running_subset, false),
+            "活跃 3 · 进行中 1 · 待处理 0"
+        );
+        assert_eq!(format_macos_tray_title(&running_subset, true), "");
+        assert_eq!(
+            format_tray_status_summary(&running_subset, true),
+            "勿扰中 · 3 活跃会话"
+        );
+
+        let all_running = SessionSummaryCounts {
+            waiting_action: 0,
+            running: 2,
+            completed_unread: 0,
+            error: 0,
+            total_active: 2,
+        };
+        assert_eq!(format_macos_tray_title(&all_running, false), " 2");
+
+        let urgent = SessionSummaryCounts {
+            waiting_action: 1,
+            running: 1,
+            completed_unread: 0,
+            error: 1,
+            total_active: 3,
+        };
+        assert_eq!(format_macos_tray_title(&urgent, false), " 2!");
+        assert_eq!(
+            format_tray_status_summary(&urgent, false),
+            "活跃 3 · 进行中 1 · 待处理 2"
+        );
+
+        let completed_only = SessionSummaryCounts {
+            waiting_action: 0,
+            running: 0,
+            completed_unread: 3,
+            error: 0,
+            total_active: 3,
+        };
+        assert_eq!(format_macos_tray_title(&completed_only, false), " 3");
+    }
 }

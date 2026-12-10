@@ -77,12 +77,58 @@ if [[ "$SKIP_BUNDLE" -eq 1 ]]; then
     npx tauri build --no-bundle --config "$BUNDLE_CONFIG"
   fi
 else
-  echo "==> [4/4] Packaging TrackA macOS .app and .dmg..."
+  echo "==> [4/4] Packaging TrackA macOS .app and deterministic .dmg..."
   if [[ -n "$TARGET_ARCH" ]]; then
-    npx tauri build --target "$TARGET_ARCH" --config "$BUNDLE_CONFIG"
+    npx tauri build --bundles app --target "$TARGET_ARCH" --config "$BUNDLE_CONFIG"
+    BUNDLE_BASE="$REPO_ROOT/target/$TARGET_ARCH/release/bundle"
   else
-    npx tauri build --config "$BUNDLE_CONFIG"
+    npx tauri build --bundles app --config "$BUNDLE_CONFIG"
+    BUNDLE_BASE="$REPO_ROOT/target/release/bundle"
   fi
+
+  APP_BUNDLE="$BUNDLE_BASE/macos/TrackA.app"
+  if [[ ! -d "$APP_BUNDLE" ]]; then
+    echo "Error: Expected $APP_BUNDLE not found" >&2
+    exit 1
+  fi
+
+  # Strip quarantine metadata and ad-hoc sign cleanly so Finder/Gatekeeper launches reliably
+  xattr -cr "$APP_BUNDLE" 2>/dev/null || true
+  codesign --force --deep --sign - "$APP_BUNDLE"
+
+  # Build compressed UDZO .dmg directly from a staging directory without mounting an RW
+  # disk image in Finder (eliminates Spotlight `hdiutil: Resource busy` failures on macOS).
+  APP_VERSION="$(node -e 'const c = require("./src-tauri/tauri.conf.json"); console.log(c.version || "0.3.0");')"
+  if [[ -n "$TARGET_ARCH" ]]; then
+    DMG_ARCH="${TARGET_ARCH%%-*}"
+  else
+    DMG_ARCH="$(uname -m)"
+    [[ "$DMG_ARCH" == "arm64" ]] && DMG_ARCH="aarch64"
+  fi
+  DMG_DIR="$BUNDLE_BASE/dmg"
+  mkdir -p "$DMG_DIR"
+  DMG_PATH="$DMG_DIR/TrackA_${APP_VERSION}_${DMG_ARCH}.dmg"
+
+  STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tracka-dmg-stage.XXXXXX")"
+  cleanup_staging() {
+    rm -rf "$STAGING_DIR"
+  }
+  trap cleanup_staging EXIT
+
+  ditto "$APP_BUNDLE" "$STAGING_DIR/TrackA.app"
+  ln -s /Applications "$STAGING_DIR/Applications"
+  touch "$STAGING_DIR/.metadata_never_index"
+
+  rm -f "$DMG_PATH"
+  hdiutil create \
+    -volname "TrackA" \
+    -srcfolder "$STAGING_DIR" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH" >/dev/null
+
+  echo "    Created DMG: $DMG_PATH"
 fi
 
 echo ""

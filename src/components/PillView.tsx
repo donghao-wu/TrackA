@@ -22,6 +22,7 @@ import {
   type IslandStageMode,
   type IslandStageResponse,
   type IslandTransitionPayload,
+  type PillDockInfo,
   type SessionRecord,
   type SessionSummaryCounts,
 } from "../types";
@@ -112,6 +113,8 @@ export function PillView({
           ? "right"
           : null,
   );
+  const [notchWidth, setNotchWidth] = useState(0);
+  const [notchHeight, setNotchHeight] = useState(0);
   const [customAvatarUrl, setCustomAvatarUrl] = useState<string | null>(null);
   const [drawerVisible, setDrawerVisible] = useState(false);
 
@@ -194,6 +197,8 @@ export function PillView({
         if (res.dock_edge !== undefined) {
           setDockEdge(res.dock_edge);
         }
+        setNotchWidth(res.notch_width ?? 0);
+        setNotchHeight(res.notch_height ?? 0);
         if (alreadyExpanded) {
           setExpandedVisually(true);
         } else {
@@ -254,6 +259,8 @@ export function PillView({
             if (res.dock_edge !== undefined) {
               setDockEdge(res.dock_edge);
             }
+            setNotchWidth(res.notch_width ?? 0);
+            setNotchHeight(res.notch_height ?? 0);
           })
           .catch(() => {});
       }, delayMs);
@@ -277,10 +284,14 @@ export function PillView({
     });
   }, [collapseToResting]);
 
-  // Initial sync for dock edge, drawer visibility, and custom avatar
+  // Initial sync for dock edge, hardware notch bounds, drawer visibility, and custom avatar
   useEffect(() => {
-    void invoke<"left" | "right" | "top_center" | null>("cmd_get_pill_dock_info")
-      .then((edge) => setDockEdge(edge))
+    void invoke<PillDockInfo>("cmd_get_pill_dock_info")
+      .then((info) => {
+        setDockEdge(info.dock_edge);
+        setNotchWidth(info.notch_width ?? 0);
+        setNotchHeight(info.notch_height ?? 0);
+      })
       .catch(() => {});
     void invoke<boolean>("cmd_get_drawer_visible")
       .then((vis) => setDrawerVisible(vis))
@@ -295,8 +306,12 @@ export function PillView({
     if (stageModeRef.current !== "resting") {
       collapseToResting(true);
     }
-    void invoke<"left" | "right" | "top_center" | null>("cmd_get_pill_dock_info")
-      .then((edge) => setDockEdge(edge))
+    void invoke<PillDockInfo>("cmd_get_pill_dock_info")
+      .then((info) => {
+        setDockEdge(info.dock_edge);
+        setNotchWidth(info.notch_width ?? 0);
+        setNotchHeight(info.notch_height ?? 0);
+      })
       .catch(() => {});
   }, [settings.pill_style, settings.pill_density, collapseToResting]);
 
@@ -363,10 +378,12 @@ export function PillView({
       }
       unlisteners.push(u1);
 
-      const u2 = await listen<"left" | "right" | "top_center" | null>(
+      const u2 = await listen<PillDockInfo>(
         "pill:dock_changed",
         (ev) => {
-          setDockEdge(ev.payload);
+          setDockEdge(ev.payload.dock_edge);
+          setNotchWidth(ev.payload.notch_width ?? 0);
+          setNotchHeight(ev.payload.notch_height ?? 0);
         },
       );
       if (cancelled) {
@@ -738,12 +755,18 @@ export function PillView({
 
   const isExpandedStage = stageMode !== "resting" && stageGeo !== null;
   const effectiveDockEdge = stageGeo?.dock_edge ?? dockEdge;
+  const effectiveNotchW = stageGeo?.notch_width ?? notchWidth;
+  const effectiveNotchH = stageGeo?.notch_height ?? notchHeight;
   const isNotch = settings.pill_style === "notch_island" || effectiveDockEdge === "top_center";
+  const hasHardwareNotch = isNotch && effectiveNotchW > 0 && effectiveNotchH > 0;
   const isEdgeDock = settings.pill_style === "edge_dock";
   const isOrb = settings.pill_style === "orb";
 
   // Anchor flex positioning for the transparent stage container
   const stageAlignClass = (() => {
+    if (hasHardwareNotch) {
+      return "items-start justify-center p-0";
+    }
     if (!isExpandedStage) {
       if (isNotch) return "items-start justify-center px-1 pb-1 pt-0";
       if (isEdgeDock) {
@@ -819,6 +842,27 @@ export function PillView({
     };
 
     if (isExpandedStage && stageGeo) {
+      if (hasHardwareNotch) {
+        const targetW = Math.max(32, stageGeo.stage_w);
+        const targetH = Math.max(effectiveNotchH, stageGeo.stage_h);
+        const restW = Math.max(32, stageGeo.resting_w);
+        const restH = Math.max(effectiveNotchH, stageGeo.resting_h);
+        return {
+          ...base,
+          opacity: 1,
+          background: "#050608",
+          borderColor:
+            stageMode === "alert" && activeAlert
+              ? islandAlertTone(activeAlert).border
+              : "rgba(255, 255, 255, 0.1)",
+          width: expandedVisually ? targetW : restW,
+          height: expandedVisually ? targetH : restH,
+          borderRadius: expandedVisually ? "0 0 22px 22px" : "0 0 14px 14px",
+          borderTopWidth: 0,
+          paddingTop: expandedVisually ? effectiveNotchH : 0,
+        };
+      }
+
       const padX = isEdgeDock ? 4 : 8;
       const padY = isNotch ? 4 : 8;
       const targetW = Math.max(32, stageGeo.stage_w - padX);
@@ -878,6 +922,23 @@ export function PillView({
       };
     }
 
+    if (hasHardwareNotch) {
+      return {
+        ...base,
+        opacity: 1,
+        background: "#000000",
+        borderColor: isAlertTicker
+          ? hasCrimsonAlert
+            ? "var(--st-error-border)"
+            : "var(--st-wait-border)"
+          : "rgba(255, 255, 255, 0.08)",
+        width: "100%",
+        height: effectiveNotchH,
+        borderRadius: "0 0 14px 14px",
+        borderTopWidth: 0,
+      };
+    }
+
     if (isNotch) {
       return {
         ...base,
@@ -911,6 +972,8 @@ export function PillView({
     stageGeo,
     isEdgeDock,
     isNotch,
+    hasHardwareNotch,
+    effectiveNotchH,
     isOrb,
     effectiveDockEdge,
     expandedVisually,
@@ -937,6 +1000,92 @@ export function PillView({
 
     if (isEdgeDock && stageMode === "resting") {
       return null;
+    }
+
+    // True Hardware MacBook Notch Wrapping: Left wing (status avatar) + center camera dead-zone + Right wing (agent badges/counts)
+    if (hasHardwareNotch && stageMode === "resting") {
+      const verbColor = hasCrimsonAlert ? "var(--st-error)" : "var(--st-wait)";
+      return (
+        <div className="flex h-full w-full items-center justify-between">
+          {/* Left wing flanking hardware notch */}
+          <div className="flex min-w-0 flex-1 items-center justify-start gap-1.5 pl-3 pr-1.5">
+            <IslandAvatar
+              avatar={settings.pill_avatar}
+              mood={avatarMood}
+              size={15}
+              customAvatarUrl={customAvatarUrl}
+            />
+            {isAlertTicker && topUrgent ? (
+              <span
+                className="truncate text-[11px] font-medium"
+                style={{ color: verbColor }}
+              >
+                {topUrgent.project_name}
+              </span>
+            ) : !compact && counts.running > 0 ? (
+              <span className="led-dot led-running" />
+            ) : null}
+          </div>
+
+          {/* Center spacer aligned pixel-for-pixel behind the physical MacBook camera housing */}
+          <div
+            className="h-full shrink-0"
+            style={{ width: effectiveNotchW }}
+            aria-hidden="true"
+          />
+
+          {/* Right wing flanking hardware notch */}
+          <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 pl-1.5 pr-3 text-[11.5px] font-semibold">
+            {isAlertTicker ? (
+              <span
+                className="font-mono-tabular truncate text-[11px] font-semibold"
+                style={{ color: verbColor }}
+              >
+                {urgentCount} 待处理
+              </span>
+            ) : compact ? (
+              <span
+                className="font-mono-tabular leading-none"
+                style={{ color: "var(--ink)" }}
+              >
+                {counts.total_active}
+              </span>
+            ) : visibleAgents.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                {visibleAgents.slice(0, 3).map((g) => (
+                  <span
+                    key={g.key}
+                    className="inline-flex shrink-0 items-center gap-1"
+                  >
+                    <AgentLogo agent={g.agent} size={12} />
+                    <span
+                      className="font-mono-tabular leading-none"
+                      style={{ color: "var(--ink)" }}
+                    >
+                      {g.total}
+                    </span>
+                  </span>
+                ))}
+                {overflowTotal > 0 && (
+                  <span
+                    className="font-mono-tabular text-[10.5px] leading-none"
+                    style={{ color: "var(--ink-2)" }}
+                  >
+                    +{overflowTotal}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <span
+                className="font-mono-tabular leading-none"
+                style={{ color: "var(--ink-2)" }}
+              >
+                0
+              </span>
+            )}
+          </div>
+        </div>
+      );
     }
 
     if (isOrb && stageMode === "resting") {
