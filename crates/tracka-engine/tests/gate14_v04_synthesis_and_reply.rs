@@ -15,9 +15,9 @@ use tracka_engine::{
 };
 use tracka_platform::{
     build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
-    parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
-    select_best_session_ui_candidate, select_unique_session_match, IdeUiZone, MemoryVault,
-    SessionUiCandidate, WindowCandidate,
+    is_in_left_sidebar_column, parse_valid_terminal_pane, score_terminal_tab_title,
+    score_window_candidate, select_best_session_ui_candidate, select_unique_session_match,
+    IdeUiZone, MemoryVault, SessionUiCandidate, WindowCandidate,
 };
 use tracka_protocol::{
     now_epoch_ms, read_runtime_from, AgentKind, ApprovalConfidence, ApprovalGateDecision,
@@ -656,44 +656,79 @@ fn gate14_session_accurate_jump_window_scoring_tabs_and_unique_uia_match() {
         3
     );
 
-    // Real-world Antigravity DOM: <button><span>Dongbao</span></button> in left sidebar
-    // PLUS a mention of "Dongbao" in the center chat body AND inside a textbox editor!
-    // Must cluster the parent+child sidebar hit into ONE unique match, pick the interactive button,
-    // and completely ignore the center chat mention & editor textbox!
+    // Real-world Antigravity DOM captured live (`win_rect=(-8,-8,1928,1040)`):
+    // - Left sidebar row `(8, 471, 240, 505)` + inner `<span>` `(17, 477, 210, 497)`
+    // - Offscreen scrolled virtualized ghost at `(307, -274, 520, -240)` -> excluded from left sidebar!
+    // - Center overview card at `(552, 397, 780, 425)` -> classified as Content, NOT SidebarOrTab!
+    let live_win = (-8, -8, 1928, 1040);
+    assert_eq!(
+        classify_ide_ui_zone("antigravity.exe", live_win, (8, 471, 240, 505)),
+        Some(IdeUiZone::SidebarOrTab)
+    );
+    assert_eq!(
+        classify_ide_ui_zone("antigravity.exe", live_win, (552, 397, 780, 425)),
+        Some(IdeUiZone::Content),
+        "Center overview card at x=552 MUST NOT collide with left sidebar!"
+    );
+    assert!(
+        !is_in_left_sidebar_column(live_win, (307, -274, 520, -240)),
+        "Offscreen virtualized card at x=307, y=-274 MUST NOT enter left sidebar column!"
+    );
+    assert!(
+        is_in_left_sidebar_column(live_win, (8, 1280, 240, 1314)),
+        "Truly scrolled left-sidebar row at x=8, y=1280 stays eligible for ScrollIntoView!"
+    );
+
     let antigravity_dom = vec![
         SessionUiCandidate {
-            label: "Dongbao".to_string(),
+            label: "Bank Finance Questions…".to_string(),
             zone: IdeUiZone::Content,
-            rect: (540, 420, 620, 444),
-            is_interactive: false,
+            rect: (552, 397, 780, 425),
+            is_interactive: true,
             is_editor: false,
+            is_offscreen: false,
         },
         SessionUiCandidate {
-            label: "Dongbao".to_string(),
+            label: "Bank Finance Questions Answers".to_string(),
             zone: IdeUiZone::SidebarOrTab,
-            rect: (32, 226, 120, 246),
+            rect: (17, 477, 210, 497),
             is_interactive: false, // inner <span> Text node
             is_editor: false,
+            is_offscreen: false,
         },
         SessionUiCandidate {
-            label: "Dongbao\nfde · 2m".to_string(),
+            label: "Bank Finance Questions Answers".to_string(),
             zone: IdeUiZone::SidebarOrTab,
-            rect: (12, 218, 280, 258),
+            rect: (8, 471, 240, 505),
             is_interactive: true, // outer <button> / row
             is_editor: false,
+            is_offscreen: false,
         },
         SessionUiCandidate {
-            label: "Dongbao".to_string(),
+            label: "Bank Finance Questions Answers".to_string(),
             zone: IdeUiZone::SidebarOrTab,
-            rect: (12, 920, 280, 956),
+            rect: (8, 1280, 240, 1314),
+            is_interactive: true,
+            is_editor: false,
+            is_offscreen: true, // offscreen duplicate MUST NOT cause ambiguity with onscreen match!
+        },
+        SessionUiCandidate {
+            label: "Bank Finance Questions Answers".to_string(),
+            zone: IdeUiZone::SidebarOrTab,
+            rect: (12, 920, 240, 956),
             is_interactive: true,
             is_editor: true, // search input box — MUST be ignored!
+            is_offscreen: false,
         },
     ];
     assert_eq!(
-        select_best_session_ui_candidate(&antigravity_dom, "Dongbao", Some("fde")),
+        select_best_session_ui_candidate(
+            &antigravity_dom,
+            "Bank Finance Questions Answers",
+            Some("my_project")
+        ),
         Some(2),
-        "Must cluster parent+child sidebar row, pick interactive button (idx 2), ignore content & editor!"
+        "Must pick onscreen left-sidebar interactive button (idx 2), ignoring content, offscreen & editor!"
     );
 
     // Two distinct sidebar rows with the same title prefix break tie via workspace_matcher,
@@ -702,16 +737,18 @@ fn gate14_session_accurate_jump_window_scoring_tabs_and_unique_uia_match() {
         SessionUiCandidate {
             label: "Refactor auth · fde".to_string(),
             zone: IdeUiZone::SidebarOrTab,
-            rect: (12, 200, 280, 236),
+            rect: (12, 200, 260, 236),
             is_interactive: true,
             is_editor: false,
+            is_offscreen: false,
         },
         SessionUiCandidate {
             label: "Refactor auth · my_project".to_string(),
             zone: IdeUiZone::SidebarOrTab,
-            rect: (12, 260, 280, 296),
+            rect: (12, 260, 260, 296),
             is_interactive: true,
             is_editor: false,
+            is_offscreen: false,
         },
     ];
     assert_eq!(

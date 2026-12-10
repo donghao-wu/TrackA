@@ -952,6 +952,8 @@ pub struct SessionUiCandidate {
     pub is_interactive: bool,
     /// True for text editors / input boxes (excluded from session-switch clicking).
     pub is_editor: bool,
+    /// True when UIA reports the element is scrolled outside the visible viewport.
+    pub is_offscreen: bool,
 }
 
 /// Classifies an element's bounding rect into `SidebarOrTab` vs `Content` for multi-conversation IDEs.
@@ -973,7 +975,6 @@ pub fn classify_ide_ui_zone(
     if er <= wl || el >= wr || eb <= wt || et >= wb {
         return None;
     }
-    let cx = el + ew / 2;
     let cy = et + eh / 2;
 
     if cy <= wt + 115 && eh <= 64 {
@@ -981,8 +982,15 @@ pub fn classify_ide_ui_zone(
     }
 
     let norm = normalize_app_identity(exe_lower);
-    let in_left_sidebar = cx <= wl + (ww * 42) / 100 && er <= wl + (ww * 52) / 100;
-    let in_right_sidebar = cx >= wr - (ww * 42) / 100 && el >= wl + (ww * 48) / 100;
+    let left_rel_start = el - wl;
+    let left_rel_end = er - wl;
+    let left_sidebar_width = ((ww * 25) / 100).clamp(260, 480);
+    // Real left-sidebar conversation rows begin close to the left window edge (`<= 140px`)
+    // and stay within the sidebar rail (`<= 25%` of window width, capped at 480px) so center/overview
+    // cards (e.g. `x = 552` on a 1920px window) are cleanly classified as `Content`.
+    let in_left_sidebar = left_rel_start >= 0
+        && left_rel_start <= 140
+        && left_rel_end <= left_sidebar_width;
 
     if norm == "antigravity" {
         if in_left_sidebar {
@@ -991,11 +999,38 @@ pub fn classify_ide_ui_zone(
         return Some(IdeUiZone::Content);
     }
 
+    let right_rel_start = wr - er;
+    let right_rel_end = wr - el;
+    let right_sidebar_width = ((ww * 30) / 100).clamp(280, 520);
+    let in_right_sidebar = right_rel_start >= 0
+        && right_rel_start <= 160
+        && right_rel_end <= right_sidebar_width;
+
     if in_left_sidebar || in_right_sidebar {
         Some(IdeUiZone::SidebarOrTab)
     } else {
         Some(IdeUiZone::Content)
     }
+}
+
+/// Checks whether an offscreen/scrolled element lies horizontally inside the true left sidebar rail
+/// (excluding offscreen virtualized cards in the main content area such as `x = 307, y = -274`).
+pub fn is_in_left_sidebar_column(
+    win_rect: (i32, i32, i32, i32),
+    elem_rect: (i32, i32, i32, i32),
+) -> bool {
+    let (wl, _, wr, _) = win_rect;
+    let (el, et, er, eb) = elem_rect;
+    let ww = wr - wl;
+    let ew = er - el;
+    let eh = eb - et;
+    if ww <= 0 || ew < 4 || eh < 4 || eh > 140 {
+        return false;
+    }
+    let left_rel_start = el - wl;
+    let left_rel_end = er - wl;
+    let left_sidebar_width = ((ww * 25) / 100).clamp(260, 480);
+    left_rel_start >= 0 && left_rel_start <= 140 && left_rel_end <= left_sidebar_width
 }
 
 fn rects_represent_same_ui_row(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
@@ -1017,9 +1052,12 @@ fn rects_represent_same_ui_row(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32))
 /// Selects the best unique IDE UI element matching `session_title_hint`:
 /// 1. Excludes editor/textbox nodes.
 /// 2. Deduplicates overlapping parent/child matches (e.g. `<button><span>Dongbao</span></button>`) into one row cluster.
-/// 3. Strictly prioritizes `SidebarOrTab` matches so mentions/headers in the main chat body never cause ambiguity.
-/// 4. If multiple distinct sidebar rows match equally, attempts to break the tie via `workspace_matcher`, otherwise aborts (`None`).
-/// 5. Falls back to `Content` ONLY for a unique directly-interactive non-editor control (`height <= 96px`).
+/// 3. Strictly prioritizes **onscreen** `SidebarOrTab` matches before offscreen scrolled sidebar items so
+///    virtualized offscreen ghosts and main-panel cards never cause false ambiguity.
+/// 4. If multiple distinct sidebar rows match equally, attempts to break the tie via `workspace_matcher`,
+///    or accepts duplicate identical exact-title entries (e.g. same conversation shown in both Pinned & Recent),
+///    while still safely aborting (`None`) on distinct ambiguous labels (`"(1)"` vs `"(2)"`).
+/// 5. Falls back to onscreen `Content` ONLY for a unique directly-interactive non-editor control (`height <= 96px`).
 pub fn select_best_session_ui_candidate(
     candidates: &[SessionUiCandidate],
     session_title_hint: &str,
@@ -1036,7 +1074,9 @@ pub fn select_best_session_ui_candidate(
         zone: IdeUiZone,
         rect: (i32, i32, i32, i32),
         is_interactive: bool,
+        is_offscreen: bool,
         ws_hit: bool,
+        norm_first_line: String,
         area: i64,
     }
 
@@ -1065,7 +1105,9 @@ pub fn select_best_session_ui_candidate(
             zone: c.zone,
             rect: c.rect,
             is_interactive: c.is_interactive,
+            is_offscreen: c.is_offscreen,
             ws_hit,
+            norm_first_line: first_nonempty_normalized_line(&c.label),
             area: w * h,
         });
     }
@@ -1132,7 +1174,7 @@ pub fn select_best_session_ui_candidate(
             return Some(top_reps[0].0.idx);
         }
 
-        // Tie-breaker: if workspace_matcher uniquely identifies one of the matching sidebar rows
+        // Tie-breaker 1: workspace_matcher uniquely identifies one of the matching sidebar rows
         let ws_only: Vec<&ScoredHit> = top_reps
             .iter()
             .filter(|(_, ws)| *ws)
@@ -1142,24 +1184,48 @@ pub fn select_best_session_ui_candidate(
             return Some(ws_only[0].idx);
         }
 
+        // Tie-breaker 2: If all top hits are Tier 3 exact matches with identical first line
+        // (e.g. the same conversation listed in both Pinned and Workspace sections), pick the topmost row.
+        if top_tier == 3 {
+            let first = &top_reps[0].0.norm_first_line;
+            if !first.is_empty() && top_reps.iter().all(|(r, _)| &r.norm_first_line == first) {
+                return top_reps
+                    .iter()
+                    .min_by_key(|(r, _)| (r.rect.1, r.rect.0))
+                    .map(|(r, _)| r.idx);
+            }
+        }
+
         None
     };
 
-    let sidebar_hits: Vec<ScoredHit> = hits
+    // Pass 1: Onscreen sidebar/tab items (highest confidence, immune to scrolled/virtualized ghosts)
+    let sidebar_onscreen: Vec<ScoredHit> = hits
         .iter()
-        .filter(|h| h.zone == IdeUiZone::SidebarOrTab)
+        .filter(|h| h.zone == IdeUiZone::SidebarOrTab && !h.is_offscreen)
         .cloned()
         .collect();
-    if !sidebar_hits.is_empty() {
-        return pick_unique_in_zone(&sidebar_hits, false);
+    if !sidebar_onscreen.is_empty() {
+        return pick_unique_in_zone(&sidebar_onscreen, false);
     }
 
-    let content_hits: Vec<ScoredHit> = hits
+    // Pass 2: Offscreen scrolled sidebar items (can be scrolled into view via ScrollItemPattern)
+    let sidebar_offscreen: Vec<ScoredHit> = hits
         .iter()
-        .filter(|h| h.zone == IdeUiZone::Content)
+        .filter(|h| h.zone == IdeUiZone::SidebarOrTab && h.is_offscreen)
         .cloned()
         .collect();
-    pick_unique_in_zone(&content_hits, true)
+    if !sidebar_offscreen.is_empty() {
+        return pick_unique_in_zone(&sidebar_offscreen, false);
+    }
+
+    // Pass 3: Onscreen interactive content controls only (never click arbitrary chat-body text)
+    let content_onscreen: Vec<ScoredHit> = hits
+        .iter()
+        .filter(|h| h.zone == IdeUiZone::Content && !h.is_offscreen)
+        .cloned()
+        .collect();
+    pick_unique_in_zone(&content_onscreen, true)
 }
 
 /// Strictly selects a UNIQUE sidebar/tab element matching `session_title_hint` for single-window

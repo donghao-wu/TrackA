@@ -1,9 +1,9 @@
 use crate::{
-    build_uia_search_needle, classify_ide_ui_zone, parse_valid_terminal_pane,
-    score_terminal_tab_title, score_window_candidate, select_best_session_ui_candidate,
-    FocusOutcome, ForegroundCallback, ForegroundInfo, IdeUiZone, MonitorChangeCallback,
-    MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
-    SessionUiCandidate, WindowCandidate,
+    build_uia_search_needle, classify_ide_ui_zone, is_in_left_sidebar_column,
+    parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
+    select_best_session_ui_candidate, FocusOutcome, ForegroundCallback, ForegroundInfo, IdeUiZone,
+    MonitorChangeCallback, MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge,
+    PlatformError, SessionUiCandidate, WindowCandidate,
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -905,6 +905,8 @@ fn send_win32_left_click_at(cx: i32, cy: i32, expected_hwnd: HWND) -> bool {
 fn activate_uia_session_element(
     walker: &IUIAutomationTreeWalker,
     hwnd: HWND,
+    exe_lower: &str,
+    session_title_hint: &str,
     win_rect: (i32, i32, i32, i32),
     elem: &IUIAutomationElement,
 ) -> Option<&'static str> {
@@ -916,10 +918,13 @@ fn activate_uia_session_element(
                 elem.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
             {
                 if scroll.ScrollIntoView().is_ok() {
-                    thread::sleep(Duration::from_millis(35));
+                    thread::sleep(Duration::from_millis(45));
                 }
             }
         }
+
+        let title_before = query_window_title(hwnd);
+        let hint_lower = session_title_hint.trim().to_ascii_lowercase();
 
         // Collect self + up to 3 compact ancestors (stopping before Window / Document / huge panels)
         let mut chain: Vec<IUIAutomationElement> = vec![elem.clone()];
@@ -941,77 +946,113 @@ fn activate_uia_session_element(
             cur = parent;
         }
 
+        let mut pattern_used: Option<&'static str> = None;
+
         for node in &chain {
             if let Ok(pat) = node
                 .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             {
                 if pat.Select().is_ok() {
-                    return Some("SelectionItem::Select");
+                    pattern_used = Some("SelectionItem::Select");
+                    break;
                 }
             }
         }
 
-        for node in &chain {
-            let ct = node.CurrentControlType().unwrap_or_default();
-            if is_direct_interactive_ctrl_type(ct) {
-                if let Ok(pat) =
-                    node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                {
-                    if pat.Invoke().is_ok() {
-                        return Some("InvokePattern::Invoke");
+        if pattern_used.is_none() {
+            for node in &chain {
+                let ct = node.CurrentControlType().unwrap_or_default();
+                if is_direct_interactive_ctrl_type(ct) {
+                    if let Ok(pat) =
+                        node.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    {
+                        if pat.Invoke().is_ok() {
+                            pattern_used = Some("InvokePattern::Invoke");
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        for node in &chain {
-            if let Ok(pat) = node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                UIA_LegacyIAccessiblePatternId,
-            ) {
-                let def_act = pat
-                    .CurrentDefaultAction()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                if !def_act.trim().is_empty() && pat.DoDefaultAction().is_ok() {
-                    return Some("LegacyIAccessible::DoDefaultAction");
+        if pattern_used.is_none() {
+            for node in &chain {
+                if let Ok(pat) = node.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                ) {
+                    let def_act = pat
+                        .CurrentDefaultAction()
+                        .map(|b| b.to_string())
+                        .unwrap_or_default();
+                    if !def_act.trim().is_empty() && pat.DoDefaultAction().is_ok() {
+                        pattern_used = Some("LegacyIAccessible::DoDefaultAction");
+                        break;
+                    }
                 }
             }
         }
 
-        // Fallback for React `<div onClick>` items without ARIA button roles:
-        // verify foreground window + non-occluded hit-test, click rect center, restore cursor.
+        if let Some(method) = pattern_used {
+            // In Antigravity, switching conversations updates the OS window title (`<Title> - <Workspace> - Antigravity`).
+            // If a UIA pattern returned S_OK silently without triggering React's pointer/click handler,
+            // escalate automatically to a foreground-verified left click on the title-safe left third of the row!
+            if exe_lower == "antigravity.exe" && !title_before.to_ascii_lowercase().contains(&hint_lower) {
+                thread::sleep(Duration::from_millis(85));
+                let title_after = query_window_title(hwnd);
+                if title_after != title_before
+                    || title_after.to_ascii_lowercase().contains(&hint_lower)
+                {
+                    return Some(method);
+                }
+            } else {
+                return Some(method);
+            }
+        }
+
+        // Fallback for React `<div onClick>` / `<div onMouseDown>` items where UIA patterns either do not exist
+        // or returned S_OK without switching the view: verify foreground window + non-occluded hit-test,
+        // click the title-safe left-third of the row (avoiding right-edge hover action icons like Archive),
+        // then restore cursor position.
         let (wl, wt, wr, wb) = win_rect;
         let mut click_pt: Option<(i32, i32)> = None;
-        let mut pt = POINT::default();
-        if elem
-            .GetClickablePoint(&mut pt)
-            .map(|b| b.as_bool())
-            .unwrap_or(false)
-            && pt.x > wl + 2
-            && pt.x < wr - 2
-            && pt.y > wt + 2
-            && pt.y < wb - 2
-        {
-            click_pt = Some((pt.x, pt.y));
-        } else if let Ok(r) = elem.CurrentBoundingRectangle() {
+        if let Ok(r) = elem.CurrentBoundingRectangle() {
             let ew = r.right - r.left;
             let eh = r.bottom - r.top;
             if ew >= 4 && eh >= 4 && eh <= 140 {
-                let cx = r.left + ew / 2;
+                let safe_dx = (ew / 3).clamp(6, 72).min(ew - 2);
+                let cx = r.left + safe_dx;
                 let cy = r.top + eh / 2;
                 if cx > wl + 2 && cx < wr - 2 && cy > wt + 2 && cy < wb - 2 {
                     click_pt = Some((cx, cy));
                 }
             }
         }
-
-        if let Some((cx, cy)) = click_pt {
-            if send_win32_left_click_at(cx, cy, hwnd) {
-                return Some("ForegroundVerifiedClick");
+        if click_pt.is_none() {
+            let mut pt = POINT::default();
+            if elem
+                .GetClickablePoint(&mut pt)
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+                && pt.x > wl + 2
+                && pt.x < wr - 2
+                && pt.y > wt + 2
+                && pt.y < wb - 2
+            {
+                click_pt = Some((pt.x, pt.y));
             }
         }
 
-        None
+        if let Some((cx, cy)) = click_pt {
+            if send_win32_left_click_at(cx, cy, hwnd) {
+                return Some(if pattern_used.is_some() {
+                    "PatternThenForegroundClick"
+                } else {
+                    "ForegroundVerifiedClick"
+                });
+            }
+        }
+
+        pattern_used
     }
 }
 
@@ -1160,26 +1201,23 @@ fn try_switch_ide_conversation_via_uia(
                 continue;
             };
             let rect = (er.left, er.top, er.right, er.bottom);
-            let is_offscreen = unsafe {
+            let uia_offscreen = unsafe {
                 elem.CurrentIsOffscreen()
                     .map(|b| b.as_bool())
                     .unwrap_or(false)
             };
+            let rect_outside_win =
+                rect.3 <= win_rect.1 || rect.1 >= win_rect.3 || rect.2 <= win_rect.0 || rect.0 >= win_rect.2;
+            let is_offscreen = uia_offscreen || rect_outside_win;
 
-            let zone = if let Some(z) = classify_ide_ui_zone(exe_lower, win_rect, rect) {
-                z
-            } else if is_offscreen {
-                // Allow vertically scrolled sidebar rows (still horizontally inside left sidebar)
-                let (wl, _, wr_x, _) = win_rect;
-                let ww = (wr_x - wl).max(1);
-                let ew = rect.2 - rect.0;
-                let eh = rect.3 - rect.1;
-                let cx = rect.0 + ew / 2;
-                if ew >= 4 && eh >= 4 && eh <= 140 && cx >= wl && cx <= wl + (ww * 42) / 100 {
-                    IdeUiZone::SidebarOrTab
+            let zone = if !is_offscreen {
+                if let Some(z) = classify_ide_ui_zone(exe_lower, win_rect, rect) {
+                    z
                 } else {
                     continue;
                 }
+            } else if is_in_left_sidebar_column(win_rect, rect) {
+                IdeUiZone::SidebarOrTab
             } else {
                 continue;
             };
@@ -1190,6 +1228,7 @@ fn try_switch_ide_conversation_via_uia(
                 rect,
                 is_interactive: is_direct_interactive_ctrl_type(ctrl_type),
                 is_editor,
+                is_offscreen,
             });
             out_elems.push(elem);
         }
@@ -1215,6 +1254,23 @@ fn try_switch_ide_conversation_via_uia(
                 name_raw_count = unsafe { arr.Length().unwrap_or(0) };
                 collect_from_array(&arr, 120, &mut cands, &mut elems);
             }
+        }
+        if !cands.is_empty() {
+            let p1_diag: Vec<String> = cands
+                .iter()
+                .take(10)
+                .map(|c| {
+                    format!(
+                        "{:?}(inter={},off={},rect={:?},lbl={})",
+                        c.zone,
+                        c.is_interactive,
+                        c.is_offscreen,
+                        c.rect,
+                        truncate_diag_label(&c.label, 24)
+                    )
+                })
+                .collect();
+            diag.push(format!("p1_hits={}", p1_diag.join(" | ")));
         }
 
         // Pass 2: If Pass 1 produced no usable match, probe interactive controls (also detects Chromium lazy AXTree)
@@ -1257,8 +1313,14 @@ fn try_switch_ide_conversation_via_uia(
                 activate_hwnd(hwnd);
                 thread::sleep(Duration::from_millis(if was_iconic { 120 } else { 45 }));
             }
-            if let Some(method) = activate_uia_session_element(&walker, hwnd, win_rect, &elems[idx])
-            {
+            if let Some(method) = activate_uia_session_element(
+                &walker,
+                hwnd,
+                exe_lower,
+                session_title_hint,
+                win_rect,
+                &elems[idx],
+            ) {
                 diag.push(format!("activated={method}"));
                 return true;
             }
