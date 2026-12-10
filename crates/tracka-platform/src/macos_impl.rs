@@ -140,7 +140,6 @@ extern "C" {
         types: *const c_char,
     ) -> u8;
     fn sel_registerName(name: *const c_char) -> *const c_void;
-    fn object_getClass(obj: *const c_void) -> *const c_void;
     fn object_setClass(obj: *mut c_void, cls: *const c_void) -> *const c_void;
 }
 
@@ -735,10 +734,45 @@ unsafe fn ensure_converted_to_panel_main(ns_win: *mut AnyObject, target_cls: *co
     if ns_win.is_null() || target_cls.is_null() {
         return;
     }
-    let cur_cls = object_getClass(ns_win as *const c_void);
-    if cur_cls != target_cls {
+    // Check `isKindOfClass:` rather than exact pointer equality so dynamic KVO subclasses
+    // (`NSKVONotifying_Tracka*Panel`) created by AppKit/WebKit are never clobbered.
+    let target_any = target_cls as *const AnyClass;
+    let already_panel: Bool = msg_send![ns_win, isKindOfClass: target_any];
+    if !already_panel.as_bool() {
         let _ = object_setClass(ns_win as *mut c_void, target_cls);
     }
+}
+
+/// Routes `firstResponder` directly to the embedded `WKWebView` (or `contentView` fallback)
+/// so keyboard shortcuts (`Esc`, `/`, `j`/`k`) and text inputs work immediately after
+/// `setStyleMask:` or showing a non-activating panel.
+unsafe fn focus_webview_first_responder_main(ns_win: *mut AnyObject) {
+    if ns_win.is_null() {
+        return;
+    }
+    let content_view: *mut AnyObject = msg_send![ns_win, contentView];
+    if content_view.is_null() {
+        return;
+    }
+    let mut target = content_view;
+    if let Some(wk_cls) = AnyClass::get(c"WKWebView") {
+        let wk_ptr = wk_cls as *const AnyClass;
+        let subviews: *mut AnyObject = msg_send![content_view, subviews];
+        if !subviews.is_null() {
+            let count: usize = msg_send![subviews, count];
+            for idx in 0..count {
+                let sub: *mut AnyObject = msg_send![subviews, objectAtIndex: idx];
+                if !sub.is_null() {
+                    let is_wk: Bool = msg_send![sub, isKindOfClass: wk_ptr];
+                    if is_wk.as_bool() {
+                        target = sub;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _: Bool = msg_send![ns_win, makeFirstResponder: target];
 }
 
 static ACTIVE_PILL_NSWINDOW: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
@@ -785,9 +819,14 @@ unsafe fn apply_transparent_base_main(ns_win: *mut AnyObject) {
 unsafe fn apply_pill_style_main(ns_win: *mut AnyObject) {
     ensure_converted_to_panel_main(ns_win, pill_panel_class());
     let style_mask = NS_WINDOW_STYLE_MASK_BORDERLESS | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL;
-    let _: () = msg_send![ns_win, setStyleMask: style_mask];
+    let cur_mask: usize = msg_send![ns_win, styleMask];
+    if cur_mask != style_mask {
+        let _: () = msg_send![ns_win, setStyleMask: style_mask];
+    }
     let _: () = msg_send![ns_win, setFloatingPanel: Bool::YES];
     let _: () = msg_send![ns_win, setWorksWhenModal: Bool::YES];
+    let _: () = msg_send![ns_win, setIgnoresMouseEvents: Bool::NO];
+    let _: () = msg_send![ns_win, setAcceptsMouseMovedEvents: Bool::YES];
     apply_transparent_base_main(ns_win);
     let _: () = msg_send![ns_win, setLevel: NS_STATUS_WINDOW_LEVEL];
     // CanJoinAllSpaces + FullScreenAuxiliary + NonactivatingPanel lets the pill follow across
@@ -804,10 +843,16 @@ unsafe fn apply_drawer_style_main(ns_win: *mut AnyObject) {
     let style_mask = NS_WINDOW_STYLE_MASK_BORDERLESS
         | NS_WINDOW_STYLE_MASK_RESIZABLE
         | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL;
-    let _: () = msg_send![ns_win, setStyleMask: style_mask];
+    let cur_mask: usize = msg_send![ns_win, styleMask];
+    if cur_mask != style_mask {
+        let _: () = msg_send![ns_win, setStyleMask: style_mask];
+        focus_webview_first_responder_main(ns_win);
+    }
     let _: () = msg_send![ns_win, setFloatingPanel: Bool::YES];
     let _: () = msg_send![ns_win, setBecomesKeyOnlyIfNeeded: Bool::NO];
     let _: () = msg_send![ns_win, setWorksWhenModal: Bool::YES];
+    let _: () = msg_send![ns_win, setIgnoresMouseEvents: Bool::NO];
+    let _: () = msg_send![ns_win, setAcceptsMouseMovedEvents: Bool::YES];
     apply_transparent_base_main(ns_win);
     let _: () = msg_send![ns_win, setLevel: NS_STATUS_WINDOW_LEVEL];
     // Use CanJoinAllSpaces + FullScreenAuxiliary so the drawer opens right on top of the active
@@ -1412,10 +1457,13 @@ impl PlatformBridge for MacosPlatformBridge {
             let ns_win = raw_window_handle as *mut AnyObject;
             apply_drawer_style_main(ns_win);
             let nil: *const AnyObject = ptr::null();
-            // Order front & make key directly on the non-activating panel WITHOUT calling
-            // `NSApp.activateIgnoringOtherApps:` so macOS NEVER switches out of a Fullscreen Space!
+            // Order front, make the non-activating panel key, and route firstResponder straight
+            // to WKWebView WITHOUT calling `NSApp.activateIgnoringOtherApps:` so macOS NEVER
+            // switches out of a Fullscreen Space.
             let _: () = msg_send![ns_win, orderFrontRegardless];
+            let _: () = msg_send![ns_win, makeKeyWindow];
             let _: () = msg_send![ns_win, makeKeyAndOrderFront: nil];
+            focus_webview_first_responder_main(ns_win);
             true
         })
         .unwrap_or(false);

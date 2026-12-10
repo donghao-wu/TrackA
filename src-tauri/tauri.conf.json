@@ -28,7 +28,8 @@
         "resizable": false,
         "shadow": false,
         "visible": false,
-        "focus": false
+        "focus": false,
+        "acceptFirstMouse": true
       },
       {
         "label": "drawer",
@@ -47,7 +48,8 @@
         "skipTaskbar": true,
         "resizable": true,
         "shadow": false,
-        "visible": false
+        "visible": false,
+        "acceptFirstMouse": true
       }
     ],
     "security": {
