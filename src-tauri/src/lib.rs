@@ -2554,6 +2554,43 @@ fn apply_drawer_fullscreen_bounds(drawer: &tauri::WebviewWindow, platform: &dyn 
     }
 }
 
+/// Resolves the true resting capsule rectangle `(x, y, w, h)` for anchoring the floating drawer
+/// snugly (`8px`) beside the pill — immune to temporary Hover Peek / Dynamic Island Alert expansion
+/// (`340x260` / `356x200`) and mid-flight async collapse races.
+fn resolve_resting_pill_anchor_rect(
+    app: &AppHandle,
+    pill: &tauri::WebviewWindow,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) -> Option<(i32, i32, u32, u32)> {
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(guard) = st.island_state.lock() {
+            if guard.mode != IslandStageMode::Resting {
+                if let Some(saved) = guard.resting_rect {
+                    return Some(saved);
+                }
+            }
+        }
+    }
+
+    let scale = window_coord_scale(pill);
+    let (target_w, target_h) = desired_pill_physical_dims(scale, engine, platform);
+
+    if let (Some((px, py)), Some((pw, ph))) = (
+        window_outer_pos_coords(pill),
+        window_outer_size_coords(pill),
+    ) {
+        // Guard against IPC race where `cmd_restore_pill_resting_bounds` cleared `resting_rect`
+        // moments before the OS window finished shrinking back from Peek/Alert height.
+        if ph > target_h + 16 || pw > target_w + 64 {
+            let (ix, iy, iw, ih) = compute_pill_initial_bounds(pill, engine, platform);
+            return Some((ix, iy, iw, ih));
+        }
+        return Some((px, py, pw, ph));
+    }
+    None
+}
+
 fn anchor_floating_drawer(
     app: &AppHandle,
     drawer: &tauri::WebviewWindow,
@@ -2563,10 +2600,15 @@ fn anchor_floating_drawer(
 ) {
     if let Some(pill) = app.get_webview_window("pill") {
         if pill_is_visible(&pill, platform) {
-            if let (Some((px, py)), Some((pw, ph))) = (
-                window_outer_pos_coords(&pill),
-                window_outer_size_coords(&pill),
-            ) {
+            let resting_rect = app
+                .try_state::<AppState>()
+                .and_then(|st| resolve_resting_pill_anchor_rect(app, &pill, &st.engine, platform))
+                .or_else(|| {
+                    window_outer_pos_coords(&pill)
+                        .zip(window_outer_size_coords(&pill))
+                        .map(|((px, py), (pw, ph))| (px, py, pw, ph))
+                });
+            if let Some((px, py, pw, ph)) = resting_rect {
                 let (dx, dy) = platform.compute_drawer_anchor(
                     px,
                     py,
@@ -2596,6 +2638,41 @@ fn toggle_drawer_window(app: &AppHandle, platform: &dyn PlatformBridge) {
     if drawer.is_visible().unwrap_or(false) {
         hide_drawer_and_restore_focus(app);
         return;
+    }
+
+    // If Hover Peek or a Dynamic Island alert is currently expanded when opening the full drawer,
+    // collapse the pill synchronously back to its resting capsule BEFORE anchoring so there is
+    // zero vertical gap or IPC race between Peek collapse and Drawer placement.
+    if let Some(st) = app.try_state::<AppState>() {
+        let should_collapse = st
+            .island_state
+            .lock()
+            .map(|g| g.mode != IslandStageMode::Resting)
+            .unwrap_or(false);
+        if should_collapse {
+            if let Some(pill) = app.get_webview_window("pill") {
+                if let Some((rx, ry, rw, rh)) =
+                    resolve_resting_pill_anchor_rect(app, &pill, &st.engine, platform)
+                {
+                    if let Ok(mut guard) = st.island_state.lock() {
+                        guard.mode = IslandStageMode::Resting;
+                        guard.resting_rect = None;
+                        guard.suppress_move_save_until =
+                            Some(Instant::now() + Duration::from_millis(260));
+                    }
+                    let _ = app.emit("pill:force_resting", ());
+                    if pill_is_visible(&pill, platform) {
+                        if let Some(handle) = native_window_handle(&pill) {
+                            let _ = platform
+                                .resize_and_move_non_activating_pill(handle, rx, ry, rw, rh);
+                        } else {
+                            set_window_pos_coords(&pill, rx, ry);
+                            set_window_size_coords(&pill, rw, rh);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if let Some(handle) = native_window_handle(&drawer) {

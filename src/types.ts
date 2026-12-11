@@ -195,6 +195,7 @@ export interface AppSettings {
   quick_reply_headless_cli: boolean;
   quick_reply_auto_paste: boolean;
   remote_approval_enabled: boolean;
+  active_session_ttl_hours: number;
 }
 
 export interface UsageTotals {

@@ -73,6 +73,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   quick_reply_headless_cli: true,
   quick_reply_auto_paste: false,
   remote_approval_enabled: false,
+  active_session_ttl_hours: 12,
 };
 
 export default function App() {

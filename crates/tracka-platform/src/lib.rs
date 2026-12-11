@@ -401,7 +401,12 @@ pub fn compute_notch_island_rect(monitors: &[MonitorRect], w: u32, h: u32) -> (i
     compute_notch_island_rect_with_notch(monitors, w, h, None)
 }
 
-/// Computes smart quadrant anchor coordinates for `drawer` relative to `pill`, guaranteed inside screen work area.
+/// Computes tight smart-quadrant anchor coordinates for `drawer` immediately adjacent (`8px` gap)
+/// to the resting `pill`, guaranteed strictly inside the owning monitor's work area:
+/// - For thin `edge_dock` vertical rails (`pill_w <= 28`), prefers opening horizontally beside the rail.
+/// - Otherwise opens `8px` directly below when space fits, `8px` directly above when near the bottom,
+///   or `8px` horizontally beside the pill when a tall drawer fits neither strictly below nor above
+///   (preventing far-away bottom-clamped drift or covering the pill).
 pub fn compute_drawer_anchor_in_monitors(
     monitors: &[MonitorRect],
     pill_x: i32,
@@ -419,36 +424,80 @@ pub fn compute_drawer_anchor_in_monitors(
     let mon = monitors
         .iter()
         .find(|m| m.contains_point(cx, cy))
+        .or_else(|| {
+            monitors
+                .iter()
+                .min_by_key(|m| m.squared_distance_to_point(cx, cy))
+        })
         .or_else(|| monitors.iter().find(|m| m.is_primary))
         .unwrap_or(&monitors[0]);
 
     let gap = 8;
     let margin = 8;
-    let below_y = pill_y + (pill_h as i32) + gap;
-    let above_y = pill_y - (drawer_h as i32) - gap;
-
-    let raw_y = if below_y + (drawer_h as i32) + margin <= mon.bottom {
-        below_y
-    } else if above_y >= mon.top + margin {
-        above_y
-    } else {
-        mon.bottom - (drawer_h as i32) - margin
-    };
-
-    // If pill is on the right half of the monitor, align drawer's right edge with pill's right edge.
-    let mid_x = mon.left + mon.width() / 2;
-    let raw_x = if cx > mid_x {
-        pill_x + (pill_w as i32) - (drawer_w as i32)
-    } else {
-        pill_x
-    };
+    let dw = drawer_w as i32;
+    let dh = drawer_h as i32;
+    let pw = pill_w as i32;
+    let ph = pill_h as i32;
 
     let min_x = mon.left + margin;
-    let max_x = (mon.right - (drawer_w as i32) - margin).max(min_x);
+    let max_x = (mon.right - dw - margin).max(min_x);
     let min_y = mon.top + margin;
-    let max_y = (mon.bottom - (drawer_h as i32) - margin).max(min_y);
+    let max_y = (mon.bottom - dh - margin).max(min_y);
 
-    (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+    let mid_x = mon.left + mon.width() / 2;
+    let side_x = if cx >= mid_x {
+        pill_x - dw - gap
+    } else {
+        pill_x + pw + gap
+    };
+    let fits_beside = side_x >= min_x && side_x + dw <= mon.right - margin;
+
+    let below_y = pill_y + ph + gap;
+    let above_y = pill_y - dh - gap;
+    let fits_below = below_y + dh + margin <= mon.bottom;
+    let fits_above = above_y >= min_y;
+
+    // Edge-dock vertical rail (`pill_w <= 28`) always opens snugly alongside the rail when space allows
+    if pill_w <= 28 && fits_beside {
+        let aligned_y = pill_y.clamp(min_y, max_y);
+        return (side_x.clamp(min_x, max_x), aligned_y);
+    }
+
+    // Horizontal alignment when opening directly below or above the pill:
+    // left third -> flush left edge; right third -> flush right edge; center third -> centered on pill
+    let left_third = mon.left + mon.width() / 3;
+    let right_third = mon.left + (mon.width() * 2) / 3;
+    let vert_aligned_x = if cx >= right_third {
+        pill_x + pw - dw
+    } else if cx <= left_third {
+        pill_x
+    } else {
+        cx - dw / 2
+    };
+
+    if fits_below {
+        return (vert_aligned_x.clamp(min_x, max_x), below_y.clamp(min_y, max_y));
+    }
+    if fits_above {
+        return (vert_aligned_x.clamp(min_x, max_x), above_y.clamp(min_y, max_y));
+    }
+
+    // Tall drawer when pill sits in the vertical middle: open 8px immediately beside the pill
+    // instead of dumping the drawer far away at the bottom edge or overlapping the pill!
+    if fits_beside {
+        let aligned_y = pill_y.clamp(min_y, max_y);
+        return (side_x.clamp(min_x, max_x), aligned_y);
+    }
+
+    // Narrow-screen fallback: stay vertically as close to the pill as monitor bounds allow
+    let dist_below = (below_y.clamp(min_y, max_y) - below_y).abs();
+    let dist_above = (above_y.clamp(min_y, max_y) - above_y).abs();
+    let fallback_y = if dist_below <= dist_above {
+        below_y.clamp(min_y, max_y)
+    } else {
+        above_y.clamp(min_y, max_y)
+    };
+    (vert_aligned_x.clamp(min_x, max_x), fallback_y)
 }
 
 /// Strict IDE deep-link scheme & authority allowlist (BH-07 / BH2-05) preventing arbitrary
@@ -1702,5 +1751,42 @@ mod tests {
         assert_eq!(expanded.anchor_y, IslandAnchorY::Top);
         assert_eq!(expanded.y, 0, "expanded alert must stay glued to physical screen top");
         assert_eq!(expanded.x + (expanded.w as i32) / 2, notch.center_x);
+    }
+
+    #[test]
+    fn drawer_anchors_tightly_adjacent_to_pill_below_beside_and_edge_dock() {
+        let primary = MonitorRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+            is_primary: true,
+        };
+
+        // 1. Top-right resting pill (1648, 82, 110x38) + tall 715x774 drawer:
+        //    MUST open 8px directly below pill (y = 82 + 38 + 8 = 128), flush right-aligned!
+        let (dx1, dy1) =
+            compute_drawer_anchor_in_monitors(&[primary], 1648, 82, 110, 38, 715, 774);
+        assert_eq!(dy1, 82 + 38 + 8, "drawer must sit 8px directly below resting pill");
+        assert_eq!(dx1 + 715, 1648 + 110, "drawer right edge must align flush with right-side pill");
+
+        // 2. Mid-right pill (1648, 350, 110x38) + tall 715x774 drawer (fits neither strictly below nor above):
+        //    MUST open 8px immediately to the LEFT of the pill instead of dumping to screen bottom!
+        let (dx2, dy2) =
+            compute_drawer_anchor_in_monitors(&[primary], 1648, 350, 110, 38, 715, 774);
+        assert_eq!(dx2 + 715 + 8, 1648, "tall mid-screen drawer must sit 8px immediately left of pill");
+        assert!(dy2 >= 8 && dy2 + 774 <= 1032 - 8);
+
+        // 3. Edge-dock thin vertical rail (1906, 400, 14x64) -> 8px immediately left of rail!
+        let (dx3, dy3) =
+            compute_drawer_anchor_in_monitors(&[primary], 1906, 400, 14, 64, 520, 620);
+        assert_eq!(dx3 + 520 + 8, 1906, "edge_dock drawer must sit 8px immediately left of rail");
+        assert!(dy3 >= 8 && dy3 + 620 <= 1032 - 8);
+
+        // 4. Center pill (905, 48, 110x38) -> centered directly beneath pill
+        let (dx4, dy4) =
+            compute_drawer_anchor_in_monitors(&[primary], 905, 48, 110, 38, 500, 560);
+        assert_eq!(dy4, 48 + 38 + 8);
+        assert_eq!(dx4 + 250, 905 + 55);
     }
 }

@@ -1402,6 +1402,49 @@ export function AgentsSettingsPanel({
         </div>
 
         <div className="flex items-center justify-between gap-2">
+          <HudTooltip
+            content="超时未活跃的已完成/静默会话自动移入历史（置顶或进行中不受影响；后续续聊会自动恢复）"
+            placement="top"
+          >
+            <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
+              活跃自动归档
+            </span>
+          </HudTooltip>
+          <div className="flex items-center gap-1.5">
+            {[
+              { hrs: 2, label: "2h" },
+              { hrs: 6, label: "6h" },
+              { hrs: 12, label: "12h" },
+              { hrs: 24, label: "24h" },
+              { hrs: 0, label: "关闭" },
+            ].map(({ hrs, label }) => {
+              const curTtl =
+                typeof settings.active_session_ttl_hours === "number"
+                  ? settings.active_session_ttl_hours
+                  : 12;
+              const selected = curTtl === hrs;
+              return (
+                <button
+                  key={hrs}
+                  type="button"
+                  onClick={() =>
+                    void updateSetting({ active_session_ttl_hours: hrs })
+                  }
+                  className="hud-chip font-mono-tabular text-hud-xs h-7 cursor-pointer rounded px-2.5"
+                  style={{
+                    background: selected ? "var(--accent-soft)" : "var(--well)",
+                    border: `1px solid ${selected ? "var(--accent-border)" : "var(--hairline)"}`,
+                    color: selected ? "var(--ink)" : "var(--ink-2)",
+                  }}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
           <span className="text-hud-sm shrink-0" style={{ color: "var(--ink-2)" }}>
             动效强度
           </span>

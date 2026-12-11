@@ -45,4 +45,7 @@ pub use synthesis::{
 pub use telemetry::{ModelPricePerMillion, PricingCatalog};
 pub use tracka_adapters::{AgentAdapter, DetectReport};
 pub use tracka_platform::PlatformBridge;
-pub use watchdog::{OsProcessInspector, ProcessInspector, ProcessSnapshot, ReconcileOutcome};
+pub use watchdog::{
+    auto_archive_inactive_sessions, OsProcessInspector, ProcessInspector, ProcessSnapshot,
+    ReconcileOutcome, DEFAULT_ACTIVE_SESSION_TTL_HOURS,
+};

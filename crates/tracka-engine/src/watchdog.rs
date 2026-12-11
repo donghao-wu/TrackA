@@ -12,6 +12,9 @@ pub const SUSPECTED_WAIT_THRESHOLD_MS: i64 = 12 * 1000; // 12s without children 
 pub const NAG_APPROVAL_MS: i64 = 10 * 60 * 1000; // 10 minutes
 pub const NAG_INPUT_OR_ERROR_MS: i64 = 15 * 60 * 1000; // 15 minutes
 pub const NAG_COMPLETED_UNREAD_MS: i64 = 20 * 60 * 1000; // 20 minutes
+/// Default inactivity window (hours) before quiet/completed unpinned sessions graduate into History/Archived.
+pub const DEFAULT_ACTIVE_SESSION_TTL_HOURS: u32 = 12;
+const CONFIRMED_WAIT_MIN_ARCHIVE_MS: i64 = 24 * 3_600 * 1_000;
 
 #[derive(Debug, Default)]
 pub struct ReconcileOutcome {
@@ -319,16 +322,84 @@ fn capture_os_processes() -> ProcessSnapshot {
     ProcessSnapshot::default()
 }
 
-/// Runs one reconciliation pass over all active sessions:
-/// 1. Pulls any newly appended JSONL transcript bytes.
-/// 2. Converges zombie sessions whose host `agent_pid` has terminated.
-/// 3. Cross-checks active child worker processes so long `cargo build` / `npm test` runs
-///    stay `RUNNING` with zero false-positive approval alerts.
+/// Automatically archives quiet, unpinned top-level sessions that have seen no activity for at least
+/// `ttl_hours` hours so old conversations (e.g. 24h–48h+ ago) do not clutter the live Active radar.
+/// - `ttl_hours == 0` disables automatic archiving.
+/// - Pinned sessions and actively `Running` sessions are NEVER auto-archived.
+/// - Confirmed `WaitingApproval` / `WaitingInput` sessions get at least 24h before graduating.
+/// - Resuming an archived session later automatically unarchives it on the next hook (`fsm.rs`).
+pub fn auto_archive_inactive_sessions(
+    store: &SessionStore,
+    ttl_hours: u32,
+    now_ms: i64,
+) -> Result<usize, StorageError> {
+    if ttl_hours == 0 {
+        return Ok(0);
+    }
+    let ttl_ms = (ttl_hours as i64).saturating_mul(3_600_000);
+    let confirmed_wait_ttl_ms = ttl_ms.max(CONFIRMED_WAIT_MIN_ARCHIVE_MS);
+    let sessions = store.list_sessions(false)?;
+    let mut archived_count = 0usize;
+
+    for rec in sessions {
+        if rec.flags.archived || rec.flags.pinned || rec.parent_session_id.is_some() {
+            continue;
+        }
+        if rec.status == SessionStatus::Running {
+            continue;
+        }
+        let last_active_ms = rec.last_heartbeat_at_ms.max(rec.status_changed_at_ms);
+        let inactive_ms = now_ms.saturating_sub(last_active_ms);
+        let threshold_ms = match rec.status {
+            SessionStatus::Completed
+            | SessionStatus::Idle
+            | SessionStatus::Stalled
+            | SessionStatus::Error => ttl_ms,
+            SessionStatus::WaitingApproval
+                if rec.approval_confidence != Some(ApprovalConfidence::Confirmed) =>
+            {
+                ttl_ms
+            }
+            SessionStatus::WaitingApproval | SessionStatus::WaitingInput => confirmed_wait_ttl_ms,
+            SessionStatus::Running | SessionStatus::Archived => continue,
+        };
+        if inactive_ms >= threshold_ms {
+            store.archive_session(&rec.session_id)?;
+            archived_count += 1;
+        }
+    }
+
+    Ok(archived_count)
+}
+
+/// Runs one reconciliation pass over all active sessions using the default inactivity TTL (`12h`).
 pub fn reconcile_active_sessions(
     store: &SessionStore,
     adapters: &HashMap<AgentKind, Box<dyn AgentAdapter>>,
     inspector: &dyn ProcessInspector,
     now_ms: i64,
+) -> Result<ReconcileOutcome, StorageError> {
+    reconcile_active_sessions_with_ttl(
+        store,
+        adapters,
+        inspector,
+        now_ms,
+        DEFAULT_ACTIVE_SESSION_TTL_HOURS,
+    )
+}
+
+/// Runs one reconciliation pass over all active sessions:
+/// 1. Pulls any newly appended JSONL transcript bytes.
+/// 2. Converges zombie sessions whose host `agent_pid` has terminated.
+/// 3. Cross-checks active child worker processes so long `cargo build` / `npm test` runs
+///    stay `RUNNING` with zero false-positive approval alerts.
+/// 4. Graduates long-inactive unpinned sessions (`>= active_ttl_hours`) cleanly into History/Archived.
+pub fn reconcile_active_sessions_with_ttl(
+    store: &SessionStore,
+    adapters: &HashMap<AgentKind, Box<dyn AgentAdapter>>,
+    inspector: &dyn ProcessInspector,
+    now_ms: i64,
+    active_ttl_hours: u32,
 ) -> Result<ReconcileOutcome, StorageError> {
     let mut sessions = store.list_sessions(false)?;
     if sessions.is_empty() {
@@ -624,6 +695,9 @@ pub fn reconcile_active_sessions(
             }
         }
     }
+
+    let auto_archived = auto_archive_inactive_sessions(store, active_ttl_hours, now_ms)?;
+    outcome.changed_count += auto_archived;
 
     Ok(outcome)
 }

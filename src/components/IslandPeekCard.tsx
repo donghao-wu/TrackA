@@ -91,8 +91,9 @@ export function IslandPeekCard({
   };
 
   const handleOpenDrawer = () => {
-    onClosePeek();
-    void invoke("cmd_toggle_drawer").catch(() => {});
+    void invoke("cmd_toggle_drawer")
+      .catch(() => {})
+      .finally(() => onClosePeek());
   };
 
   return (

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tracka_engine::{
-    default_adapters, detect_file_collisions, extract_raw_cli_session_id,
-    validate_cli_resume_session_id, AppSettings, EngineConfig, IngestConfig, ProcessInspector,
-    ProcessSnapshot, QuickReplyManager, TrackaEngine,
+    auto_archive_inactive_sessions, default_adapters, detect_file_collisions,
+    extract_raw_cli_session_id, validate_cli_resume_session_id, AppSettings, EngineConfig,
+    IngestConfig, ProcessInspector, ProcessSnapshot, QuickReplyManager, SessionStore, TrackaEngine,
+    DEFAULT_ACTIVE_SESSION_TTL_HOURS,
 };
 use tracka_platform::{
     build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
@@ -786,4 +787,87 @@ fn gate14_settings_v04_backwards_compat_and_preset_sanitization() {
     parsed.sanitize_appearance();
     assert_eq!(parsed.quick_reply_presets.len(), 6);
     assert_eq!(parsed.quick_reply_presets[0], "继续");
+    assert_eq!(parsed.active_session_ttl_hours, DEFAULT_ACTIVE_SESSION_TTL_HOURS);
+}
+
+#[test]
+fn gate14_auto_archive_inactive_sessions_respects_ttl_pinned_and_running() {
+    let dir = temp_data_dir("ttl_archive");
+    let store = SessionStore::open(&dir.join("tracka.db")).unwrap();
+    let now_ms: i64 = 1_800_000_000_000;
+    let hour: i64 = 3_600_000;
+
+    let make = |id: &str, status: SessionStatus, age_hours: i64, pinned: bool| -> SessionRecord {
+        SessionRecord {
+            session_id: id.to_string(),
+            parent_session_id: None,
+            agent: AgentKind::Cursor,
+            environment: EnvContext::current_native(),
+            project_name: "Coding".to_string(),
+            session_title: Some(id.to_string()),
+            disambiguation_index: 0,
+            workspace_path: Some("D:\\Coding".to_string()),
+            git_branch: None,
+            model_name: None,
+            status,
+            approval_confidence: if status == SessionStatus::WaitingApproval {
+                Some(ApprovalConfidence::Confirmed)
+            } else {
+                None
+            },
+            risk_level: None,
+            status_reason: None,
+            host_window: HostWindowRef::default(),
+            transcript_path: None,
+            transcript_offset: 0,
+            latest_context_tokens: 0,
+            total_session_tokens: 0,
+            memory_anchor: None,
+            context: ContextSnapshot::default(),
+            active_subagent_count: 0,
+            flags: SessionFlags {
+                pinned,
+                unread: false,
+                muted: false,
+                archived: false,
+            },
+            nag_sent: false,
+            created_at_ms: now_ms - age_hours * hour,
+            turn_started_at_ms: None,
+            status_changed_at_ms: now_ms - age_hours * hour,
+            last_heartbeat_at_ms: now_ms - age_hours * hour,
+        }
+    };
+
+    store.upsert_session(&make("stale_46h_done", SessionStatus::Completed, 46, false)).unwrap();
+    store.upsert_session(&make("recent_2h_done", SessionStatus::Completed, 2, false)).unwrap();
+    store.upsert_session(&make("pinned_50h_done", SessionStatus::Completed, 50, true)).unwrap();
+    store.upsert_session(&make("running_20h", SessionStatus::Running, 20, false)).unwrap();
+    store.upsert_session(&make("wait_14h_confirmed", SessionStatus::WaitingApproval, 14, false)).unwrap();
+    store.upsert_session(&make("wait_30h_confirmed", SessionStatus::WaitingApproval, 30, false)).unwrap();
+
+    // TTL = 0 disables auto-archive completely
+    assert_eq!(auto_archive_inactive_sessions(&store, 0, now_ms).unwrap(), 0);
+    assert_eq!(store.list_sessions(false).unwrap().len(), 6);
+
+    // TTL = 12h archives `stale_46h_done` (>=12h) and `wait_30h_confirmed` (>=24h),
+    // while keeping `recent_2h_done`, `pinned_50h_done`, `running_20h`, and `wait_14h_confirmed` active!
+    let archived = auto_archive_inactive_sessions(&store, 12, now_ms).unwrap();
+    assert_eq!(archived, 2);
+
+    let active_ids: Vec<String> = store
+        .list_sessions(false)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    assert!(active_ids.contains(&"recent_2h_done".to_string()));
+    assert!(active_ids.contains(&"pinned_50h_done".to_string()));
+    assert!(active_ids.contains(&"running_20h".to_string()));
+    assert!(active_ids.contains(&"wait_14h_confirmed".to_string()));
+    assert!(!active_ids.contains(&"stale_46h_done".to_string()));
+    assert!(!active_ids.contains(&"wait_30h_confirmed".to_string()));
+
+    // Archived sessions remain preserved in history (`include_archived = true`)
+    assert_eq!(store.list_sessions(true).unwrap().len(), 6);
 }

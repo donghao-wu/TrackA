@@ -241,7 +241,7 @@ fn gate12_subagent_rollup_counts_parent_heartbeat_and_blocker_alert() {
     let data_dir = root.join("data");
     fs::create_dir_all(&data_dir).unwrap();
     let db_path = data_dir.join("tracka.db");
-    let t0 = 1_796_826_600_000_i64;
+    let t0 = tracka_protocol::now_epoch_ms() - 60_000;
     let wp = root.join("proj").to_string_lossy().to_string();
 
     let parent_uid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
@@ -421,7 +421,7 @@ fn gate12_pid_ghost_preserves_noted_or_concluded_sessions_and_avatar_base64_hard
     let data_dir = root.join("data");
     fs::create_dir_all(&data_dir).unwrap();
     let db_path = data_dir.join("tracka.db");
-    let now_ms = 1_796_826_600_000_i64;
+    let now_ms = tracka_protocol::now_epoch_ms() - 60_000;
 
     {
         let store = SessionStore::open(&db_path).expect("open store");

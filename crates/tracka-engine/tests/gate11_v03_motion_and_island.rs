@@ -510,7 +510,7 @@ fn gate11_antigravity_subagents_fold_under_parent_and_exclude_from_counts() {
     let db_path = data_dir.join("tracka.db");
     {
         let store = SessionStore::open(&db_path).expect("open store");
-        let now = 1_796_826_600_000_i64;
+        let now = tracka_protocol::now_epoch_ms() - 60_000;
         let workspace = root.join("project-yunyu").to_string_lossy().to_string();
         let make_rec = |sid: &str, project: &str, wp: Option<String>, tp: Option<String>| SessionRecord {
             session_id: sid.to_string(),
@@ -644,7 +644,7 @@ fn gate11_antigravity_subagents_fold_under_parent_and_exclude_from_counts() {
         parent_pid: None,
         agent_pid: None,
         host_app: None,
-        captured_at_ms: 1_796_826_700_000,
+        captured_at_ms: tracka_protocol::now_epoch_ms(),
         stdin_truncated: false,
         stdin_json: json!({
             "conversationId": child_live_uuid,

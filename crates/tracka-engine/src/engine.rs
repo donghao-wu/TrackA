@@ -20,7 +20,8 @@ use crate::telemetry::{
     PricingCatalog,
 };
 use crate::watchdog::{
-    reconcile_active_sessions, OsProcessInspector, ProcessInspector, ReconcileOutcome,
+    auto_archive_inactive_sessions, reconcile_active_sessions_with_ttl, OsProcessInspector,
+    ProcessInspector, ReconcileOutcome, DEFAULT_ACTIVE_SESSION_TTL_HOURS,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -172,6 +173,13 @@ pub struct AppSettings {
     /// Opt-in Claude Code `PermissionRequest` remote Approve/Deny from Dynamic Island (default `false`; High risk always forced to terminal).
     #[serde(default)]
     pub remote_approval_enabled: bool,
+    /// Hours of inactivity before quiet/completed unpinned sessions auto-archive into History (`0` = disabled, default `12`).
+    #[serde(default = "default_active_session_ttl_hours")]
+    pub active_session_ttl_hours: u32,
+}
+
+fn default_active_session_ttl_hours() -> u32 {
+    DEFAULT_ACTIVE_SESSION_TTL_HOURS
 }
 
 pub fn default_quick_reply_presets() -> Vec<String> {
@@ -485,6 +493,9 @@ impl AppSettings {
             "off" => "off".to_string(),
             _ => default_motion_level(),
         };
+        if self.active_session_ttl_hours > 168 {
+            self.active_session_ttl_hours = 168;
+        }
         let mut clean_presets: Vec<String> = Vec::with_capacity(6);
         for item in &self.quick_reply_presets {
             let trimmed: String = item
@@ -629,6 +640,7 @@ impl Default for AppSettings {
             quick_reply_headless_cli: true,
             quick_reply_auto_paste: false,
             remote_approval_enabled: false,
+            active_session_ttl_hours: default_active_session_ttl_hours(),
         }
     }
 }
@@ -1364,15 +1376,27 @@ impl CoreShared {
     }
 
     fn run_watchdog_tick(&self, now_ms: i64) -> Result<ReconcileOutcome, StorageError> {
+        let active_ttl_hours = self
+            .store
+            .get_setting("app_settings")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .map(|mut s| {
+                s.sanitize_appearance();
+                s.active_session_ttl_hours
+            })
+            .unwrap_or(DEFAULT_ACTIVE_SESSION_TTL_HOURS);
         let outcome = {
             let Ok(adapters_guard) = self.adapters.read() else {
                 return Ok(ReconcileOutcome::default());
             };
-            reconcile_active_sessions(
+            reconcile_active_sessions_with_ttl(
                 &self.store,
                 &adapters_guard,
                 self.inspector.as_ref(),
                 now_ms,
+                active_ttl_hours,
             )?
         };
         if outcome.changed_count > 0 {
@@ -1461,6 +1485,17 @@ impl TrackaEngine {
 
         let _ = store.prune_expired_history(30, now_epoch_ms());
         reconcile_subagent_links_and_ghosts(&store);
+        let boot_ttl_hours = store
+            .get_setting("app_settings")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+            .map(|mut s| {
+                s.sanitize_appearance();
+                s.active_session_ttl_hours
+            })
+            .unwrap_or(DEFAULT_ACTIVE_SESSION_TTL_HOURS);
+        let _ = auto_archive_inactive_sessions(&store, boot_ttl_hours, now_epoch_ms());
         let data_dir = config.ingest.data_dir.clone();
         let ingest = IngestServer::start(config.ingest)?;
         let core = Arc::new(CoreShared {
@@ -1706,6 +1741,17 @@ impl TrackaEngine {
             .store
             .set_setting("app_settings", &raw)
             .map_err(|e| e.to_string())?;
+        if clean.active_session_ttl_hours > 0 {
+            if let Ok(n) = auto_archive_inactive_sessions(
+                &self.core.store,
+                clean.active_session_ttl_hours,
+                now_epoch_ms(),
+            ) {
+                if n > 0 {
+                    self.core.notify_listeners();
+                }
+            }
+        }
         Ok(())
     }
 

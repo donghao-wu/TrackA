@@ -945,7 +945,10 @@ export function PillView({
         return;
       }
       if (stageModeRef.current === "peek" || stageModeRef.current === "edge_expanded") {
-        collapseToResting(true);
+        void invoke("cmd_toggle_drawer")
+          .catch(() => {})
+          .finally(() => collapseToResting(true));
+        return;
       }
       void invoke("cmd_toggle_drawer");
     }
