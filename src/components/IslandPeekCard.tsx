@@ -1,15 +1,19 @@
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatElapsed,
+  formatTokenCompact,
   getSessionDisplayTitle,
   hasDistinctProjectBadge,
   isActionableSession,
   isRunningSession,
+  type QuotaRadarSnapshot,
   type SessionRecord,
   type SessionSummaryCounts,
 } from "../types";
 import { AgentLogo, JumpIcon } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
+import { formatRemainingDuration } from "./QuotaRadarCard";
 
 function sessionSortWeight(s: SessionRecord): number {
   if (s.status === "WAITING_APPROVAL" && s.risk_level === "high") return 6;
@@ -73,6 +77,20 @@ export function IslandPeekCard({
   nowMs,
   onClosePeek,
 }: IslandPeekCardProps) {
+  const [quotaRadar, setQuotaRadar] = useState<QuotaRadarSnapshot | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void invoke<QuotaRadarSnapshot>("cmd_get_quota_radar")
+      .then((snap) => {
+        if (alive && snap) setQuotaRadar(snap);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [counts.total_active]);
+
   const nonArchived = sessions.filter((s) => !s.flags.archived);
   const activeIds = new Set(nonArchived.map((s) => s.session_id));
   const activeSessions = nonArchived
@@ -216,12 +234,36 @@ export function IslandPeekCard({
 
       {/* Footer */}
       <div
-        className="mt-1.5 flex items-center justify-between border-t pt-1.5"
+        className="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5"
         style={{ borderColor: "var(--hairline)" }}
       >
-        <span className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
-          点击任意会话秒跳窗口
-        </span>
+        {quotaRadar?.overall.active ? (
+          <span
+            className="font-mono-tabular text-hud-2xs truncate"
+            style={{
+              color:
+                quotaRadar.overall.utilization_pct >= 85
+                  ? "var(--st-error)"
+                  : quotaRadar.overall.utilization_pct >= 65
+                    ? "var(--st-wait)"
+                    : "var(--ink-3)",
+            }}
+          >
+            {quotaRadar.window_hours}h 窗 {Math.round(quotaRadar.overall.utilization_pct)}% · 剩{" "}
+            {formatRemainingDuration(
+              quotaRadar.overall.reset_at_ms
+                ? Math.max(0, quotaRadar.overall.reset_at_ms - nowMs)
+                : quotaRadar.overall.remaining_ms,
+            )}
+            {quotaRadar.overall.burn_rate_tokens_per_min > 0
+              ? ` · ${formatTokenCompact(quotaRadar.overall.burn_rate_tokens_per_min)}/m`
+              : ""}
+          </span>
+        ) : (
+          <span className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
+            点击任意会话秒跳窗口
+          </span>
+        )}
         <button
           type="button"
           data-pill-no-drag

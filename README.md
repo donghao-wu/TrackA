@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.4.4-18181b?style=flat-square&labelColor=0e0f12" alt="Release v0.4.4"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="Release v0.5.0"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="Platforms: Windows, macOS, WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="Built with Tauri v2, Rust, and React 19">
-  <img src="https://img.shields.io/badge/tests-108%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="108 workspace tests passing">
+  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 workspace tests passing">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT License">
 </p>
 
@@ -44,20 +44,26 @@ TrackA acts as a **passive external working memory and attention router** with z
 - **Hover Peek & Fullscreen Stealth**: Hover the resting capsule to preview live sessions without opening the drawer; auto-hide the calm capsule during fullscreen apps/video while still revealing urgent approval or error alerts transiently.
 - **Lifecycle hygiene**: Tightly anchored resizable/fullscreen drawer (`8px` offset beside the resting pill) with configurable inactive-session auto-archive TTL (`2h / 6h / 12h / 24h / off`, default `12h`).
 
-### 2. 3-Second Context Recovery, Exact Jump & Quick Reply
-- **Deterministic local snapshots**: Extracts session title, goal, step progress, modified files, git branch, active blocker, wait duration, folded subagent trees, and inline personal quick-notes directly into SQLite (WAL) with zero LLM cost.
+### 2. Decision Queue, 3-Second Context Recovery, Exact Jump & Quick Reply
+- **Deterministic local snapshots & scrubbed transcript tail**: Extracts session title, goal, step progress, modified files, git branch, active blocker, recent scrubbed conversation turns (`64 KiB` seek-end reader), folded subagent trees, and inline personal quick-notes directly into SQLite (WAL) with zero LLM cost.
+- **Focused Decision Queue (`q`)**: Clears pending approvals, questions, and errors one-at-a-time with inline transcript context before returning to flow.
 - **Session-accurate jump**: Uses Win32 COM / UI Automation (Windows Terminal tab switching + Electron/IDE left sidebar session disambiguation with post-switch verification) and macOS Accessibility (`AXUIElement`) to return straight to the target session.
 - **Ping-Pong global hotkeys**: Press `Alt+Shift+J` to jump to the highest-priority blocker across all sessions; once cleared, press again to bounce directly back to your previous working window.
 - **Risk-gated remote approval & quick reply**:
   - Quote- and subshell-aware lexical risk classifier (`Low` / `Medium` / `High`) highlights destructive or remote-execution commands in crimson.
-  - Optional remote approval for Claude Code low/medium-risk `PermissionRequest` hooks—**high-risk commands are hard-blocked in the backend** and always require native terminal confirmation, with a 55-second fail-safe fallback.
+  - Optional remote approval for Claude Code `PermissionRequest` hooks with a 55-second fail-safe fallback; high-risk commands stay terminal-only by default, or can be explicitly unlocked with mandatory 2-step confirmation (double-click on desktop, native confirmation modal on Feishu).
   - Reply inline via headless `--resume` continuation for idle CLI sessions, or foreground-verified focus-and-paste (`Ctrl+V` / `Cmd+V`, never blind Enter), backed by customizable preset phrases.
 
-### 3. Local Token Telemetry, Cross-Session Synthesis & Live Git Diff
+### 3. 5-Hour Rolling Quota Radar, Token Telemetry & Live Git Diff
+- **5-hour rolling quota & burn-rate radar**: Automatically partitions local transcript turns into rolling 5-hour quota blocks, displays reset countdown, trailing 15-minute burn rate, projected cap-hit warning, and local 30-day p95 calibration with custom per-agent cap overrides (surfaced in both **Usage** and the **Hover Peek** footer).
 - **Exact cross-platform token ledger**: Normalized disjoint input, output, and cache-read token accounting across Claude Code, Antigravity, Codex CLI, and Gemini CLI (native + WSL2 with 30-day startup backfill) inside the dedicated **Usage** tab.
 - **Context bloat guard**: Flags sessions crossing `120K` / `160K` context tokens and generates compact handoff prompts for fresh sessions.
-- **On-demand live Git diff**: 5-second cached `git diff --numstat` + untracked file stats, 40-line secret-scrubbed inline unified diff preview, and allowlisted `cursor://`, `windsurf://`, `antigravity://`, and `vscode://` file deep-links (including WSL2 remote URIs).
-- **Cross-session workspace briefs**: Groups concurrent sessions by project, detects cross-session file collisions, and exports multi-session Markdown handoffs or Daily/Weekly engineering digests in one click.
+- **On-demand live Git diff & cross-session briefs**: 5-second cached `git diff --numstat` + untracked file stats, 40-line secret-scrubbed inline unified diff preview, allowlisted IDE file deep-links, cross-session file collision detection, and one-click Markdown handoffs or Daily/Weekly digests.
+
+### 4. Mobile Two-Way Bridge (Feishu/Lark WebSocket + Personal WeChat / Webhook Push)
+- **Zero-public-IP Feishu / Lark long connection**: Uses the official outbound `wss://` (`pbbp2`) protocol—zero tunnels, zero public servers, factory-off by default.
+- **6-digit `/bind` owner authentication**: Strictly verifies the bound Feishu `open_id` before accepting interactive card approvals (with native confirmation modal for high-risk commands), quoted-card replies, or slash commands (`/status`, `/tail #N`, `/approve #N`, `/deny #N`, `/reply #N <text>`).
+- **Personal WeChat & custom HTTPS push**: Optional 1-way mobile alerts via **WxPusher**, **ServerChan Turbo**, or SSRF-pinned custom HTTPS webhooks, paired with selectable push policies (`Always`, manual opt-in `AFK Only` via OS idle detection, or `Manual Query Only`). All tokens live strictly in the OS Credential Vault.
 
 ---
 
@@ -113,7 +119,7 @@ After launching TrackA, open **Integrations & Settings** (`Ctrl+4` / `⌘+4`) an
 # 1. Install frontend dependencies
 npm install
 
-# 2. Build the zero-Tokio hook relay & verify all 108 workspace tests
+# 2. Build the zero-Tokio hook relay & verify all 128 workspace tests
 cargo build --release -p tracka-hook
 cargo test --workspace
 

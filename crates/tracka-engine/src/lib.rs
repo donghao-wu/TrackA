@@ -8,11 +8,13 @@ pub mod git_diff;
 pub mod handoff;
 pub mod ingest;
 pub mod llm;
+pub mod mobile;
 pub mod quick_reply;
 pub mod session_title;
 pub mod storage;
 pub mod synthesis;
 pub mod telemetry;
+pub mod transcript_tail;
 pub mod watchdog;
 
 pub use digest::build_daily_digest;
@@ -36,6 +38,7 @@ pub use llm::{
 };
 pub use handoff::{export_multi_session_handoff_markdown, export_session_handoff_markdown};
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
+pub use mobile::{evaluate_push_policy, MobileBridgeManager};
 pub use quick_reply::{
     build_enriched_focus_target, extract_raw_cli_session_id, validate_cli_resume_session_id,
     QuickReplyManager, QuickReplyStatusCallback,
@@ -46,6 +49,7 @@ pub use synthesis::{
     normalize_workspace_key, synthesize_sessions,
 };
 pub use telemetry::{ModelPricePerMillion, PricingCatalog};
+pub use transcript_tail::{extract_latest_decision_snippet, extract_session_transcript_tail};
 pub use tracka_adapters::{AgentAdapter, DetectReport};
 pub use tracka_platform::PlatformBridge;
 pub use watchdog::{

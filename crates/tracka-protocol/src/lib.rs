@@ -707,6 +707,124 @@ pub struct PendingApprovalView {
     pub expires_at_ms: i64,
 }
 
+/// Single secret-scrubbed recent conversation turn extracted for 3-second context recovery (v0.5 M1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptTurn {
+    /// `"user" | "assistant" | "tool" | "error"`
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
+}
+
+/// Recent conversation tail snapshot for desktop Decision Queue and mobile cards (v0.5 M1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptTailSnapshot {
+    pub session_id: String,
+    pub turns: Vec<TranscriptTurn>,
+    pub truncated: bool,
+    /// `"transcript_jsonl" | "transcript_json" | "session_context"`
+    pub source: String,
+    pub captured_at_ms: i64,
+}
+
+/// Local 5-hour rolling quota block & real-time burn-rate telemetry for one agent or overall (v0.5 M2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentQuotaWindow {
+    pub agent: AgentKind,
+    pub active: bool,
+    pub window_hours: u32,
+    #[serde(default)]
+    pub block_start_ms: Option<i64>,
+    #[serde(default)]
+    pub reset_at_ms: Option<i64>,
+    pub remaining_ms: u64,
+    /// Total tokens (uncached input + cache write + cache read + output) in the active block.
+    pub block_tokens: u64,
+    /// Non-cache tokens (uncached input + output) in the active block.
+    pub block_non_cache_tokens: u64,
+    pub block_turn_count: u64,
+    /// Total token burn rate over the trailing 15-minute window.
+    pub burn_rate_tokens_per_min: f64,
+    /// Non-cache token burn rate over the trailing 15-minute window.
+    pub burn_rate_non_cache_per_min: f64,
+    /// Reference block cap used to compute `utilization_pct`.
+    pub reference_cap_tokens: u64,
+    /// `"custom" | "local_p95" | "default_baseline"`
+    pub cap_source: String,
+    pub utilization_pct: f64,
+    /// Estimated epoch ms when current burn rate would hit `reference_cap_tokens` before reset.
+    #[serde(default)]
+    pub projected_hit_ms: Option<i64>,
+    /// Rolling trailing 7-day total tokens.
+    pub weekly_tokens: u64,
+    /// Historical 30-day p95 / peak single-block token count observed locally.
+    pub historical_p95_block_tokens: u64,
+}
+
+/// Full local rolling quota & burn-rate snapshot returned to HUD and mobile `/status` (v0.5 M2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaRadarSnapshot {
+    pub generated_at_ms: i64,
+    pub window_hours: u32,
+    pub overall: AgentQuotaWindow,
+    pub by_agent: Vec<AgentQuotaWindow>,
+}
+
+/// Write-only credential vault status for Mobile Bridge secrets (v0.5 M3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MobileSecretStatus {
+    pub feishu_configured: bool,
+    #[serde(default)]
+    pub feishu_masked_hint: Option<String>,
+    pub webhook_configured: bool,
+    #[serde(default)]
+    pub webhook_masked_hint: Option<String>,
+    pub backend: String,
+}
+
+/// Short-lived 6-digit pairing code generated on desktop to authorize a mobile user ID (v0.5 M3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobilePairingCode {
+    pub code: String,
+    pub expires_at_ms: i64,
+}
+
+/// Live runtime telemetry for the Mobile Bridge (Feishu WebSocket + Personal WeChat/Webhook Push) (v0.5 M3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MobileBridgeStatus {
+    pub enabled: bool,
+    /// `"always" | "afk_only" | "manual_only"`
+    pub push_policy: String,
+    /// `"disabled" | "disconnected" | "connecting" | "connected" | "reconnecting" | "error"`
+    pub feishu_state: String,
+    #[serde(default)]
+    pub feishu_bound_user: Option<String>,
+    #[serde(default)]
+    pub feishu_last_error: Option<String>,
+    #[serde(default)]
+    pub feishu_connected_at_ms: Option<i64>,
+    /// `"off" | "wxpusher" | "serverchan" | "custom_webhook"`
+    pub webhook_kind: String,
+    pub webhook_configured: bool,
+    #[serde(default)]
+    pub last_push_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_push_summary: Option<String>,
+    pub user_idle_secs: u64,
+    #[serde(default)]
+    pub active_pairing_code: Option<MobilePairingCode>,
+}
+
+/// Result of a manual mobile connectivity test push (v0.5 M3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobileTestResult {
+    pub ok: bool,
+    pub channel: String,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
 /// Local daemon discovery metadata persisted at `~/.tracka/runtime.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeDiscovery {

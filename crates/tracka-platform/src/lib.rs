@@ -23,6 +23,7 @@ pub use matching::{
 };
 pub use vault::{
     create_credential_vault, mask_api_key, CredentialVault, MemoryVault, LLM_API_KEY_SLOT,
+    MOBILE_FEISHU_SECRET_SLOT, MOBILE_WEBHOOK_SECRET_SLOT,
 };
 
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,11 @@ pub trait PlatformBridge: Send + Sync {
         let monitors = self.monitor_work_rects();
         let notch = self.primary_hardware_notch();
         compute_notch_island_rect_with_notch(&monitors, w, h, notch)
+    }
+
+    /// Returns seconds elapsed since the last OS keyboard/mouse input (for opt-in AFK mobile push).
+    fn user_idle_secs(&self) -> Option<u64> {
+        None
     }
 }
 

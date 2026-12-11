@@ -38,27 +38,55 @@ export function QuickReplyAndApprovalSection({
 
       <div className="flex items-center justify-between gap-2">
         <HudTooltip
-          content="仅对 Claude Code 的低/中危 PermissionRequest 生效；高危命令在后端硬拦截，永远强制跳回原终端人工确认；55 秒未操作自动回退原终端提示框"
+          content="开启后，Claude Code 的 PermissionRequest 可在灵动岛、决策队列或飞书卡片直接确认；55 秒未操作自动回退原终端"
           placement="top"
         >
           <div className="min-w-0">
             <span className="text-hud-sm block" style={{ color: "var(--ink)" }}>
-              灵动岛远程审批（Claude Code 低/中危）
+              灵动岛 / 移动端远程审批（Claude Code）
             </span>
             <span
               className="text-hud-2xs block"
               style={{ color: "var(--ink-3)" }}
             >
-              高危命令强制跳转终端确认 · 55s 超时自动回退
+              55s 超时自动回退原终端 · 默认仅放行低/中危
             </span>
           </div>
         </HudTooltip>
         <ToggleSwitch
           checked={Boolean(settings.remote_approval_enabled)}
           onChange={(v) => void updateSetting({ remote_approval_enabled: v })}
-          label="灵动岛远程审批"
+          label="灵动岛与移动端远程审批"
         />
       </div>
+
+      {settings.remote_approval_enabled && (
+        <div className="flex items-center justify-between gap-2 pl-2.5" style={{ borderLeft: "2px solid var(--st-error-border)" }}>
+          <HudTooltip
+            content="允许在桌面二次确认或飞书弹窗二次确认后远程放行高危命令；关闭时高危命令强制跳回原终端"
+            placement="top"
+          >
+            <div className="min-w-0">
+              <span className="text-hud-xs block" style={{ color: "var(--ink)" }}>
+                允许远程确认高危命令（二次弹窗防误触）
+              </span>
+              <span
+                className="text-hud-2xs block"
+                style={{ color: "var(--st-error)" }}
+              >
+                桌面需双击确认 · 飞书需原生弹窗确认
+              </span>
+            </div>
+          </HudTooltip>
+          <ToggleSwitch
+            checked={Boolean(settings.remote_approval_allow_high_risk)}
+            onChange={(v) =>
+              void updateSetting({ remote_approval_allow_high_risk: v })
+            }
+            label="允许远程确认高危命令"
+          />
+        </div>
+      )}
 
       <div className="flex items-center justify-between gap-2">
         <HudTooltip

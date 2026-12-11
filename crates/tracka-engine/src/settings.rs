@@ -2,6 +2,7 @@ use crate::avatar::sanitize_avatar_filename;
 use crate::llm::{is_forbidden_cloud_ip, parse_http_url};
 use crate::watchdog::DEFAULT_ACTIVE_SESSION_TTL_HOURS;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub const DEFAULT_HOTKEY_TOGGLE_DRAWER: &str = "Alt+Shift+A";
 pub const DEFAULT_HOTKEY_INSTANT_JUMP: &str = "Alt+Shift+J";
@@ -119,12 +120,77 @@ pub struct AppSettings {
     /// When true (default `false`), Focus & Stage quick reply sends Ctrl+V / Cmd+V after verifying foreground target.
     #[serde(default)]
     pub quick_reply_auto_paste: bool,
-    /// Opt-in Claude Code `PermissionRequest` remote Approve/Deny from Dynamic Island (default `false`; High risk always forced to terminal).
+    /// Opt-in Claude Code `PermissionRequest` remote Approve/Deny from Dynamic Island (default `false`).
     #[serde(default)]
     pub remote_approval_enabled: bool,
+    /// Opt-in allow confirming High-risk commands remotely via explicit 2-step confirmation (default `false`).
+    #[serde(default)]
+    pub remote_approval_allow_high_risk: bool,
     /// Hours of inactivity before quiet/completed unpinned sessions auto-archive into History (`0` = disabled, default `12`).
     #[serde(default = "default_active_session_ttl_hours")]
     pub active_session_ttl_hours: u32,
+    /// Local rolling quota block window in hours (default `5`, matching Anthropic/Codex rolling blocks).
+    #[serde(default = "default_quota_window_hours")]
+    pub quota_window_hours: u32,
+    /// Optional per-agent reference block token cap override (key: agent string or `"overall"`).
+    #[serde(default)]
+    pub quota_block_caps: HashMap<String, u64>,
+    /// Master switch for Mobile Bridge (default `false` -> zero outbound traffic).
+    #[serde(default)]
+    pub mobile_bridge_enabled: bool,
+    /// Mobile push timing policy: `"always"` (default when enabled) | `"afk_only"` (manual opt-in) | `"manual_only"`.
+    #[serde(default = "default_mobile_push_policy")]
+    pub mobile_push_policy: String,
+    /// Idle minutes threshold when `mobile_push_policy == "afk_only"` (`1..=60`, default `2`).
+    #[serde(default = "default_mobile_afk_idle_mins")]
+    pub mobile_afk_idle_mins: u32,
+    /// Whether completed transitions are also pushed to mobile (default `true`).
+    #[serde(default = "default_true")]
+    pub mobile_notify_completed: bool,
+    /// Enable Feishu/Lark official WebSocket long-connection bot (AppSecret stored strictly in OS Credential Vault).
+    #[serde(default)]
+    pub mobile_feishu_enabled: bool,
+    /// Feishu region endpoint: `"feishu"` (`open.feishu.cn`) | `"lark"` (`open.larksuite.com`).
+    #[serde(default = "default_mobile_feishu_domain")]
+    pub mobile_feishu_domain: String,
+    /// Feishu App ID (non-secret identifier; AppSecret lives in OS Credential Vault).
+    #[serde(default)]
+    pub mobile_feishu_app_id: String,
+    /// Paired owner Feishu `open_id` bound via desktop 6-digit pairing code.
+    #[serde(default)]
+    pub mobile_feishu_bound_open_id: Option<String>,
+    /// Paired Feishu direct `chat_id` for proactive alert cards.
+    #[serde(default)]
+    pub mobile_feishu_bound_chat_id: Option<String>,
+    /// Optional lightweight personal WeChat / webhook push channel: `"off"` | `"wxpusher"` | `"serverchan"` | `"custom_webhook"`.
+    #[serde(default = "default_mobile_webhook_kind")]
+    pub mobile_webhook_kind: String,
+    /// WxPusher recipient UID (e.g. `UID_...`; AppToken lives in OS Credential Vault).
+    #[serde(default)]
+    pub mobile_wxpusher_uid: String,
+    /// Custom HTTPS webhook URL when `mobile_webhook_kind == "custom_webhook"` (SSRF-hardened).
+    #[serde(default)]
+    pub mobile_custom_webhook_url: String,
+}
+
+fn default_quota_window_hours() -> u32 {
+    5
+}
+
+fn default_mobile_push_policy() -> String {
+    "always".to_string()
+}
+
+fn default_mobile_afk_idle_mins() -> u32 {
+    2
+}
+
+fn default_mobile_feishu_domain() -> String {
+    "feishu".to_string()
+}
+
+fn default_mobile_webhook_kind() -> String {
+    "off".to_string()
 }
 
 fn default_active_session_ttl_hours() -> u32 {
@@ -445,6 +511,65 @@ impl AppSettings {
         if self.active_session_ttl_hours > 168 {
             self.active_session_ttl_hours = 168;
         }
+        self.quota_window_hours = if self.quota_window_hours == 0 {
+            default_quota_window_hours()
+        } else {
+            self.quota_window_hours.clamp(1, 24)
+        };
+        self.quota_block_caps.retain(|k, v| {
+            let trimmed = k.trim();
+            !trimmed.is_empty() && trimmed.len() <= 32 && *v > 0 && *v <= 10_000_000_000
+        });
+        self.mobile_push_policy = match self.mobile_push_policy.trim().to_ascii_lowercase().as_str() {
+            "afk_only" => "afk_only".to_string(),
+            "manual_only" => "manual_only".to_string(),
+            _ => default_mobile_push_policy(),
+        };
+        self.mobile_afk_idle_mins = if self.mobile_afk_idle_mins == 0 {
+            default_mobile_afk_idle_mins()
+        } else {
+            self.mobile_afk_idle_mins.clamp(1, 60)
+        };
+        self.mobile_feishu_domain = match self
+            .mobile_feishu_domain
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "lark" => "lark".to_string(),
+            _ => default_mobile_feishu_domain(),
+        };
+        self.mobile_feishu_app_id = self.mobile_feishu_app_id.trim().chars().take(128).collect();
+        self.mobile_feishu_bound_open_id = self
+            .mobile_feishu_bound_open_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_string);
+        self.mobile_feishu_bound_chat_id = self
+            .mobile_feishu_bound_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_string);
+        self.mobile_webhook_kind = match self
+            .mobile_webhook_kind
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "wxpusher" => "wxpusher".to_string(),
+            "serverchan" => "serverchan".to_string(),
+            "custom_webhook" => "custom_webhook".to_string(),
+            _ => default_mobile_webhook_kind(),
+        };
+        self.mobile_wxpusher_uid = self.mobile_wxpusher_uid.trim().chars().take(128).collect();
+        self.mobile_custom_webhook_url = self
+            .mobile_custom_webhook_url
+            .trim()
+            .chars()
+            .take(1024)
+            .collect();
         let mut clean_presets: Vec<String> = Vec::with_capacity(6);
         for item in &self.quick_reply_presets {
             let trimmed: String = item
@@ -503,6 +628,46 @@ impl AppSettings {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Validates optional mobile bridge policy, webhook kind, and custom webhook URL against SSRF / plaintext leaks.
+    pub fn validate_mobile_settings(&self) -> Result<(), String> {
+        let policy = self.mobile_push_policy.trim().to_ascii_lowercase();
+        if !matches!(policy.as_str(), "always" | "afk_only" | "manual_only") {
+            return Err(format!("无效的移动端推送策略: {}", self.mobile_push_policy));
+        }
+        let kind = self.mobile_webhook_kind.trim().to_ascii_lowercase();
+        if !matches!(
+            kind.as_str(),
+            "off" | "wxpusher" | "serverchan" | "custom_webhook"
+        ) {
+            return Err(format!("无效的移动端推送通道: {}", self.mobile_webhook_kind));
+        }
+        if kind != "custom_webhook" {
+            return Ok(());
+        }
+        let raw = self.mobile_custom_webhook_url.trim();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let parsed = parse_http_url(raw)?;
+        if parsed.scheme != "https" {
+            return Err("自定义推送 Webhook 强制要求 https:// 地址".to_string());
+        }
+        let host_lower = parsed.host.to_ascii_lowercase();
+        if host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower.ends_with(".local")
+            || host_lower.ends_with(".internal")
+        {
+            return Err("自定义推送 Webhook 禁止填写本地或内网域名".to_string());
+        }
+        if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>() {
+            if is_forbidden_cloud_ip(ip) {
+                return Err("自定义推送 Webhook 禁止填写私有、回环或云元数据 IP".to_string());
+            }
+        }
+        Ok(())
     }
 
     /// Strict hotkey validation & canonicalization used on `update_settings` (returns human-readable error on invalid/duplicate bindings).
@@ -589,7 +754,22 @@ impl Default for AppSettings {
             quick_reply_headless_cli: true,
             quick_reply_auto_paste: false,
             remote_approval_enabled: false,
+            remote_approval_allow_high_risk: false,
             active_session_ttl_hours: default_active_session_ttl_hours(),
+            quota_window_hours: default_quota_window_hours(),
+            quota_block_caps: HashMap::new(),
+            mobile_bridge_enabled: false,
+            mobile_push_policy: default_mobile_push_policy(),
+            mobile_afk_idle_mins: default_mobile_afk_idle_mins(),
+            mobile_notify_completed: true,
+            mobile_feishu_enabled: false,
+            mobile_feishu_domain: default_mobile_feishu_domain(),
+            mobile_feishu_app_id: String::new(),
+            mobile_feishu_bound_open_id: None,
+            mobile_feishu_bound_chat_id: None,
+            mobile_webhook_kind: default_mobile_webhook_kind(),
+            mobile_wxpusher_uid: String::new(),
+            mobile_custom_webhook_url: String::new(),
         }
     }
 }

@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 use tauri::RunEvent;
 use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
-use tracka_engine::{EngineConfig, PingPongJumpTracker, StatusTransitionEvent, TrackaEngine};
+use tracka_engine::{
+    EngineConfig, MobileBridgeManager, PingPongJumpTracker, StatusTransitionEvent, TrackaEngine,
+};
 use tracka_platform::{create_platform_bridge, foreground_matches_session_ex, ForegroundInfo};
 use tracka_protocol::{clear_wake_slot_in, EnvContext, PendingApprovalView, StaleNagEvent};
 
@@ -160,11 +162,14 @@ pub fn run() {
             }
 
             let temp_island_reveal = Arc::new(AtomicBool::new(false));
+            let mobile_bridge =
+                MobileBridgeManager::start(Arc::clone(&engine), Arc::clone(&platform));
             // Register AppState BEFORE showing windows, attaching watchers, or draining spooled events
             // so `app.try_state::<AppState>()` is immediately available everywhere during startup.
             app.manage(AppState {
                 engine: Arc::clone(&engine),
                 platform: Arc::clone(&platform),
+                mobile_bridge: Arc::clone(&mobile_bridge),
                 drawer_pinned: Arc::clone(&drawer_pinned),
                 drawer_fullscreen: Arc::clone(&drawer_fullscreen),
                 drawer_restore_bounds: Arc::clone(&drawer_restore_bounds),
@@ -477,31 +482,39 @@ pub fn run() {
                 refresh_tray_appearance(&handle, &engine);
             }
 
-            // Focus-Aware Native Toast Router on status transitions
+            // Focus-Aware Native Toast Router + Mobile Bridge on status transitions
             let toast_handle = handle.clone();
             let toast_engine = Arc::downgrade(&engine);
             let toast_platform = Arc::clone(&platform);
+            let mob_transition = Arc::clone(&mobile_bridge);
             engine.on_status_transition(Arc::new(move |tr: &StatusTransitionEvent| {
                 if let Some(eng) = toast_engine.upgrade() {
                     dispatch_status_toast(&toast_handle, &eng, toast_platform.as_ref(), tr);
                 }
+                mob_transition.notify_status_transition(tr);
             }));
 
-            // Stale Nag Toast Router
+            // Stale Nag Toast Router + Mobile Bridge
             let nag_handle = handle.clone();
             let nag_engine = Arc::downgrade(&engine);
             let nag_platform = Arc::clone(&platform);
+            let mob_nag = Arc::clone(&mobile_bridge);
             engine.on_stale_nag(Arc::new(move |nag: &StaleNagEvent| {
                 let _ = nag_handle.emit("sessions:stale_nag", nag);
                 if let Some(eng) = nag_engine.upgrade() {
                     dispatch_nag_toast(&nag_handle, &eng, nag_platform.as_ref(), nag);
                 }
+                mob_nag.notify_stale_nag(nag);
             }));
 
-            // Remote Approval Gate updates -> broadcast live pending approvals to Pill & Drawer
+            // Remote Approval Gate updates -> broadcast live pending approvals to Pill, Drawer & Mobile Bridge
             let appr_handle = handle.clone();
+            let mob_appr = Arc::clone(&mobile_bridge);
             engine.on_approvals_changed(Arc::new(move |pending: &[PendingApprovalView]| {
                 let _ = appr_handle.emit("approvals:updated", pending);
+                for ap in pending {
+                    mob_appr.notify_pending_approval(ap);
+                }
             }));
 
             // Win32/macOS Foreground Hook:
@@ -674,6 +687,15 @@ pub fn run() {
             commands::cmd_cancel_quick_reply,
             commands::cmd_list_pending_approvals,
             commands::cmd_resolve_pending_approval,
+            commands::cmd_get_session_transcript_tail,
+            commands::cmd_get_quota_radar,
+            commands::cmd_get_mobile_status,
+            commands::cmd_get_mobile_secret_status,
+            commands::cmd_set_mobile_secret,
+            commands::cmd_clear_mobile_secret,
+            commands::cmd_generate_mobile_pairing_code,
+            commands::cmd_unbind_mobile_feishu,
+            commands::cmd_test_mobile_push,
             commands::cmd_get_settings,
             commands::cmd_update_settings,
             commands::cmd_get_autostart,

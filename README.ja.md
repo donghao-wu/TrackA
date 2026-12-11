@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.4.4-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.4.4"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.5.0"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="対応プラットフォーム：Windows、macOS、WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="技術スタック：Tauri v2、Rust、React 19">
-  <img src="https://img.shields.io/badge/tests-108%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="108 テスト通過">
+  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 テスト通過">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT ライセンス">
 </p>
 
@@ -44,20 +44,25 @@ TrackA は **非侵襲な外部ワーキングメモリと注意ルーター** �
 - **ホバー速覧とフルスクリーンステルス**: 待機カプセルにカーソルを重ねるだけで稼働セッションを即座にプレビュー。フルスクリーン作業中は静かに隠れ、承認待ちやエラー時のみ一時的に浮上して自動収納します。
 - **整理されたライフサイクル**: 待機カプセル直近（`8px` 間隔）に吸い付くリサイズ／全画面対応ドロワーと、非アクティブセッションの自動アーカイブ TTL（`2h / 6h / 12h / 24h / オフ`、既定 `12h`）を備えます。
 
-### 2. 3 秒コンテキスト復帰・精密タブジャンプ・クイック返信
-- **100% ローカルの決定的スナップショット**: 外部 LLM 費用ゼロで、セッション名・目標・ステップ進捗・変更ファイル・Git ブランチ・現在のブロッカー・待機時間・折りたたみサブエージェントツリー・個人メモをローカル SQLite（WAL）に集約。
+### 2. デシジョンキュー・3 秒コンテキスト復帰・精密タブジャンプ
+- **100% ローカルの決定的スナップショット＆直近会話テール**: 外部 LLM 費用ゼロで、セッション名・目標・ステップ進捗・変更ファイル・Git ブランチ・秘匿情報除去済みの直近会話（`64 KiB` 末尾シーク読込）・折りたたみサブエージェントツリー・個人メモを SQLite（WAL）に集約。
+- **フォーカス・デシジョンキュー（`q` キー）**: 承認待ち・質問待ち・エラーを 1 件ずつ順番にさばける専用キューを提供。
 - **対象セッションへの精密復帰**: Windows では Win32 COM / UI Automation（Windows Terminal タブ切替および Electron/IDE 左サイドバーのセッション識別＋切替後タイトル検証）、macOS では Accessibility（`AXUIElement`）を用いて該当セッションへ直行します。
 - **往復ホットキー（Ping-Pong ジャンプ）**: `Alt+Shift+J` で最優先のブロッカーへ即ジャンプ。対応完了後にもう一度押すと、元の作業ウィンドウへ自動で戻ります。
 - **リスク判定つきリモート承認＆クイック返信**:
   - クォートやサブシェルを解釈する語彙リスク分類器（`低 / 中 / 高`）で破壊的コマンドを赤色で強調。
-  - 任意有効化で Claude Code の低・中リスク `PermissionRequest` をアイランド上から承認可能。**高リスクコマンドはバックエンドで強制ブロック**され、必ず元端末での目視確認へ誘導（55 秒タイムアウトで安全フォールバック）。
+  - 任意有効化で Claude Code の `PermissionRequest` をリモート承認可能（55 秒タイムアウトで安全フォールバック）。既定は低・中リスクのみ許可し、設定で高リスクのリモート確認を有効化した場合も二段階確認（デスクトップ二回クリック／Feishu ネイティブ確認モーダル）を強制します。
   - 待機中の CLI セッションは裏側で `--resume` 継続、稼働中ウィンドウは前面ウィンドウ再検証後に安全ペースト（`Ctrl+V` / `Cmd+V`、自動 Enter なし）を実行。定型フレーズは最大 6 件編集可能です。
 
-### 3. ローカル Token 台帳・クロスセッション統合・即時 Git Diff
-- **複数 Agent 横断の精密 Token 集計**: Claude Code、Antigravity、Codex CLI、Gemini CLI の入力・出力・キャッシュ読込トークンを重複なく正規化集計（Native / WSL2 30 日分バックフィル対応）し、専用 **Usage** タブで可視化。
-- **コンテキスト膨張アラート**: `120K / 160K` トークン到達時に警告を出し、新セッションへ引き継ぐ圧縮ハンドオフ Prompt をワンクリック生成。
-- **オンデマンド Git Diff ＆ IDE ディープリンク**: 5 秒キャッシュの `git diff --numstat`・未追跡ファイル集計、秘匿情報を除去した 40 行インライン Diff プレビュー、許可リスト制の `cursor://` / `windsurf://` / `antigravity://` / `vscode://` ファイル直開き（WSL2 リモート URI 対応）。
-- **プロジェクト別ブリーフ＆日報出力**: 同一ワークスペースの並列セッションを束ね、ファイル編集衝突を検知。複数セッションの引き継ぎ Markdown や日次・週次エンジニアリングダイジェストを即座に出力できます。
+### 3. 5 時間ローリング配額レーダー・Token 台帳・即時 Git Diff
+- **5 時間ローリング配額＆バーンレートレーダー**: ローカルログを 5 時間ブロック単位で自動集計し、リセット残り時間、直近 15 分バーンレート、上限到達予測、および 30 日 p95 校正・カスタム上限オーバーライドを **Usage** タブと **ホバー速覧** フッターに表示。
+- **複数 Agent 横断の精密 Token 集計**: Claude Code、Antigravity、Codex CLI、Gemini CLI の入力・出力・キャッシュ読込トークンを重複なく正規化集計（Native / WSL2 30 日分バックフィル対応）。
+- **コンテキスト膨張アラート＆即時 Git Diff**: `120K / 160K` 警告、5 秒キャッシュの `git diff --numstat`・40 行秘匿除去 Diff プレビュー、IDE ディープリンク、ファイル編集衝突検知、および日報・引き継ぎ Markdown 出力を搭載。
+
+### 4. モバイル双方向ブリッジ（Feishu / Lark WebSocket ＋ 個人 WeChat / Webhook 通知）
+- **公開 IP 不要の Feishu / Lark 公式長接続**: アウトバウンド専用 `wss://`（`pbbp2`）プロトコルを採用し、トンネルや公開サーバは一切不要。出荷時は完全オフ（外部通信ゼロ）。
+- **6 桁 `/bind` 本人認証**: デスクトップ発行の 6 桁コードで本人の `open_id` を紐付け、インタラクティブカード承認（高リスクはネイティブ確認ダイアログ付き）、カード引用返信、および `/status`・`/tail #N`・`/approve #N`・`/deny #N`・`/reply #N <内容>` コマンドを安全に処理。
+- **個人 WeChat ＆ カスタム HTTPS 通知**: **WxPusher**、**ServerChan Turbo**、および SSRF IP ピン留め対応のカスタム HTTPS Webhook に対応。通知ポリシーは `リアルタイム`・手動有効化の `離席時のみ (AFK)`・`手動照会のみ` から選択でき、すべての秘密鍵は OS 資格情報ストアに暗号化保存されます。
 
 ---
 
@@ -113,7 +118,7 @@ TrackA/
 # 1. フロントエンド依存関係をインストール
 npm install
 
-# 2. Zero-Tokio フック CLI をビルドし、全 108 テストを検証
+# 2. Zero-Tokio フック CLI をビルドし、全 128 テストを検証
 cargo build --release -p tracka-hook
 cargo test --workspace
 

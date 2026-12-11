@@ -1144,4 +1144,27 @@ impl PlatformBridge for Win32PlatformBridge {
             }
         }
     }
+
+    fn user_idle_secs(&self) -> Option<u64> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTickCount() -> u32;
+        }
+
+        unsafe {
+            let mut info = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if GetLastInputInfo(&mut info).as_bool() {
+                let now_ticks = GetTickCount();
+                let idle_ms = now_ticks.wrapping_sub(info.dwTime) as u64;
+                Some(idle_ms / 1000)
+            } else {
+                None
+            }
+        }
+    }
 }

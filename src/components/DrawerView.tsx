@@ -20,6 +20,7 @@ import {
 } from "../types";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { CrossSessionSynthesisPanel } from "./CrossSessionSynthesisPanel";
+import { DecisionQueueView } from "./DecisionQueueView";
 import {
   createNativeHoverController,
   type NativeHoverPayload,
@@ -165,6 +166,7 @@ export function DrawerView({
   const [activeSynthesis, setActiveSynthesis] = useState<CrossSessionSynthesis | null>(null);
   const [synthesisLoading, setSynthesisLoading] = useState(false);
   const [recentSyntheses, setRecentSyntheses] = useState<CrossSessionSynthesis[]>([]);
+  const [decisionQueueOpen, setDecisionQueueOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const sessionsRef = useRef<SessionRecord[]>(sessions);
@@ -526,6 +528,17 @@ export function DrawerView({
     return out;
   }, [filteredSessions, viewMode, collapsedGroups]);
 
+  const actionableSessions = useMemo(
+    () =>
+      sessions.filter(
+        (s) =>
+          !s.flags.archived &&
+          !s.parent_session_id &&
+          (isActionableSession(s) || approvalsBySession.has(s.session_id)),
+      ),
+    [sessions, approvalsBySession],
+  );
+
   const effectiveSelectedId = useMemo(() => {
     if (navigableSessions.length === 0) return null;
     if (
@@ -575,6 +588,11 @@ export function DrawerView({
       if (e.key === "Escape") {
         if (isInputFocused) {
           (e.target as HTMLElement).blur();
+          return;
+        }
+        if (decisionQueueOpen) {
+          e.preventDefault();
+          setDecisionQueueOpen(false);
           return;
         }
         if (activeSynthesis) {
@@ -673,6 +691,12 @@ export function DrawerView({
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
+        return;
+      }
+
+      if (e.key === "q" || e.key === "Q") {
+        e.preventDefault();
+        setDecisionQueueOpen((v) => !v);
         return;
       }
 
@@ -1247,9 +1271,51 @@ export function DrawerView({
               </div>
             )}
 
-            {/* Session List or Workspace Grouped View */}
+            {/* Compact Actionable Decision Queue Entry Banner (v0.5 M1) */}
+            {!decisionQueueOpen && actionableSessions.length >= 1 && (
+              <div
+                className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5"
+                style={{
+                  background: "var(--st-wait-soft)",
+                  borderBottom: "1px solid var(--st-wait-border)",
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="led-dot led-wait shrink-0" />
+                  <span
+                    className="text-hud-xs truncate font-medium"
+                    style={{ color: "var(--st-wait)" }}
+                  >
+                    {actionableSessions.length} 项会话等待决策（审批 / 回复 / 异常）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDecisionQueueOpen(true)}
+                  className="hud-btn text-hud-2xs h-6 shrink-0 cursor-pointer rounded px-2.5 font-medium"
+                  style={{
+                    background: "var(--shell-solid)",
+                    border: "1px solid var(--st-wait-border)",
+                    color: "var(--ink)",
+                  }}
+                >
+                  集中决策 (q)
+                </button>
+              </div>
+            )}
+
+            {/* Session List, Decision Queue or Workspace Grouped View */}
             <main className="hud-scroller min-h-0 flex-1">
-              {filteredSessions.length === 0 ? (
+              {decisionQueueOpen ? (
+                <DecisionQueueView
+                  sessions={actionableSessions}
+                  approvalsBySession={approvalsBySession}
+                  nowMs={nowMs}
+                  quickReplyPresets={settings.quick_reply_presets}
+                  onResolveApproval={handleResolveApproval}
+                  onClose={() => setDecisionQueueOpen(false)}
+                />
+              ) : filteredSessions.length === 0 ? (
                 <div
                   className="text-hud-sm flex h-full flex-col items-center justify-center px-6 text-center"
                   style={{ color: "var(--ink-2)" }}
@@ -1404,6 +1470,8 @@ export function DrawerView({
             <UsageAnalyticsView
               liveSignal={sessionsRev}
               llmEnabled={Boolean(settings.llm_mode && settings.llm_mode !== "off")}
+              settings={settings}
+              onSettingsChange={onSettingsChange}
               onReportLoaded={(rep) => setTodayUsage(rep.today_quick)}
               onSelectProjectHistory={(projName) => {
                 setHistoryExternalProject(projName);

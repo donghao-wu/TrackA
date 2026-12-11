@@ -195,7 +195,22 @@ export interface AppSettings {
   quick_reply_headless_cli: boolean;
   quick_reply_auto_paste: boolean;
   remote_approval_enabled: boolean;
+  remote_approval_allow_high_risk?: boolean;
   active_session_ttl_hours: number;
+  quota_window_hours?: number;
+  quota_block_caps?: Record<string, number>;
+  mobile_bridge_enabled?: boolean;
+  mobile_push_policy?: "always" | "afk_only" | "manual_only" | string;
+  mobile_afk_idle_mins?: number;
+  mobile_notify_completed?: boolean;
+  mobile_feishu_enabled?: boolean;
+  mobile_feishu_domain?: "feishu" | "lark" | string;
+  mobile_feishu_app_id?: string;
+  mobile_feishu_bound_open_id?: string | null;
+  mobile_feishu_bound_chat_id?: string | null;
+  mobile_webhook_kind?: "off" | "wxpusher" | "serverchan" | "custom_webhook" | string;
+  mobile_wxpusher_uid?: string;
+  mobile_custom_webhook_url?: string;
 }
 
 export interface UsageTotals {
@@ -420,6 +435,82 @@ export interface PendingApprovalView {
   risk_level: "low" | "medium" | "high";
   created_at_ms: number;
   expires_at_ms: number;
+}
+
+export interface TranscriptTurn {
+  role: "user" | "assistant" | "tool" | "error" | string;
+  text: string;
+  timestamp_ms?: number | null;
+}
+
+export interface TranscriptTailSnapshot {
+  session_id: string;
+  turns: TranscriptTurn[];
+  truncated: boolean;
+  source: string;
+  captured_at_ms: number;
+}
+
+export interface AgentQuotaWindow {
+  agent: string | { custom: string };
+  active: boolean;
+  window_hours: number;
+  block_start_ms?: number | null;
+  reset_at_ms?: number | null;
+  remaining_ms: number;
+  block_tokens: number;
+  block_non_cache_tokens: number;
+  block_turn_count: number;
+  burn_rate_tokens_per_min: number;
+  burn_rate_non_cache_per_min: number;
+  reference_cap_tokens: number;
+  cap_source: "custom" | "local_p95" | "default_baseline" | string;
+  utilization_pct: number;
+  projected_hit_ms?: number | null;
+  weekly_tokens: number;
+  historical_p95_block_tokens: number;
+}
+
+export interface QuotaRadarSnapshot {
+  generated_at_ms: number;
+  window_hours: number;
+  overall: AgentQuotaWindow;
+  by_agent: AgentQuotaWindow[];
+}
+
+export interface MobileSecretStatus {
+  feishu_configured: boolean;
+  feishu_masked_hint?: string | null;
+  webhook_configured: boolean;
+  webhook_masked_hint?: string | null;
+  backend: string;
+}
+
+export interface MobilePairingCode {
+  code: string;
+  expires_at_ms: number;
+}
+
+export interface MobileBridgeStatus {
+  enabled: boolean;
+  push_policy: string;
+  feishu_state: string;
+  feishu_bound_user?: string | null;
+  feishu_last_error?: string | null;
+  feishu_connected_at_ms?: number | null;
+  webhook_kind: string;
+  webhook_configured: boolean;
+  last_push_at_ms?: number | null;
+  last_push_summary?: string | null;
+  user_idle_secs: number;
+  active_pairing_code?: MobilePairingCode | null;
+}
+
+export interface MobileTestResult {
+  ok: boolean;
+  channel: string;
+  latency_ms: number;
+  message: string;
 }
 
 export function agentKey(agent: string | { custom: string }): string {

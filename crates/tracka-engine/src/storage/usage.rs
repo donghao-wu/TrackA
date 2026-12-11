@@ -3,8 +3,8 @@ use crate::telemetry::{format_local_mm_dd, local_day_start_epoch_ms, PricingCata
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use tracka_protocol::{
-    AgentKind, EnvContext, TokenTurnUsage, UsageAgentRow, UsageDailyBucket, UsageProjectRow,
-    UsageReportPayload, UsageTotals,
+    AgentKind, AgentQuotaWindow, EnvContext, QuotaRadarSnapshot, TokenTurnUsage, UsageAgentRow,
+    UsageDailyBucket, UsageProjectRow, UsageReportPayload, UsageTotals,
 };
 
 impl SessionStore {
@@ -627,4 +627,324 @@ impl SessionStore {
         })
     }
 
+    /// Computes local 5-hour rolling quota blocks, 15-minute real-time burn rate, reset countdown,
+    /// 7-day rolling totals, and 30-day p95 local baseline calibration directly from `usage_ledger` (v0.5 M2).
+    pub fn query_quota_radar(
+        &self,
+        now_ms: i64,
+        window_hours: u32,
+        custom_caps: &HashMap<String, u64>,
+    ) -> Result<QuotaRadarSnapshot, StorageError> {
+        let clamped_hours = window_hours.clamp(1, 24);
+        let window_ms = (clamped_hours as i64) * 3_600_000;
+        let since_30d = now_ms - 30 * 86_400_000;
+
+        let conn = self.conn.lock().map_err(|_| StorageError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_kind, recorded_at_ms,
+                    uncached_input_tokens, cache_write_tokens, cache_read_tokens, output_tokens
+             FROM usage_ledger
+             WHERE recorded_at_ms >= ?1 AND recorded_at_ms <= ?2
+             ORDER BY recorded_at_ms ASC, id ASC",
+        )?;
+        let mut rows = stmt.query(params![since_30d, now_ms + 60_000])?;
+
+        let mut all_points: Vec<QuotaTurnPoint> = Vec::new();
+        let mut per_agent: HashMap<String, (AgentKind, Vec<QuotaTurnPoint>)> = HashMap::new();
+
+        while let Some(r) = rows.next()? {
+            let agent_str: String = r.get(0)?;
+            let agent = AgentKind::from_cli_str(&agent_str);
+            let ts = r.get::<_, i64>(1)?;
+            let uncached_in = r.get::<_, i64>(2)?.max(0) as u64;
+            let cache_write = r.get::<_, i64>(3)?.max(0) as u64;
+            let cache_read = r.get::<_, i64>(4)?.max(0) as u64;
+            let output = r.get::<_, i64>(5)?.max(0) as u64;
+            let total = uncached_in
+                .saturating_add(cache_write)
+                .saturating_add(cache_read)
+                .saturating_add(output);
+            let non_cache = uncached_in.saturating_add(output);
+            let pt = QuotaTurnPoint {
+                recorded_at_ms: ts,
+                total_tokens: total,
+                non_cache_tokens: non_cache,
+            };
+            all_points.push(pt);
+            per_agent
+                .entry(agent.as_str().to_string())
+                .or_insert_with(|| (agent.clone(), Vec::new()))
+                .1
+                .push(pt);
+        }
+
+        let overall_cap = custom_caps.get("overall").copied().filter(|&v| v > 0);
+        let overall = compute_rolling_quota_window(
+            AgentKind::Custom("overall".to_string()),
+            &all_points,
+            now_ms,
+            clamped_hours,
+            window_ms,
+            overall_cap,
+        );
+
+        let mut by_agent: Vec<AgentQuotaWindow> = per_agent
+            .into_iter()
+            .map(|(key, (kind, pts))| {
+                let cap = custom_caps.get(&key).copied().filter(|&v| v > 0);
+                compute_rolling_quota_window(kind, &pts, now_ms, clamped_hours, window_ms, cap)
+            })
+            .collect();
+        by_agent.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.block_tokens.cmp(&a.block_tokens))
+                .then_with(|| b.weekly_tokens.cmp(&a.weekly_tokens))
+        });
+
+        Ok(QuotaRadarSnapshot {
+            generated_at_ms: now_ms,
+            window_hours: clamped_hours,
+            overall,
+            by_agent,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QuotaTurnPoint {
+    recorded_at_ms: i64,
+    total_tokens: u64,
+    non_cache_tokens: u64,
+}
+
+const DEFAULT_FALLBACK_BLOCK_CAP_TOKENS: u64 = 5_000_000;
+const BURN_RATE_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+fn compute_rolling_quota_window(
+    agent: AgentKind,
+    points: &[QuotaTurnPoint],
+    now_ms: i64,
+    window_hours: u32,
+    window_ms: i64,
+    custom_cap: Option<u64>,
+) -> AgentQuotaWindow {
+    let since_7d = now_ms - 7 * 86_400_000;
+    let since_15m = now_ms - BURN_RATE_WINDOW_MS;
+
+    // Partition sorted points into greedy rolling blocks of `window_ms` (matches Anthropic/Codex 5h block behavior)
+    struct BlockAcc {
+        start_ms: i64,
+        total_tokens: u64,
+        non_cache_tokens: u64,
+        turn_count: u64,
+    }
+    let mut blocks: Vec<BlockAcc> = Vec::new();
+    let mut weekly_tokens: u64 = 0;
+    let mut recent_15m_tokens: u64 = 0;
+    let mut recent_15m_non_cache: u64 = 0;
+    let mut first_15m_ts: Option<i64> = None;
+
+    for p in points {
+        if p.recorded_at_ms >= since_7d {
+            weekly_tokens = weekly_tokens.saturating_add(p.total_tokens);
+        }
+        if p.recorded_at_ms >= since_15m {
+            recent_15m_tokens = recent_15m_tokens.saturating_add(p.total_tokens);
+            recent_15m_non_cache = recent_15m_non_cache.saturating_add(p.non_cache_tokens);
+            if first_15m_ts.is_none() {
+                first_15m_ts = Some(p.recorded_at_ms);
+            }
+        }
+        if let Some(last) = blocks.last_mut() {
+            if p.recorded_at_ms < last.start_ms.saturating_add(window_ms) {
+                last.total_tokens = last.total_tokens.saturating_add(p.total_tokens);
+                last.non_cache_tokens = last.non_cache_tokens.saturating_add(p.non_cache_tokens);
+                last.turn_count = last.turn_count.saturating_add(1);
+                continue;
+            }
+        }
+        blocks.push(BlockAcc {
+            start_ms: p.recorded_at_ms,
+            total_tokens: p.total_tokens,
+            non_cache_tokens: p.non_cache_tokens,
+            turn_count: 1,
+        });
+    }
+
+    let mut block_totals: Vec<u64> = blocks
+        .iter()
+        .map(|b| b.total_tokens)
+        .filter(|&v| v > 0)
+        .collect();
+    block_totals.sort_unstable();
+    let historical_p95_block_tokens = if block_totals.is_empty() {
+        0
+    } else {
+        let idx = ((block_totals.len() as f64) * 0.95).ceil() as usize;
+        block_totals[idx.saturating_sub(1).min(block_totals.len() - 1)]
+    };
+
+    let active_block = blocks
+        .last()
+        .filter(|b| now_ms < b.start_ms.saturating_add(window_ms));
+
+    let (active, block_start_ms, reset_at_ms, remaining_ms, block_tokens, block_non_cache_tokens, block_turn_count) =
+        if let Some(b) = active_block {
+            let reset = b.start_ms.saturating_add(window_ms);
+            let rem = (reset - now_ms).max(0) as u64;
+            (
+                true,
+                Some(b.start_ms),
+                Some(reset),
+                rem,
+                b.total_tokens,
+                b.non_cache_tokens,
+                b.turn_count,
+            )
+        } else {
+            (false, None, None, 0, 0, 0, 0)
+        };
+
+    let (burn_rate_tokens_per_min, burn_rate_non_cache_per_min) = if active && recent_15m_tokens > 0 {
+        let span_ms = first_15m_ts
+            .map(|first| (now_ms - first).clamp(60_000, BURN_RATE_WINDOW_MS))
+            .unwrap_or(BURN_RATE_WINDOW_MS);
+        let mins = (span_ms as f64) / 60_000.0;
+        (
+            (recent_15m_tokens as f64) / mins,
+            (recent_15m_non_cache as f64) / mins,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    let (reference_cap_tokens, cap_source) = if let Some(cap) = custom_cap {
+        (cap, "custom".to_string())
+    } else if historical_p95_block_tokens > 0 {
+        (
+            historical_p95_block_tokens.max(block_tokens),
+            "local_p95".to_string(),
+        )
+    } else {
+        (
+            DEFAULT_FALLBACK_BLOCK_CAP_TOKENS,
+            "default_baseline".to_string(),
+        )
+    };
+
+    let utilization_pct = if reference_cap_tokens == 0 || !active {
+        0.0
+    } else {
+        ((block_tokens as f64) / (reference_cap_tokens as f64) * 100.0).clamp(0.0, 999.0)
+    };
+
+    let projected_hit_ms = if active
+        && burn_rate_tokens_per_min > 1.0
+        && block_tokens < reference_cap_tokens
+    {
+        let rem_tokens = (reference_cap_tokens - block_tokens) as f64;
+        let mins_left = rem_tokens / burn_rate_tokens_per_min;
+        let hit = now_ms + (mins_left * 60_000.0).round() as i64;
+        reset_at_ms.and_then(|reset| if hit < reset { Some(hit) } else { None })
+    } else {
+        None
+    };
+
+    AgentQuotaWindow {
+        agent,
+        active,
+        window_hours,
+        block_start_ms,
+        reset_at_ms,
+        remaining_ms,
+        block_tokens,
+        block_non_cache_tokens,
+        block_turn_count,
+        burn_rate_tokens_per_min,
+        burn_rate_non_cache_per_min,
+        reference_cap_tokens,
+        cap_source,
+        utilization_pct,
+        projected_hit_ms,
+        weekly_tokens,
+        historical_p95_block_tokens,
+    }
+}
+
+#[cfg(test)]
+mod quota_radar_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_5h_block_splits_boundaries_calculates_burn_rate_and_caps() {
+        let hour = 3_600_000i64;
+        let min = 60_000i64;
+        let now = 1_770_000_000_000i64;
+        let pts = vec![
+            // Historical block 1 (2 days ago): 400K total
+            QuotaTurnPoint {
+                recorded_at_ms: now - 48 * hour,
+                total_tokens: 400_000,
+                non_cache_tokens: 40_000,
+            },
+            // Historical block 2 (1 day ago): 600K total
+            QuotaTurnPoint {
+                recorded_at_ms: now - 24 * hour,
+                total_tokens: 600_000,
+                non_cache_tokens: 60_000,
+            },
+            // Current active block started 2h ago, with 100K 10m ago and 50K 2m ago -> 250K active
+            QuotaTurnPoint {
+                recorded_at_ms: now - 2 * hour,
+                total_tokens: 100_000,
+                non_cache_tokens: 10_000,
+            },
+            QuotaTurnPoint {
+                recorded_at_ms: now - 10 * min,
+                total_tokens: 100_000,
+                non_cache_tokens: 20_000,
+            },
+            QuotaTurnPoint {
+                recorded_at_ms: now - 2 * min,
+                total_tokens: 50_000,
+                non_cache_tokens: 10_000,
+            },
+        ];
+
+        // Auto local_p95 calibration -> p95 of [250K, 400K, 600K] is 600K
+        let auto = compute_rolling_quota_window(
+            AgentKind::ClaudeCode,
+            &pts,
+            now,
+            5,
+            5 * hour,
+            None,
+        );
+        assert!(auto.active);
+        assert_eq!(auto.block_tokens, 250_000);
+        assert_eq!(auto.block_non_cache_tokens, 40_000);
+        assert_eq!(auto.block_turn_count, 3);
+        assert_eq!(auto.remaining_ms, (3 * hour) as u64);
+        assert_eq!(auto.cap_source, "local_p95");
+        assert_eq!(auto.reference_cap_tokens, 600_000);
+        assert!((auto.utilization_pct - 41.66).abs() < 0.2);
+        // 150K in 10 min -> 15,000 tok/min -> 350K left / 15K = ~23.3m (< 3h remaining)
+        assert!((auto.burn_rate_tokens_per_min - 15_000.0).abs() < 10.0);
+        assert!(auto.projected_hit_ms.is_some());
+        assert_eq!(auto.weekly_tokens, 1_250_000);
+
+        // Custom cap override
+        let custom = compute_rolling_quota_window(
+            AgentKind::ClaudeCode,
+            &pts,
+            now,
+            5,
+            5 * hour,
+            Some(1_000_000),
+        );
+        assert_eq!(custom.cap_source, "custom");
+        assert_eq!(custom.reference_cap_tokens, 1_000_000);
+        assert!((custom.utilization_pct - 25.0).abs() < 0.1);
+    }
 }

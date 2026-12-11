@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use tauri::menu::MenuItem;
 use tauri_plugin_global_shortcut::Shortcut;
-use tracka_engine::{PingPongJumpTracker, TrackaEngine};
+use tracka_engine::{MobileBridgeManager, PingPongJumpTracker, TrackaEngine};
 use tracka_platform::{DockSide, ForegroundInfo, PlatformBridge};
 use tracka_protocol::{SessionRecord, SessionStatus, SessionSummaryCounts};
 
@@ -105,6 +105,7 @@ impl Default for PillIslandState {
 pub(crate) struct AppState {
     pub(crate) engine: Arc<TrackaEngine>,
     pub(crate) platform: Arc<dyn PlatformBridge>,
+    pub(crate) mobile_bridge: Arc<MobileBridgeManager>,
     pub(crate) drawer_pinned: Arc<AtomicBool>,
     pub(crate) drawer_fullscreen: Arc<AtomicBool>,
     pub(crate) drawer_restore_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,

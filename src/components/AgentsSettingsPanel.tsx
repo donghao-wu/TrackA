@@ -11,6 +11,7 @@ import { AppearanceSettingsSection } from "./settings/AppearanceSettingsSection"
 import { IslandStudioSection } from "./settings/IslandStudioSection";
 import { AlertsAndLifecycleSection } from "./settings/AlertsAndLifecycleSection";
 import { QuickReplyAndApprovalSection } from "./settings/QuickReplyAndApprovalSection";
+import { MobileBridgeSettingsSection } from "./settings/MobileBridgeSettingsSection";
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { LlmEngineSection } from "./settings/LlmEngineSection";
 import { AgentIntegrationsSection } from "./settings/AgentIntegrationsSection";
@@ -216,6 +217,12 @@ export function AgentsSettingsPanel({
         <QuickReplyAndApprovalSection
           settings={settings}
           updateSetting={updateSetting}
+        />
+        <MobileBridgeSettingsSection
+          settings={settings}
+          updateSetting={updateSetting}
+          onSettingsChange={onSettingsChange}
+          setNotice={setNotice}
         />
         <ShortcutsSection
           settings={settings}

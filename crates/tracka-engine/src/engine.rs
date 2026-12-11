@@ -54,14 +54,14 @@ use tracka_adapters::{
 };
 use tracka_platform::{
     create_credential_vault, mask_api_key, parse_valid_terminal_pane, CredentialVault,
-    PlatformBridge, LLM_API_KEY_SLOT,
+    PlatformBridge, LLM_API_KEY_SLOT, MOBILE_FEISHU_SECRET_SLOT, MOBILE_WEBHOOK_SECRET_SLOT,
 };
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
     ApprovalGateDecision, ApprovalGateResponse, CommandRiskLevel, CrossSessionSynthesis,
-    EnvContext, GitDiffSnapshot, LlmKeyStatus, LlmTestResult, MemoryAnchor, PendingApprovalView,
-    QuickReplyCapability, QuickReplyOutcome, RawHookEnvelope, SessionRecord, SessionStatus,
-    SessionSummaryCounts, StaleNagEvent, UsageReportPayload, WorkspaceBriefSnapshot,
+    EnvContext, GitDiffSnapshot, LlmKeyStatus, LlmTestResult, MemoryAnchor, MobileSecretStatus,
+    PendingApprovalView, QuickReplyCapability, QuickReplyOutcome, RawHookEnvelope, SessionRecord,
+    SessionStatus, SessionSummaryCounts, StaleNagEvent, UsageReportPayload, WorkspaceBriefSnapshot,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,8 +374,8 @@ impl CoreShared {
 
         let fallback_msg = j.get("message").and_then(|v| v.as_str());
         let risk = classify_approval_risk(Some(&tool_name), tool_input, fallback_msg);
-        // Hard security invariant: NEVER allow remote 1-click approval of High-risk commands!
-        if risk == CommandRiskLevel::High {
+        // Default security guard: block High-risk remote approval unless user explicitly enabled `remote_approval_allow_high_risk` (v0.5).
+        if risk == CommandRiskLevel::High && !settings.remote_approval_allow_high_risk {
             return fallback();
         }
 
@@ -1258,6 +1258,98 @@ impl TrackaEngine {
         Ok(self.get_llm_key_status())
     }
 
+    pub fn vault_arc(&self) -> Arc<dyn CredentialVault> {
+        Arc::clone(&self.core.vault)
+    }
+
+    fn resolve_mobile_secret_slot(slot_kind: &str) -> Result<&'static str, String> {
+        match slot_kind.trim().to_ascii_lowercase().as_str() {
+            "feishu" => Ok(MOBILE_FEISHU_SECRET_SLOT),
+            "webhook" => Ok(MOBILE_WEBHOOK_SECRET_SLOT),
+            other => Err(format!("不支持的移动端凭据槽位: {other}")),
+        }
+    }
+
+    pub fn get_mobile_secret_status(&self) -> MobileSecretStatus {
+        let backend = self.core.vault.backend_name().to_string();
+        let (feishu_configured, feishu_masked_hint) =
+            match self.core.vault.get_api_key(MOBILE_FEISHU_SECRET_SLOT) {
+                Ok(Some(secret)) if !secret.trim().is_empty() => {
+                    (true, Some(mask_api_key(&secret)))
+                }
+                _ => (false, None),
+            };
+        let (webhook_configured, webhook_masked_hint) =
+            match self.core.vault.get_api_key(MOBILE_WEBHOOK_SECRET_SLOT) {
+                Ok(Some(secret)) if !secret.trim().is_empty() => {
+                    (true, Some(mask_api_key(&secret)))
+                }
+                _ => (false, None),
+            };
+        MobileSecretStatus {
+            feishu_configured,
+            feishu_masked_hint,
+            webhook_configured,
+            webhook_masked_hint,
+            backend,
+        }
+    }
+
+    pub fn set_mobile_secret(
+        &self,
+        slot_kind: &str,
+        secret: &str,
+    ) -> Result<MobileSecretStatus, String> {
+        let slot = Self::resolve_mobile_secret_slot(slot_kind)?;
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return Err("密钥不能为空".to_string());
+        }
+        self.core
+            .vault
+            .set_api_key(slot, trimmed)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_mobile_secret_status())
+    }
+
+    pub fn clear_mobile_secret(&self, slot_kind: &str) -> Result<MobileSecretStatus, String> {
+        let slot = Self::resolve_mobile_secret_slot(slot_kind)?;
+        self.core
+            .vault
+            .delete_api_key(slot)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_mobile_secret_status())
+    }
+
+    pub fn bind_mobile_feishu_owner(
+        &self,
+        open_id: &str,
+        chat_id: &str,
+    ) -> Result<AppSettings, String> {
+        let oid = open_id.trim();
+        if oid.is_empty() || oid.len() > 128 {
+            return Err("无效的飞书用户 open_id".to_string());
+        }
+        let cid = chat_id.trim();
+        let mut settings = self.get_settings();
+        settings.mobile_feishu_bound_open_id = Some(oid.to_string());
+        settings.mobile_feishu_bound_chat_id = if cid.is_empty() {
+            None
+        } else {
+            Some(cid.to_string())
+        };
+        self.update_settings(&settings)?;
+        Ok(settings)
+    }
+
+    pub fn unbind_mobile_feishu_owner(&self) -> Result<AppSettings, String> {
+        let mut settings = self.get_settings();
+        settings.mobile_feishu_bound_open_id = None;
+        settings.mobile_feishu_bound_chat_id = None;
+        self.update_settings(&settings)?;
+        Ok(settings)
+    }
+
     pub fn test_llm_connection(&self) -> LlmTestResult {
         let settings = self.get_settings();
         test_llm_connection(&settings, self.core.vault.as_ref())
@@ -1439,6 +1531,31 @@ impl TrackaEngine {
 
     pub fn cancel_quick_reply(&self, session_id: &str) -> bool {
         self.core.quick_reply.cancel(session_id)
+    }
+
+    pub fn get_session_transcript_tail(
+        &self,
+        session_id: &str,
+        max_turns: usize,
+    ) -> Result<tracka_protocol::TranscriptTailSnapshot, String> {
+        let session = self
+            .get_session(session_id)
+            .ok_or_else(|| "未找到该会话".to_string())?;
+        Ok(crate::transcript_tail::extract_session_transcript_tail(
+            &session, max_turns,
+        ))
+    }
+
+    pub fn get_quota_radar(&self) -> Result<tracka_protocol::QuotaRadarSnapshot, String> {
+        let settings = self.get_settings();
+        self.core
+            .store
+            .query_quota_radar(
+                now_epoch_ms(),
+                settings.quota_window_hours,
+                &settings.quota_block_caps,
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn adapters_dir(&self) -> PathBuf {

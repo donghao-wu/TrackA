@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.4.4-18181b?style=flat-square&labelColor=0e0f12" alt="发布版本 v0.4.4"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="发布版本 v0.5.0"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="支持平台：Windows、macOS、WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="技术栈：Tauri v2、Rust、React 19">
-  <img src="https://img.shields.io/badge/tests-108%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="108 项工作区测试通过">
+  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 项工作区测试通过">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT 开源协议">
 </p>
 
@@ -44,20 +44,26 @@ TrackA 作为你的**被动式外部工作记忆与注意力路由器**，零抢
 - **悬停速览与全屏隐身**：鼠标轻触静息胶囊即可速览活跃会话，无需展开主抽屉；全屏运行应用或视频时自动隐藏静息胶囊，仅在出现待审批或异常时临时浮出提醒并自动收隐。
 - **清爽的生命周期管理**：完整看板紧贴静息胶囊弹出（`8px` 间距），支持自由缩放、宽屏预设与全屏切换；支持可配置的非活跃会话自动归档（`2h / 6h / 12h / 24h / 关闭`，默认 `12h`）。
 
-### 2. 3 秒上下文恢复、精准跳回与快捷回复
-- **100% 本地确定性快照**：零外部 LLM 开销即可提取会话标题、目标意图、步骤进度、修改文件、Git 分支、当前卡点、等待时长、折叠子代理树与个人内联备忘，全部落盘本地 SQLite（WAL 模式）。
+### 2. 决策队列、3 秒上下文恢复、精准跳回与快捷回复
+- **100% 本地确定性快照与近期对话流**：零外部 LLM 开销即可提取会话标题、目标意图、步骤进度、修改文件、Git 分支、当前卡点、脱敏近期对话片段（`64 KiB` 尾部零拷贝读取）、折叠子代理树与个人内联备忘，全部落盘本地 SQLite（WAL 模式）。
+- **聚焦决策队列（`q` 快捷键）**：将所有待审批、待回复与报错会话收敛为逐条单任务队列，配合内联近期对话上下文 3 秒拍板清空卡点。
 - **精准跳回目标会话**：在 Windows 上结合 Win32 COM / UI Automation（支持 Windows Terminal 标签页切换及 Electron/IDE 左侧边栏会话消歧与切换后标题二次核验），在 macOS 上结合 `AXUIElement`，一键直达对应会话。
 - **往返秒跳全局热键**：随时按下 `Alt+Shift+J` 秒跳至最紧急的待处理窗口；全部处理完毕再按一次，自动弹回刚才的工作窗口（Ping-Pong 往返）。
 - **风险分级远程审批与快捷回复**：
   - 具备引号与子 Shell 感知的命令风险词法分类器（`低危 / 中危 / 高危`），高危破坏性命令自动触发猩红警示。
-  - 可按需开启 Claude Code 低/中危 `PermissionRequest` 灵动岛远程审批；**高危命令在后端硬拦截**，永远强制跳回原终端人工确认，55 秒未操作自动安全回退原终端。
+  - 可按需开启 Claude Code `PermissionRequest` 远程审批（55 秒超时自动回退原终端）；默认仅放行低/中危，亦可在设置中按需解锁高危远程确认（桌面端二次点击确认、飞书端原生确认弹窗防误触）。
   - 空闲 CLI 会话优先支持无感后台 `--resume` 续聊；活跃窗口采用前台二次核验后安全粘贴（`Ctrl+V` / `Cmd+V`，绝不盲按回车），并支持自定义 6 条快捷短语。
 
-### 3. 本地 Token 账本、跨会话综合视图与实时 Git Diff
+### 3. 5 小时滚动配额雷达、Token 账本与实时 Git Diff
+- **5 小时滚动配额与燃烧率雷达**：自动按 5 小时滚动窗口切分本地 Token 账本，实时展示重置倒计时、近 15 分钟消耗速率、触顶时间预测及本地 30 天 p95 校准基线（支持按 Agent 手动自定义上限），并在 **用量** 标签页与 **胶囊悬停速览** 底部同步呈现。
 - **跨平台精准 Token 账本**：在独立 **用量（Usage）** 标签页中统一去重核算 Claude Code、Antigravity、Codex CLI 与 Gemini CLI 的输入、输出及缓存命中 Token（支持原生与 WSL2 启动自动 30 天回填）。
 - **上下文膨胀预警**：会话上下文达到 `120K / 160K` 阈值时主动提示，支持一键压缩生成高密度接力 Prompt。
-- **按需实时 Git Diff 与 IDE 深链**：5 秒缓存的 `git diff --numstat` 与未追踪文件统计、40 行密钥脱敏内联 Diff 预览，以及白名单直开 `cursor://`、`windsurf://`、`antigravity://`、`vscode://`（兼容 WSL2 远程 URI）。
-- **跨会话工作区视角与研发日报**：按项目自动聚合并发会话，检测跨会话文件修改冲突，一键导出多会话接力 Markdown 或每日/每周研发摘要。
+- **按需实时 Git Diff 与跨会话视图**：5 秒缓存的 `git diff --numstat` 与未追踪文件统计、40 行密钥脱敏内联 Diff 预览、白名单 IDE 文件深链、跨会话文件修改冲突检测，以及多会话接力 Markdown 与每日/每周研发日报。
+
+### 4. 移动端双向通信（飞书 / Lark 官方长连接 + 个人微信 / Webhook 推送）
+- **零公网 IP 飞书 / Lark 双向长连接**：基于官方主动出站 `wss://`（`pbbp2`）长连接协议，无需穿透、无需公网服务器，出厂默认关闭（零外网请求）。
+- **6 位 `/bind` 本人身份白名单**：先在桌面端生成 5 分钟有效配对码并在飞书私聊发送 `/bind 6位码` 锁定本人 `open_id`，随后即可在手机端点击交互卡片审批（含高危原生弹窗二次确认）、引用卡片直接回复对应会话，或发送 `/status`、`/tail #N`、`/approve #N`、`/deny #N`、`/reply #N <内容>` 远程掌控全局。
+- **个人微信与自定义 HTTPS 轻推送**：支持 **WxPusher**、**Server酱 Turbo** 及内置 SSRF IP 钉扎保护的自定义 HTTPS Webhook 单向提醒；推送策略支持 `实时同步`、手动开启 `仅离桌 AFK`（系统级键鼠空闲检测）与 `仅被动查询`，全部密钥加密存入系统凭据库。
 
 ---
 
@@ -113,7 +119,7 @@ TrackA/
 # 1. 安装前端依赖
 npm install
 
-# 2. 构建零 Tokio 钩子二进制并运行全部 108 项工作区测试
+# 2. 构建零 Tokio 钩子二进制并运行全部 128 项工作区测试
 cargo build --release -p tracka-hook
 cargo test --workspace
 

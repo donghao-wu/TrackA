@@ -37,9 +37,11 @@ use tracka_platform::{DockSide, FocusOutcome, IslandAnchorX, IslandAnchorY};
 use tracka_protocol::{
     now_epoch_ms, AgentKind, ApprovalConfidence, ApprovalGateDecision, CommandRiskLevel,
     ContextSnapshot, CrossSessionSynthesis, EnvContext, GitDiffSnapshot, GoalSource, HostWindowRef,
-    LlmKeyStatus, LlmTestResult, MemoryAnchor, PendingApprovalView, QuickReplyCapability,
-    QuickReplyOutcome, QuickReplyStatusEvent, RawHookEnvelope, SessionFlags, SessionRecord,
-    SessionStatus, SessionSummaryCounts, UsageReportPayload, WorkspaceBriefSnapshot,
+    LlmKeyStatus, LlmTestResult, MemoryAnchor, MobileBridgeStatus, MobilePairingCode,
+    MobileSecretStatus, MobileTestResult, PendingApprovalView, QuickReplyCapability,
+    QuickReplyOutcome, QuickReplyStatusEvent, QuotaRadarSnapshot, RawHookEnvelope, SessionFlags,
+    SessionRecord, SessionStatus, SessionSummaryCounts, TranscriptTailSnapshot, UsageReportPayload,
+    WorkspaceBriefSnapshot,
 };
 
 #[tauri::command]
@@ -464,6 +466,82 @@ pub(crate) fn cmd_resolve_pending_approval(
 }
 
 #[tauri::command]
+pub(crate) fn cmd_get_quota_radar(
+    state: State<'_, AppState>,
+) -> Result<QuotaRadarSnapshot, String> {
+    state.engine.get_quota_radar()
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_session_transcript_tail(
+    state: State<'_, AppState>,
+    session_id: String,
+    max_turns: Option<usize>,
+) -> Result<TranscriptTailSnapshot, String> {
+    state
+        .engine
+        .get_session_transcript_tail(&session_id, max_turns.unwrap_or(4))
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_mobile_status(state: State<'_, AppState>) -> MobileBridgeStatus {
+    state.mobile_bridge.status()
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_mobile_secret_status(state: State<'_, AppState>) -> MobileSecretStatus {
+    state.engine.get_mobile_secret_status()
+}
+
+#[tauri::command]
+pub(crate) fn cmd_set_mobile_secret(
+    state: State<'_, AppState>,
+    slot: String,
+    secret: String,
+) -> Result<MobileSecretStatus, String> {
+    let status = state.engine.set_mobile_secret(&slot, &secret)?;
+    state.mobile_bridge.on_settings_updated();
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) fn cmd_clear_mobile_secret(
+    state: State<'_, AppState>,
+    slot: String,
+) -> Result<MobileSecretStatus, String> {
+    let status = state.engine.clear_mobile_secret(&slot)?;
+    state.mobile_bridge.on_settings_updated();
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) fn cmd_generate_mobile_pairing_code(state: State<'_, AppState>) -> MobilePairingCode {
+    state.mobile_bridge.generate_pairing_code()
+}
+
+#[tauri::command]
+pub(crate) fn cmd_unbind_mobile_feishu(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let saved = state.engine.unbind_mobile_feishu_owner()?;
+    state.mobile_bridge.on_settings_updated();
+    let _ = app.emit("settings:updated", &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub(crate) async fn cmd_test_mobile_push(
+    state: State<'_, AppState>,
+    channel: String,
+) -> Result<MobileTestResult, String> {
+    let bridge = Arc::clone(&state.mobile_bridge);
+    tauri::async_runtime::spawn_blocking(move || bridge.send_test_push(&channel))
+        .await
+        .map_err(|e| format!("移动端测试推送执行异常: {e}"))
+}
+
+#[tauri::command]
 pub(crate) fn cmd_get_settings(state: State<'_, AppState>) -> AppSettings {
     state.engine.get_settings()
 }
@@ -483,12 +561,15 @@ pub(crate) fn cmd_update_settings(
         drawer_width: prev.drawer_width,
         drawer_height: prev.drawer_height,
         pill_custom_avatar_file: prev.pill_custom_avatar_file.clone(),
+        mobile_feishu_bound_open_id: prev.mobile_feishu_bound_open_id.clone(),
+        mobile_feishu_bound_chat_id: prev.mobile_feishu_bound_chat_id.clone(),
         ..settings
     };
     merged.sanitize_appearance();
     if let Err(err) = merged
         .validate_and_normalize_hotkeys()
         .and_then(|()| merged.validate_llm_settings())
+        .and_then(|()| merged.validate_mobile_settings())
     {
         if state.hotkey_recording.swap(false, Ordering::SeqCst) {
             restore_registered_hotkeys(&app, &state.hotkey_bindings);
@@ -536,6 +617,13 @@ pub(crate) fn cmd_update_settings(
         sync_pill_window_bounds(&app, &state.engine, state.platform.as_ref());
     }
     sync_launcher_config(&state.engine, 0);
+    let mobile_changed = prev.mobile_bridge_enabled != saved.mobile_bridge_enabled
+        || prev.mobile_feishu_enabled != saved.mobile_feishu_enabled
+        || prev.mobile_feishu_domain != saved.mobile_feishu_domain
+        || prev.mobile_feishu_app_id != saved.mobile_feishu_app_id;
+    if mobile_changed {
+        state.mobile_bridge.on_settings_updated();
+    }
     let _ = app.emit("settings:updated", &saved);
     refresh_tray_appearance(&app, &state.engine);
     Ok(saved)

@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use tracka_protocol::is_valid_identifier;
 
 pub const LLM_API_KEY_SLOT: &str = "llm_api_key";
+pub const MOBILE_FEISHU_SECRET_SLOT: &str = "mobile_feishu_app_secret";
+pub const MOBILE_WEBHOOK_SECRET_SLOT: &str = "mobile_webhook_secret";
 const MAX_API_KEY_BYTES: usize = 2048;
 
 /// OS-native encrypted credential storage abstraction (PRD v0.2 M1 / Phase 10).

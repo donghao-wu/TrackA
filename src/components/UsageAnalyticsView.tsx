@@ -5,11 +5,13 @@ import {
   formatAgentLabel,
   formatTokenCompact,
   formatUsdCompact,
+  type AppSettings,
   type UsageDailyBucket,
   type UsageReportPayload,
 } from "../types";
 import { AgentLogo, CopyIcon, JumpIcon, RefreshIcon } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
+import { QuotaRadarCard } from "./QuotaRadarCard";
 import { SlidingSegmented } from "./SlidingTabs";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { isMacOS } from "../utils/platform";
@@ -100,11 +102,15 @@ function DailyBarTooltipBody({
 export function UsageAnalyticsView({
   liveSignal,
   llmEnabled = false,
+  settings,
+  onSettingsChange,
   onReportLoaded,
   onSelectProjectHistory,
 }: {
   liveSignal: number;
   llmEnabled?: boolean;
+  settings?: AppSettings;
+  onSettingsChange?: (next: AppSettings) => void;
   onReportLoaded?: (report: UsageReportPayload) => void;
   onSelectProjectHistory?: (projectName: string) => void;
 }) {
@@ -325,6 +331,18 @@ export function UsageAnalyticsView({
 
       {/* Main Scrollable Telemetry Body */}
       <div className="hud-scroller min-h-0 flex-1">
+        {/* Rolling 5h Quota & Burn-Rate Tactical Radar (v0.5 M2) */}
+        <div
+          className="px-4 py-3"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <QuotaRadarCard
+            liveSignal={liveSignal}
+            settings={settings}
+            onSettingsChange={onSettingsChange}
+          />
+        </div>
+
         {/* Active Single-Day Drill-Down Banner */}
         {activeDayMs !== null && activeDayLabel && (
           <div

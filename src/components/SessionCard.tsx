@@ -39,6 +39,7 @@ import { useDelayedUnmount } from "../utils/useDelayedUnmount";
 import { getRiskBadgeMeta, getStatusMeta } from "./session/sessionHelpers";
 import { SessionGitDiffDrawer } from "./session/SessionGitDiffDrawer";
 import { SessionSubagentTree } from "./session/SessionSubagentTree";
+import { SessionTranscriptTail } from "./session/SessionTranscriptTail";
 
 export function SessionCard({
   session,
@@ -93,6 +94,7 @@ export function SessionCard({
   const [replyOpen, setReplyOpen] = useState(false);
   const [denyReasonOpen, setDenyReasonOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
+  const [confirmHighRisk, setConfirmHighRisk] = useState(false);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [compressingHandoff, setCompressingHandoff] = useState(false);
   const [refreshingAnchor, setRefreshingAnchor] = useState(false);
@@ -107,7 +109,8 @@ export function SessionCard({
 
   useEffect(() => {
     setLocalAnchor(null);
-  }, [session.session_id, session.workspace_path]);
+    setConfirmHighRisk(false);
+  }, [session.session_id, session.workspace_path, pendingApproval?.approval_id]);
 
   const showJumpFeedback = (msg: string, durationMs = 2600) => {
     setJumpFeedback(msg);
@@ -593,14 +596,21 @@ export function SessionCard({
           {summaryLine}
         </p>
 
-        {/* Inline Remote Approval Gate (Claude Code Low/Medium risk only, opt-in) */}
-        {pendingApproval && pendingApproval.risk_level !== "high" && onResolveApproval && (
+        {/* Inline Remote Approval Gate (Low/Medium 1-click; High risk requires explicit 2-step confirm when enabled) */}
+        {pendingApproval && onResolveApproval && (
           <div
             onClick={(e) => e.stopPropagation()}
             className="mt-2 space-y-1.5 rounded-md p-2"
             style={{
-              background: "var(--st-wait-soft)",
-              border: "1px solid var(--st-wait-border)",
+              background:
+                pendingApproval.risk_level === "high"
+                  ? "var(--st-error-soft)"
+                  : "var(--st-wait-soft)",
+              border: `1px solid ${
+                pendingApproval.risk_level === "high"
+                  ? "var(--st-error-border)"
+                  : "var(--st-wait-border)"
+              }`,
             }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -653,17 +663,38 @@ export function SessionCard({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() =>
-                  onResolveApproval(pendingApproval.approval_id, "allow")
-                }
-                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 font-medium"
-                style={{
-                  background: "var(--st-done-soft)",
-                  border: "1px solid var(--st-done-border)",
-                  color: "var(--st-done)",
+                onClick={() => {
+                  if (
+                    pendingApproval.risk_level === "high" &&
+                    !confirmHighRisk
+                  ) {
+                    setConfirmHighRisk(true);
+                    return;
+                  }
+                  onResolveApproval(pendingApproval.approval_id, "allow");
                 }}
+                className="hud-btn text-hud-xs h-6.5 cursor-pointer rounded px-2.5 font-medium"
+                style={
+                  pendingApproval.risk_level === "high"
+                    ? {
+                        background: confirmHighRisk
+                          ? "var(--st-error)"
+                          : "var(--st-error-soft)",
+                        border: "1px solid var(--st-error-border)",
+                        color: confirmHighRisk ? "#ffffff" : "var(--st-error)",
+                      }
+                    : {
+                        background: "var(--st-done-soft)",
+                        border: "1px solid var(--st-done-border)",
+                        color: "var(--st-done)",
+                      }
+                }
               >
-                批准
+                {pendingApproval.risk_level === "high"
+                  ? confirmHighRisk
+                    ? "再次点击确认放行"
+                    : "高危放行"
+                  : "批准"}
               </button>
               <button
                 type="button"
@@ -938,6 +969,13 @@ export function SessionCard({
               )}
             </div>
           )}
+
+          {/* Scrubbed Recent Conversation Tail (Zero-LLM 3-Second Context Recovery, v0.5 M1) */}
+          <SessionTranscriptTail
+            sessionId={session.session_id}
+            refreshKey={session.last_heartbeat_at_ms}
+            isOpen={effectiveOpen}
+          />
 
           {/* Workspace Git Diff Stats, File Chips & Inline 40-Line Scrubbed Diff Preview (Phase 9) */}
           <SessionGitDiffDrawer
