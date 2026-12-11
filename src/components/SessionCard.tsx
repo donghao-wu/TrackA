@@ -12,12 +12,9 @@ import {
   formatTokenCompact,
   getSessionDisplayTitle,
   hasDistinctProjectBadge,
-  isActionableSession,
   isRunningSession,
   toViewTransitionName,
-  type CommandRiskLevel,
   type FocusOutcome,
-  type GitDiffSnapshot,
   type MemoryAnchor,
   type PendingApprovalView,
   type SessionRecord,
@@ -36,118 +33,12 @@ import {
   NoteIcon,
   PinIcon,
   RefreshIcon,
-  SubagentBranchIcon,
 } from "./Icons";
 import { HudTooltip } from "./HudTooltip";
 import { useDelayedUnmount } from "../utils/useDelayedUnmount";
-
-interface StatusMeta {
-  label: string;
-  ledClass: string;
-  textColor: string;
-  railColor: string | null;
-}
-
-function getStatusMeta(s: SessionRecord): StatusMeta {
-  if (s.status === "WAITING_APPROVAL") {
-    if (s.approval_confidence === "confirmed") {
-      const isHigh = s.risk_level === "high";
-      return {
-        label: "待审批",
-        ledClass: isHigh ? "led-error" : "led-wait",
-        textColor: isHigh ? "var(--st-error)" : "var(--st-wait)",
-        railColor: isHigh ? "var(--st-error)" : "var(--st-wait)",
-      };
-    }
-    return {
-      label: "疑似等待",
-      ledClass: "led-wait",
-      textColor: "var(--st-wait)",
-      railColor: null,
-    };
-  }
-  switch (s.status) {
-    case "WAITING_INPUT":
-      return {
-        label: "待回复",
-        ledClass: "led-wait",
-        textColor: "var(--st-wait)",
-        railColor: "var(--st-wait)",
-      };
-    case "ERROR":
-      return {
-        label: "异常",
-        ledClass: "led-error",
-        textColor: "var(--st-error)",
-        railColor: "var(--st-error)",
-      };
-    case "RUNNING":
-      return {
-        label: "进行中",
-        ledClass: "led-running",
-        textColor: "var(--st-running)",
-        railColor: null,
-      };
-    case "STALLED":
-      return {
-        label: "疑似卡死",
-        ledClass: "led-wait",
-        textColor: "var(--st-wait)",
-        railColor: "var(--st-wait)",
-      };
-    case "COMPLETED":
-      return {
-        label: s.flags.unread ? "已完成" : "已阅",
-        ledClass: "led-done",
-        textColor: "var(--st-done)",
-        railColor: null,
-      };
-    default:
-      return {
-        label: "待命",
-        ledClass: "led-idle",
-        textColor: "var(--ink-3)",
-        railColor: null,
-      };
-  }
-}
-
-function getRiskBadgeMeta(level: CommandRiskLevel | null | undefined): {
-  label: string;
-  bg: string;
-  border: string;
-  color: string;
-  title: string;
-} | null {
-  switch (level) {
-    case "high":
-      return {
-        label: "高危",
-        bg: "var(--st-error-soft)",
-        border: "var(--st-error-border)",
-        color: "var(--st-error)",
-        title: "检测到破坏性删除、强制覆盖或敏感路径高危操作，请仔细核对命令后再放行",
-      };
-    case "medium":
-      return {
-        label: "变更",
-        bg: "var(--st-wait-soft)",
-        border: "var(--st-wait-border)",
-        color: "var(--st-wait)",
-        title: "包含文件修改、依赖安装或常规状态变更",
-      };
-    case "low":
-      return {
-        label: "只读",
-        bg: "var(--well)",
-        border: "var(--hairline)",
-        color: "var(--ink-3)",
-        title: "纯查询或本地测试验证命令",
-      };
-    default:
-      return null;
-  }
-}
+import { getRiskBadgeMeta, getStatusMeta } from "./session/sessionHelpers";
+import { SessionGitDiffDrawer } from "./session/SessionGitDiffDrawer";
+import { SessionSubagentTree } from "./session/SessionSubagentTree";
 
 export function SessionCard({
   session,
@@ -207,110 +98,20 @@ export function SessionCard({
   const [refreshingAnchor, setRefreshingAnchor] = useState(false);
   const [localAnchor, setLocalAnchor] = useState<MemoryAnchor | null>(null);
   const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
-  const [subagentsOpen, setSubagentsOpen] = useState(false);
-  const [gitDiff, setGitDiff] = useState<GitDiffSnapshot | null>(null);
-  const [diffLoading, setDiffLoading] = useState(false);
-  const [showAllGitFiles, setShowAllGitFiles] = useState(false);
-  const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
-  const [diffPreviewText, setDiffPreviewText] = useState<string | null>(null);
-  const [diffPreviewLoading, setDiffPreviewLoading] = useState(false);
   const skipNextBlurSaveRef = useRef(false);
   const detailsRef = useRef<HTMLElement | null>(null);
-  const diffReqSeqRef = useRef(0);
-  const previewReqSeqRef = useRef(0);
 
   const controlledExpand = typeof isExpanded === "boolean" && Boolean(onToggleExpand);
   const effectiveOpen = controlledExpand ? Boolean(isExpanded) : uncontrolledOpen;
   const shouldRenderDetail = useDelayedUnmount(effectiveOpen, 230);
-  const shouldRenderSubagents = useDelayedUnmount(subagentsOpen, 230);
-
-  const loadGitDiff = async (forceRefresh: boolean) => {
-    if (!session.workspace_path) return;
-    const seq = ++diffReqSeqRef.current;
-    setDiffLoading(true);
-    try {
-      const snap = await invoke<GitDiffSnapshot>("cmd_get_workspace_git_diff", {
-        sessionId: session.session_id,
-        forceRefresh,
-      });
-      if (seq === diffReqSeqRef.current) {
-        setGitDiff(snap);
-      }
-    } catch {
-      // Non-git or inaccessible workspace fails silently with zero UI noise
-    } finally {
-      if (seq === diffReqSeqRef.current) {
-        setDiffLoading(false);
-      }
-    }
-  };
 
   useEffect(() => {
-    setGitDiff(null);
     setLocalAnchor(null);
-    setShowAllGitFiles(false);
-    setActiveDiffFile(null);
-    setDiffPreviewText(null);
-    setDiffPreviewLoading(false);
   }, [session.session_id, session.workspace_path]);
 
-  useEffect(() => {
-    if (!effectiveOpen || !session.workspace_path) return;
-    void loadGitDiff(false);
-  }, [effectiveOpen, session.session_id, session.workspace_path, session.last_heartbeat_at_ms]);
-
-  useEffect(() => {
-    if (!effectiveOpen) {
-      setActiveDiffFile(null);
-      setDiffPreviewText(null);
-      setDiffPreviewLoading(false);
-    }
-  }, [effectiveOpen]);
-
-  const handleOpenFileInIde = async (relPath: string) => {
-    try {
-      const opened = await invoke<boolean>("cmd_open_workspace_file", {
-        sessionId: session.session_id,
-        relPath,
-      });
-      if (!opened) {
-        setJumpFeedback(`未能调起 IDE 打开 ${relPath}`);
-        setTimeout(() => setJumpFeedback(null), 2600);
-      }
-    } catch (err) {
-      setJumpFeedback(`打开文件失败: ${String(err)}`);
-      setTimeout(() => setJumpFeedback(null), 2600);
-    }
-  };
-
-  const handleToggleFilePreview = async (relPath: string) => {
-    if (activeDiffFile === relPath) {
-      setActiveDiffFile(null);
-      setDiffPreviewText(null);
-      setDiffPreviewLoading(false);
-      return;
-    }
-    const seq = ++previewReqSeqRef.current;
-    setActiveDiffFile(relPath);
-    setDiffPreviewText(null);
-    setDiffPreviewLoading(true);
-    try {
-      const text = await invoke<string>("cmd_get_file_diff_preview", {
-        sessionId: session.session_id,
-        relPath,
-      });
-      if (seq === previewReqSeqRef.current) {
-        setDiffPreviewText(text);
-      }
-    } catch (err) {
-      if (seq === previewReqSeqRef.current) {
-        setDiffPreviewText(`无法获取 Diff 预览: ${String(err)}`);
-      }
-    } finally {
-      if (seq === previewReqSeqRef.current) {
-        setDiffPreviewLoading(false);
-      }
-    }
+  const showJumpFeedback = (msg: string, durationMs = 2600) => {
+    setJumpFeedback(msg);
+    setTimeout(() => setJumpFeedback(null), durationMs);
   };
 
   useEffect(() => {
@@ -489,12 +290,6 @@ export function SessionCard({
 
   const isRunning = session.status === "RUNNING";
   const runningChildCount = childSessions.filter((c) => isRunningSession(c)).length;
-  const actionableChildCount = childSessions.filter((c) => isActionableSession(c)).length;
-  const hasHighSeverityChild = childSessions.some(
-    (c) =>
-      c.status === "ERROR" ||
-      (c.status === "WAITING_APPROVAL" && c.risk_level === "high"),
-  );
   const liveSubagentRunning = Math.max(session.active_subagent_count, runningChildCount);
   const toggleOpen = () => {
     onSelect?.();
@@ -1145,305 +940,14 @@ export function SessionCard({
           )}
 
           {/* Workspace Git Diff Stats, File Chips & Inline 40-Line Scrubbed Diff Preview (Phase 9) */}
-          {(() => {
-            const liveFiles = gitDiff?.is_git_repo ? gitDiff.files : [];
-            const livePathSet = new Set(
-              liveFiles.map((f) => f.rel_path.replace(/\\/g, "/").toLowerCase()),
-            );
-            const liveBaseSet = new Set(
-              liveFiles.map((f) => {
-                const norm = f.rel_path.replace(/\\/g, "/");
-                const parts = norm.split("/");
-                return parts[parts.length - 1].toLowerCase();
-              }),
-            );
-            const fallbackModified = session.context.modified_files
-              .slice(-6)
-              .filter((f) => {
-                const norm = f.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-                const parts = norm.split("/");
-                const base = parts[parts.length - 1];
-                return !livePathSet.has(norm) && !liveBaseSet.has(base);
-              });
-
-            if (liveFiles.length === 0 && fallbackModified.length === 0) {
-              return null;
-            }
-
-            const visibleGitFiles = showAllGitFiles
-              ? liveFiles
-              : liveFiles.slice(0, 8);
-
-            return (
-              <div className="space-y-1.5">
-                {liveFiles.length > 0 && gitDiff && (
-                  <div className="font-mono-tabular text-hud-xs flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <span style={{ color: "var(--ink-3)" }}>工作区变更</span>
-                      <span style={{ color: "var(--ink-2)" }}>
-                        {liveFiles.length}
-                        {gitDiff.truncated ? "+" : ""} files
-                      </span>
-                      <span style={{ color: "var(--st-done)" }}>
-                        +{gitDiff.total_insertions}
-                      </span>
-                      <span style={{ color: "var(--st-error)" }}>
-                        -{gitDiff.total_deletions}
-                      </span>
-                    </div>
-                    <HudTooltip content="刷新实时 Git Diff 统计" placement="top">
-                      <button
-                        type="button"
-                        onClick={() => void loadGitDiff(true)}
-                        disabled={diffLoading}
-                        aria-label="刷新实时 Git Diff 统计"
-                        className="inline-flex h-5.5 w-5.5 cursor-pointer items-center justify-center rounded transition-colors hover:bg-[var(--hover)] disabled:opacity-50"
-                        style={{ color: "var(--ink-3)" }}
-                      >
-                        <span className={diffLoading ? "animate-spin" : ""}>
-                          <RefreshIcon size={11} />
-                        </span>
-                      </button>
-                    </HudTooltip>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {visibleGitFiles.map((f) => {
-                    const isPreviewing = activeDiffFile === f.rel_path;
-                    const segs = f.rel_path.split("/");
-                    const shortLabel =
-                      segs.length > 1
-                        ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}`
-                        : f.rel_path;
-                    return (
-                      <div
-                        key={f.rel_path}
-                        className="font-mono-tabular text-hud-xs inline-flex max-w-full items-center overflow-hidden rounded"
-                        style={{
-                          background: "var(--shell-solid)",
-                          border: `1px solid ${
-                            isPreviewing ? "var(--accent-border)" : "var(--hairline)"
-                          }`,
-                        }}
-                      >
-                        <HudTooltip content={`在 IDE 中打开: ${f.rel_path}`} placement="top">
-                          <button
-                            type="button"
-                            onClick={() => void handleOpenFileInIde(f.rel_path)}
-                            className="max-w-[180px] cursor-pointer truncate px-2 py-0.5 text-left transition-colors hover:bg-[var(--hover)]"
-                            style={{ color: "var(--ink-2)" }}
-                          >
-                            {shortLabel}
-                          </button>
-                        </HudTooltip>
-                        <HudTooltip
-                          content={
-                            isPreviewing
-                              ? "收起 Diff 预览"
-                              : `内联预览前 40 行脱敏 Diff: ${f.rel_path}`
-                          }
-                          placement="top"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleFilePreview(f.rel_path)}
-                            className="inline-flex shrink-0 cursor-pointer items-center gap-1 px-1.5 py-0.5 transition-colors hover:bg-[var(--hover)]"
-                            style={{
-                              borderLeft: "1px solid var(--hairline)",
-                              background: isPreviewing
-                                ? "var(--accent-soft)"
-                                : "transparent",
-                            }}
-                          >
-                            {f.is_binary ? (
-                              <span style={{ color: "var(--ink-3)" }}>bin</span>
-                            ) : f.is_untracked ? (
-                              <span style={{ color: "var(--st-done)" }}>
-                                {f.insertions > 0 ? `+${f.insertions}` : "新"}
-                              </span>
-                            ) : (
-                              <>
-                                {f.insertions > 0 && (
-                                  <span style={{ color: "var(--st-done)" }}>
-                                    +{f.insertions}
-                                  </span>
-                                )}
-                                {f.deletions > 0 && (
-                                  <span style={{ color: "var(--st-error)" }}>
-                                    -{f.deletions}
-                                  </span>
-                                )}
-                                {f.insertions === 0 && f.deletions === 0 && (
-                                  <span style={{ color: "var(--ink-3)" }}>0</span>
-                                )}
-                              </>
-                            )}
-                            <span
-                              className="inline-flex transition-transform duration-150"
-                              style={{
-                                color: isPreviewing ? "var(--accent)" : "var(--ink-3)",
-                                transform: isPreviewing
-                                  ? "rotate(180deg)"
-                                  : "rotate(0deg)",
-                              }}
-                            >
-                              <ChevronDownIcon size={10} />
-                            </span>
-                          </button>
-                        </HudTooltip>
-                      </div>
-                    );
-                  })}
-
-                  {liveFiles.length > 8 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllGitFiles((v) => !v)}
-                      className="font-mono-tabular text-hud-xs cursor-pointer rounded px-2 py-0.5 transition-colors hover:bg-[var(--hover)]"
-                      style={{
-                        color: "var(--ink-3)",
-                        border: "1px solid var(--hairline)",
-                      }}
-                    >
-                      {showAllGitFiles ? "收起" : `+${liveFiles.length - 8}`}
-                    </button>
-                  )}
-
-                  {fallbackModified.map((f) => {
-                    const canOpen = Boolean(session.workspace_path);
-                    return canOpen ? (
-                      <HudTooltip key={f} content={`在 IDE 中打开: ${f}`} placement="top">
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenFileInIde(f)}
-                          className="font-mono-tabular text-hud-xs max-w-[190px] cursor-pointer truncate rounded px-2 py-0.5 transition-colors hover:bg-[var(--hover)]"
-                          style={{
-                            background: "var(--shell-solid)",
-                            border: "1px solid var(--hairline)",
-                            color: "var(--ink-3)",
-                          }}
-                        >
-                          {f}
-                        </button>
-                      </HudTooltip>
-                    ) : (
-                      <HudTooltip key={f} content={f} placement="top">
-                        <span
-                          className="font-mono-tabular text-hud-xs max-w-[190px] truncate rounded px-2 py-0.5"
-                          style={{
-                            background: "var(--shell-solid)",
-                            border: "1px solid var(--hairline)",
-                            color: "var(--ink-3)",
-                          }}
-                        >
-                          {f}
-                        </span>
-                      </HudTooltip>
-                    );
-                  })}
-                </div>
-
-                {/* Inline Scrubbed 40-Line Unified Diff Viewer */}
-                {activeDiffFile && (
-                  <div
-                    className="overflow-hidden rounded-md"
-                    style={{
-                      background: "var(--shell-solid)",
-                      border: "1px solid var(--hairline)",
-                    }}
-                  >
-                    <div
-                      className="font-mono-tabular text-hud-2xs flex items-center justify-between gap-2 px-2.5 py-1.5"
-                      style={{
-                        background: "var(--well)",
-                        borderBottom: "1px solid var(--hairline)",
-                      }}
-                    >
-                      <HudTooltip content={activeDiffFile} placement="top" className="min-w-0">
-                        <span
-                          className="truncate"
-                          style={{ color: "var(--ink-2)" }}
-                        >
-                          {activeDiffFile}
-                        </span>
-                      </HudTooltip>
-                      <div className="flex shrink-0 items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenFileInIde(activeDiffFile)}
-                          className="cursor-pointer transition-opacity hover:opacity-80"
-                          style={{ color: "var(--accent)" }}
-                        >
-                          IDE 打开
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveDiffFile(null);
-                            setDiffPreviewText(null);
-                          }}
-                          className="cursor-pointer transition-opacity hover:opacity-80"
-                          style={{ color: "var(--ink-3)" }}
-                        >
-                          收起
-                        </button>
-                      </div>
-                    </div>
-                    <div className="hud-scroller max-h-[220px] overflow-x-auto p-2">
-                      {diffPreviewLoading ? (
-                        <p
-                          className="font-mono-tabular text-hud-xs px-1 py-2"
-                          style={{ color: "var(--ink-3)" }}
-                        >
-                          正在读取脱敏 Diff 预览...
-                        </p>
-                      ) : (
-                        <pre className="font-mono-tabular text-hud-xs m-0 leading-[1.5] whitespace-pre">
-                          {(diffPreviewText ?? "").split("\n").map((line, idx) => {
-                            const isAdd =
-                              line.startsWith("+") && !line.startsWith("+++");
-                            const isDel =
-                              line.startsWith("-") && !line.startsWith("---");
-                            const isHunk = line.startsWith("@@");
-                            const isMeta =
-                              line.startsWith("diff ") ||
-                              line.startsWith("index ") ||
-                              line.startsWith("--- ") ||
-                              line.startsWith("+++ ");
-                            return (
-                              <div
-                                key={idx}
-                                className="px-1"
-                                style={{
-                                  color: isAdd
-                                    ? "var(--st-done)"
-                                    : isDel
-                                      ? "var(--st-error)"
-                                      : isHunk
-                                        ? "var(--accent)"
-                                        : isMeta
-                                          ? "var(--ink-3)"
-                                          : "var(--ink-2)",
-                                  background: isAdd
-                                    ? "var(--st-done-soft)"
-                                    : isDel
-                                      ? "var(--st-error-soft)"
-                                      : "transparent",
-                                }}
-                              >
-                                {line || " "}
-                              </div>
-                            );
-                          })}
-                        </pre>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+          <SessionGitDiffDrawer
+            sessionId={session.session_id}
+            workspacePath={session.workspace_path}
+            lastHeartbeatAtMs={session.last_heartbeat_at_ms}
+            modifiedFiles={session.context.modified_files}
+            isOpen={effectiveOpen}
+            onFeedback={showJumpFeedback}
+          />
 
           {/* Latest Agent Conclusion */}
           {session.context.last_agent_conclusion && (
@@ -1678,135 +1182,7 @@ export function SessionCard({
       </div>
 
       {/* Collapsible Folded Subagents (collapsed by default, excluded from top-level counts) */}
-      {childSessions.length > 0 && (
-        <div className="px-4 pb-2.5">
-          <button
-            type="button"
-            aria-expanded={subagentsOpen}
-            onClick={(e) => {
-              e.stopPropagation();
-              setSubagentsOpen((v) => !v);
-            }}
-            className="hud-row-interactive text-hud-xs flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 text-left"
-            style={{
-              background: subagentsOpen ? "var(--well)" : "transparent",
-              border: "1px solid var(--hairline)",
-              color: "var(--ink-2)",
-            }}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <SubagentBranchIcon size={12} className="shrink-0 text-[var(--ink-3)]" />
-              <span className="font-mono-tabular">
-                {childSessions.length} 个子代理
-              </span>
-              {actionableChildCount > 0 && (
-                <span
-                  className="font-mono-tabular text-hud-2xs inline-flex items-center gap-1 font-medium"
-                  style={{
-                    color: hasHighSeverityChild ? "var(--st-error)" : "var(--st-wait)",
-                  }}
-                >
-                  <span
-                    className={`led-dot ${hasHighSeverityChild ? "led-error" : "led-wait"}`}
-                  />
-                  <span>{actionableChildCount} 待处理</span>
-                </span>
-              )}
-              {runningChildCount > 0 && (
-                <span
-                  className="font-mono-tabular text-hud-2xs inline-flex items-center gap-1"
-                  style={{ color: "var(--st-running)" }}
-                >
-                  <span className="led-dot led-running" />
-                  <span>{runningChildCount} 进行中</span>
-                </span>
-              )}
-            </span>
-            <span
-              className="hud-chevron inline-flex shrink-0"
-              data-open={subagentsOpen ? "true" : "false"}
-              style={{ color: "var(--ink-3)" }}
-              aria-hidden="true"
-            >
-              <ChevronDownIcon size={11} />
-            </span>
-          </button>
-
-          <div className="accordion-shell" data-open={subagentsOpen ? "true" : "false"}>
-            <div className="accordion-inner">
-              {shouldRenderSubagents && (
-                <div
-                  className="mt-1.5 ml-2 space-y-1.5 pl-2.5"
-                  style={{ borderLeft: "1.5px solid var(--hairline)" }}
-                >
-                  {childSessions.map((child) => {
-                    const cMeta = getStatusMeta(child);
-                    const cTitle =
-                      child.session_title?.trim() ||
-                      child.context.goal ||
-                      child.context.current_focus ||
-                      child.context.last_tool_call ||
-                      "子代理任务";
-                    const cSub =
-                      child.context.last_agent_conclusion &&
-                      child.context.last_agent_conclusion !== cTitle
-                        ? child.context.last_agent_conclusion
-                        : child.context.current_focus &&
-                            child.context.current_focus !== cTitle
-                          ? child.context.current_focus
-                          : null;
-                    return (
-                      <div
-                        key={child.session_id}
-                        className="hud-row-interactive rounded-md px-2.5 py-2"
-                        style={{
-                          background: "var(--well)",
-                          border: "1px solid var(--hairline)",
-                        }}
-                      >
-                        <div className="text-hud-xs flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className={`led-dot ${cMeta.ledClass}`} />
-                            <HudTooltip content={cTitle} placement="top" className="min-w-0">
-                              <span
-                                className="truncate font-medium"
-                                style={{ color: "var(--ink)" }}
-                              >
-                                {cTitle}
-                              </span>
-                            </HudTooltip>
-                          </div>
-                          <div className="font-mono-tabular text-hud-2xs flex shrink-0 items-center gap-1.5">
-                            <span style={{ color: cMeta.textColor }}>
-                              {child.status === "COMPLETED" ? "已完成" : cMeta.label}
-                            </span>
-                            {child.context.tool_call_count > 0 && (
-                              <span style={{ color: "var(--ink-3)" }}>
-                                {child.context.tool_call_count} tools
-                              </span>
-                            )}
-                            <span style={{ color: "var(--ink-3)" }}>
-                              {formatElapsed(child.status_changed_at_ms, nowMs)}
-                            </span>
-                          </div>
-                        </div>
-                        {cSub && (
-                          <p
-                            className="text-hud-2xs mt-1 truncate pl-3"
-                            style={{ color: "var(--ink-3)" }}
-                          >
-                            {cSub}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <SessionSubagentTree childSessions={childSessions} nowMs={nowMs} />
     </article>
   );
 }

@@ -1,4 +1,7 @@
+pub mod avatar;
 pub mod digest;
+pub mod jump_tracker;
+pub mod settings;
 pub mod engine;
 pub mod fsm;
 pub mod git_diff;
