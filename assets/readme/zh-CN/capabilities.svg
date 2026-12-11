@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="450" viewBox="0 0 1200 450" role="img" aria-labelledby="cap-title cap-desc">
+  <title id="cap-title">TrackA 四大核心工程能力</title>
+  <desc id="cap-desc">涵盖灵动岛与隐身胶囊形态、精准会话跳回与快捷回复、跨平台 Token 账本与实时 Git Diff、以及默认零外网的本地隐私边界。</desc>
+
+  <rect x="0" y="0" width="1200" height="450" rx="22" fill="#0e0f12"/>
+  <rect x="1" y="1" width="1198" height="448" rx="21" fill="none" stroke="#282a32" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="48" y="54" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="600" letter-spacing="1" fill="#83838e">CORE CAPABILITIES · V0.4.4</text>
+  <text x="48" y="92" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="30" font-weight="700" fill="#f4f4f5">专为同时驱动 4–8 个并发 AI 会话的工程师打造</text>
+
+  <!-- 2x2 Matrix: each w=540, h=144, gapX=24, gapY=20 -->
+  <!-- Card 1 -->
+  <g transform="translate(48 122)">
+    <rect x="0" y="0" width="540" height="144" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1"/>
+    <rect x="0" y="18" width="4" height="108" rx="2" fill="#38bdf8"/>
+    <text x="24" y="36" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#38bdf8">01</text>
+    <text x="58" y="36" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">灵动岛与隐身胶囊 HUD</text>
+    <text x="24" y="74" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">零抢焦点悬浮胶囊、悬停速览与全屏自动隐身。</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">4 种形态、4 款形象、6 配色 × 6 字体 × 3 字号。</text>
+    <text x="24" y="130" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">WS_EX_NOACTIVATE · macOS NSPanel 刘海包裹</text>
+  </g>
+
+  <!-- Card 2 -->
+  <g transform="translate(612 122)">
+    <rect x="0" y="0" width="540" height="144" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1"/>
+    <rect x="0" y="18" width="4" height="108" rx="2" fill="#e5a93c"/>
+    <text x="24" y="36" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#e5a93c">02</text>
+    <text x="58" y="36" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">精准会话跳回与快捷回复</text>
+    <text x="24" y="74" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">Win32 UIA / macOS AX 直达对应 IDE 会话或终端标签。</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">往返秒跳热键、后台 --resume 续聊与低中危远程审批。</text>
+    <text x="24" y="130" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">高危命令后端硬拦截，强制切回原终端人工确认</text>
+  </g>
+
+  <!-- Card 3 -->
+  <g transform="translate(48 282)">
+    <rect x="0" y="0" width="540" height="144" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1"/>
+    <rect x="0" y="18" width="4" height="108" rx="2" fill="#3da678"/>
+    <text x="24" y="36" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#3da678">03</text>
+    <text x="58" y="36" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">本地 Token 账本与实时 Diff</text>
+    <text x="24" y="74" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">跨平台去重统计输入/输出与缓存命中，30 天自动回填。</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">120K/160K 膨胀预警 + 40 行脱敏内联 Diff 预览。</text>
+    <text x="24" y="130" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">白名单直开 cursor:// windsurf:// antigravity:// vscode://</text>
+  </g>
+
+  <!-- Card 4 -->
+  <g transform="translate(612 282)">
+    <rect x="0" y="0" width="540" height="144" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1"/>
+    <rect x="0" y="18" width="4" height="108" rx="2" fill="#e05a6d"/>
+    <text x="24" y="36" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#e05a6d">04</text>
+    <text x="58" y="36" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">默认零外网与安全边界</text>
+    <text x="24" y="74" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">出厂默认 0 外网请求；按需启用三源智能摘要引擎。</text>
+    <text x="24" y="104" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" fill="#b4b4bd">系统凭据库加密 Key、SSRF IP 钉扎与全链路密钥脱敏。</text>
+    <text x="24" y="130" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">云端 BYOK · 127.0.0.1 Ollama · TRACKA_INTERNAL=1 CLI</text>
+  </g>
+</svg>

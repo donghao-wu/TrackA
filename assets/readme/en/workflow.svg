@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="350" viewBox="0 0 1200 350" role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">TrackA Zero-Invasion Architecture and Dataflow</title>
+  <desc id="wf-desc">Four-stage local pipeline from native coding agents through a sub-5ms Rust hook relay into the SQLite engine and non-activating desktop HUD.</desc>
+
+  <rect x="0" y="0" width="1200" height="350" rx="22" fill="#0e0f12"/>
+  <rect x="1" y="1" width="1198" height="348" rx="21" fill="none" stroke="#282a32" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="48" y="54" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="600" letter-spacing="1" fill="#38bdf8">ZERO-INVASION LOCAL PIPELINE</text>
+  <text x="48" y="92" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="30" font-weight="700" fill="#f4f4f5">Keep your native terminals &amp; IDEs — TrackA observes passively</text>
+
+  <!-- 4 Stage Cards: each w=252, gap=32, start x=48 -> 48 + 4*252 + 3*32 = 1152 -->
+  <!-- Stage 1 -->
+  <g transform="translate(48 124)">
+    <rect x="0" y="0" width="252" height="186" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1.2"/>
+    <text x="20" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#38bdf8">01 · AGENTS</text>
+    <text x="20" y="68" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">Native &amp; WSL2</text>
+    <text x="20" y="102" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">Claude, Antigravity,</text>
+    <text x="20" y="130" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">Cursor, Codex, Gemini</text>
+    <text x="20" y="164" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">+ JSON custom specs</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M 304 217 L 326 217 M 320 211 L 327 217 L 320 223" fill="none" stroke="#83838e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 2 -->
+  <g transform="translate(332 124)">
+    <rect x="0" y="0" width="252" height="186" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1.2"/>
+    <text x="20" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#3da678">02 · RELAY</text>
+    <text x="20" y="68" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">&lt;5ms Hook CLI</text>
+    <text x="20" y="102" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">Single Rust binary,</text>
+    <text x="20" y="130" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">strict fail-open relay</text>
+    <text x="20" y="164" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="14" fill="#83838e">Zero Tokio · offline spool</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M 588 217 L 610 217 M 604 211 L 611 217 L 604 223" fill="none" stroke="#83838e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 3 -->
+  <g transform="translate(616 124)">
+    <rect x="0" y="0" width="252" height="186" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1.2"/>
+    <text x="20" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#e5a93c">03 · ENGINE</text>
+    <text x="20" y="68" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">SQLite Engine</text>
+    <text x="20" y="102" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">FSM, risk classifier,</text>
+    <text x="20" y="130" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">token ledger &amp; Git diff</text>
+    <text x="20" y="164" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">WAL DB · 0 cloud lock-in</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <path d="M 872 217 L 894 217 M 888 211 L 895 217 L 888 223" fill="none" stroke="#83838e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 4 -->
+  <g transform="translate(900 124)">
+    <rect x="0" y="0" width="252" height="186" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1.2"/>
+    <text x="20" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" font-weight="700" fill="#f4f4f5">04 · HUD</text>
+    <text x="20" y="68" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="22" font-weight="700" fill="#f4f4f5">Stealth HUD</text>
+    <text x="20" y="102" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">Floating capsule,</text>
+    <text x="20" y="130" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">island alerts &amp; drawer</text>
+    <text x="20" y="164" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">Win32 UIA · macOS AX</text>
+  </g>
+</svg>

@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">TrackA：マルチ Agent セッションレーダー＆3秒コンテキスト復帰 HUD</title>
+  <desc id="hero-desc">フォーカスを奪わない常駐フローティングカプセルとダイナミックアイランド。Claude Code、Antigravity、Cursor、Codex CLI、Gemini CLI を横断監視し、リスク判定承認・ローカル Token 集計・正確なタブ復帰を実現。</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111216"/>
+      <stop offset="100%" stop-color="#0b0c0f"/>
+    </linearGradient>
+    <linearGradient id="rail-running" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e5a93c"/>
+      <stop offset="100%" stop-color="#e05a6d"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Canvas (Self-contained dark frame for GitHub light & dark themes) -->
+  <rect x="0" y="0" width="1200" height="430" rx="24" fill="url(#bg-grad)"/>
+  <rect x="1" y="1" width="1198" height="428" rx="23" fill="none" stroke="#282a32" stroke-width="1.5"/>
+
+  <!-- Subtle Structural Instrument Rule -->
+  <line x1="600" y1="36" x2="600" y2="394" stroke="#282a32" stroke-width="1"/>
+
+  <!-- LEFT COLUMN: Project Identity & Value Proposition -->
+  <g id="title-block" transform="translate(52 44)">
+    <!-- Category Pill -->
+    <rect x="0" y="0" width="454" height="32" rx="16" fill="#1c1d23" stroke="#3c3f4c" stroke-width="1"/>
+    <circle cx="18" cy="16" r="4.5" fill="#38bdf8"/>
+    <text x="32" y="22" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" font-weight="600" letter-spacing="0.8" fill="#b4b4bd">DESKTOP SESSION RADAR · WIN / MAC / WSL2</text>
+
+    <!-- Brand Lockup: Precision Radar Mark + TrackA Editorial Serif -->
+    <g transform="translate(0 58)">
+      <circle cx="30" cy="34" r="28" fill="#15161b" stroke="#3c3f4c" stroke-width="1.5"/>
+      <circle cx="30" cy="34" r="18" fill="none" stroke="#282a32" stroke-width="1.2"/>
+      <circle cx="30" cy="34" r="8" fill="none" stroke="#282a32" stroke-width="1.2"/>
+      <path d="M 30 34 L 50 16 A 27 27 0 0 1 56 34 Z" fill="#38bdf8" opacity="0.24"/>
+      <line x1="30" y1="34" x2="50" y2="16" stroke="#38bdf8" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="30" cy="34" r="3.5" fill="#f4f4f5"/>
+      <circle cx="44" cy="23" r="3.5" fill="#3da678"/>
+      <circle cx="20" cy="46" r="3" fill="#e5a93c"/>
+
+      <text x="74" y="54" font-family='Georgia, "Noto Serif SC", "Songti SC", "Hiragino Mincho ProN", serif' font-size="62" font-weight="700" letter-spacing="-0.5" fill="#f4f4f5">TrackA</text>
+    </g>
+
+    <!-- Plain-Language 2-Line Value Proposition -->
+    <text x="0" y="176" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="25" font-weight="600" fill="#f4f4f5">並列 AI コーディングの全セッションを一目で把握。</text>
+    <text x="0" y="210" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="25" font-weight="600" fill="#b4b4bd">3 秒で文脈復帰、フォーカスは決して奪わない。</text>
+
+    <!-- Concrete Mechanism Line -->
+    <text x="0" y="254" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#83838e">非侵襲 &lt;5ms Rust フック中継 + 100% ローカル SQLite メモリ。</text>
+    <text x="0" y="282" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#83838e">対象タブへの精密ジャンプ、高リスク承認ガード、Token 台帳を統合。</text>
+
+    <!-- Semantic LED Legend & Verified Metadata Strip -->
+    <g transform="translate(0 318)">
+      <circle cx="7" cy="9" r="5" fill="#38bdf8"/>
+      <text x="20" y="15" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="17" fill="#b4b4bd">実行中</text>
+
+      <circle cx="116" cy="9" r="5" fill="#3da678"/>
+      <text x="129" y="15" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="17" fill="#b4b4bd">完了</text>
+
+      <circle cx="204" cy="9" r="5" fill="#e5a93c"/>
+      <text x="217" y="15" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="17" fill="#b4b4bd">承認/入力待ち</text>
+
+      <circle cx="354" cy="9" r="5" fill="#e05a6d"/>
+      <text x="367" y="15" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="17" fill="#b4b4bd">高リスク/異常</text>
+    </g>
+  </g>
+
+  <!-- RIGHT COLUMN: Project-Native Desktop HUD Proof Specimen -->
+  <g id="hud-proof" transform="translate(636 38)">
+    <!-- 1. Floating Always-On-Top Dynamic Capsule (Resting Multi-Agent Pill) -->
+    <text x="2" y="16" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">フォーカス非奪取カプセル · 並列カウント</text>
+    <g transform="translate(0 28)">
+      <rect x="0" y="0" width="512" height="54" rx="27" fill="#1c1d23" stroke="#3c3f4c" stroke-width="1.5"/>
+      <!-- Mini Radar Avatar -->
+      <circle cx="29" cy="27" r="14" fill="#121318" stroke="#282a32" stroke-width="1"/>
+      <circle cx="29" cy="27" r="7" fill="none" stroke="#38bdf8" stroke-width="1.2" opacity="0.7"/>
+      <circle cx="29" cy="27" r="3" fill="#38bdf8"/>
+      <!-- Multi-Agent Live Counters -->
+      <text x="54" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="18" font-weight="600" fill="#f4f4f5">Claude 2</text>
+      <circle cx="151" cy="27" r="2.5" fill="#83838e"/>
+      <text x="163" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="18" font-weight="600" fill="#f4f4f5">Cursor 1</text>
+      <circle cx="261" cy="27" r="2.5" fill="#83838e"/>
+      <text x="273" y="34" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="18" font-weight="600" fill="#f4f4f5">Codex 1</text>
+      <!-- Status Pill Right -->
+      <rect x="374" y="11" width="126" height="32" rx="16" fill="#2f2514" stroke="#e5a93c" stroke-width="1"/>
+      <circle cx="392" cy="27" r="4.5" fill="#e5a93c"/>
+      <text x="405" y="33" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="16" font-weight="600" fill="#e5a93c">1 承認待ち</text>
+    </g>
+
+    <!-- 2. High-Risk Approval Morph Card (Proving Risk Radar + Backend Gate) -->
+    <g transform="translate(0 100)">
+      <rect x="0" y="0" width="512" height="106" rx="14" fill="#15161b" stroke="#e05a6d" stroke-width="1.2"/>
+      <rect x="0" y="12" width="4" height="82" rx="2" fill="#e05a6d"/>
+      <!-- Top Row -->
+      <circle cx="24" cy="28" r="5" fill="#e05a6d"/>
+      <text x="38" y="34" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="19" font-weight="600" fill="#f4f4f5">Codex CLI · コマンド承認待ち</text>
+      <rect x="396" y="13" width="102" height="28" rx="6" fill="#31161c" stroke="#e05a6d" stroke-width="1"/>
+      <text x="447" y="32" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="15" font-weight="700" fill="#e05a6d">高リスク</text>
+      <!-- Command Line -->
+      <rect x="20" y="48" width="476" height="42" rx="8" fill="#121318" stroke="#282a32" stroke-width="1"/>
+      <text x="34" y="75" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="17" fill="#b4b4bd">$ git reset --hard HEAD~2 &amp;&amp; rm -rf dist/</text>
+    </g>
+
+    <!-- 3. 3-Second Context Recovery Session Card (Drawer Preview) -->
+    <g transform="translate(0 222)">
+      <rect x="0" y="0" width="512" height="134" rx="14" fill="#15161b" stroke="#3c3f4c" stroke-width="1"/>
+      <rect x="0" y="14" width="4" height="106" rx="2" fill="#3da678"/>
+      <!-- Header Row -->
+      <circle cx="24" cy="28" r="5" fill="#3da678"/>
+      <text x="38" y="34" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="20" font-weight="600" fill="#f4f4f5">コアモジュール分割と全テスト検証</text>
+      <text x="494" y="34" text-anchor="end" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" fill="#3da678">完了 · 2m</text>
+      <!-- Memory Anchor / Conclusion -->
+      <text x="24" y="68" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="18" fill="#b4b4bd">108/108 テスト通過 · コンパイラ警告ゼロ</text>
+      <!-- Telemetry Chips Footer -->
+      <g transform="translate(24 88)">
+        <rect x="0" y="0" width="130" height="30" rx="6" fill="#121318" stroke="#282a32" stroke-width="1"/>
+        <text x="12" y="21" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" fill="#3da678">+142</text>
+        <text x="64" y="21" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" fill="#e05a6d">-38</text>
+        <text x="104" y="21" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="15" fill="#83838e">4f</text>
+
+        <rect x="142" y="0" width="124" height="30" rx="6" fill="#121318" stroke="#282a32" stroke-width="1"/>
+        <text x="204" y="21" text-anchor="middle" font-family='ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace' font-size="16" fill="#38bdf8">64K ctx</text>
+
+        <rect x="278" y="0" width="192" height="30" rx="6" fill="#1c1d23" stroke="#3c3f4c" stroke-width="1"/>
+        <text x="374" y="21" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans", "Yu Gothic UI", sans-serif' font-size="17" font-weight="600" fill="#f4f4f5">セッションへ復帰 →</text>
+      </g>
+    </g>
+  </g>
+</svg>
