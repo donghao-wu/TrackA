@@ -597,6 +597,22 @@ export function PillView({
     }
   }, [stageMode, islandExtraExpanded, islandInputActive, expandStage]);
 
+  // Temporarily allow macOS non-activating `TrackaPillPanel` to receive keyboard typing
+  // ONLY while an inline Dynamic Island input box (Quick Reply / Deny Reason) is open.
+  useEffect(() => {
+    const wantKey = stageMode === "alert" && islandInputActive;
+    void invoke("cmd_set_pill_key_input", { enabled: wantKey })
+      .then(() => {
+        if (wantKey) {
+          const active = document.activeElement as HTMLElement | null;
+          if (!active || active.tagName !== "INPUT") {
+            surfaceRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+          }
+        }
+      })
+      .catch(() => {});
+  }, [stageMode, islandInputActive]);
+
   useEffect(() => {
     if (stageMode !== "alert" || !activeAlert) {
       setCountdownRatio(1);

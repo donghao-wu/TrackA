@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracka_adapters::cleaner::scrub_secrets;
+#[cfg(windows)]
 use tracka_adapters::discover_wsl_distros;
 
 const MAX_QUOTA_RESP_BYTES: u64 = 128 * 1024;
@@ -100,10 +101,95 @@ fn detect_system_http_proxy() -> Option<String> {
         return detected;
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        static MAC_PROXY_CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+        if let Ok(g) = MAC_PROXY_CACHE.lock() {
+            if let Some((ts, ref cached)) = *g {
+                if ts.elapsed() < Duration::from_secs(30) {
+                    return cached.clone();
+                }
+            }
+        }
+        let detected = query_macos_system_http_proxy();
+        if let Ok(mut g) = MAC_PROXY_CACHE.lock() {
+            *g = Some((Instant::now(), detected.clone()));
+        }
+        return detected;
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         None
     }
+}
+
+/// Parses `/usr/sbin/scutil --proxy` dictionary output on macOS (preferring `HTTPSEnable : 1`
+/// + `HTTPSProxy`/`HTTPSPort`, falling back to `HTTPEnable : 1` + `HTTPProxy`/`HTTPPort`).
+pub fn parse_macos_scutil_proxy_output(txt: &str) -> Option<String> {
+    let mut https_enable = false;
+    let mut https_host: Option<&str> = None;
+    let mut https_port: Option<u16> = None;
+    let mut http_enable = false;
+    let mut http_host: Option<&str> = None;
+    let mut http_port: Option<u16> = None;
+
+    for line in txt.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPSProxy" => https_host = Some(val),
+            "HTTPSPort" => https_port = val.parse::<u16>().ok(),
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPProxy" => http_host = Some(val),
+            "HTTPPort" => http_port = val.parse::<u16>().ok(),
+            _ => {}
+        }
+    }
+
+    if https_enable {
+        if let (Some(h), Some(p)) = (https_host, https_port) {
+            if p > 0 {
+                if let Some(url) = normalize_http_proxy_url(&format!("{h}:{p}")) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    if http_enable {
+        if let (Some(h), Some(p)) = (http_host, http_port) {
+            if p > 0 {
+                if let Some(url) = normalize_http_proxy_url(&format!("{h}:{p}")) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_system_http_proxy() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let out = Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    parse_macos_scutil_proxy_output(&txt)
 }
 
 #[cfg(windows)]
@@ -349,5 +435,21 @@ mod tests {
             Some("http://127.0.0.1:7897")
         );
         assert!(normalize_http_proxy_url("socks5://127.0.0.1:7891").is_none());
+
+        let scutil_sample = "\
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}";
+        assert_eq!(
+            parse_macos_scutil_proxy_output(scutil_sample).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        let scutil_disabled = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n}";
+        assert_eq!(parse_macos_scutil_proxy_output(scutil_disabled), None);
     }
 }

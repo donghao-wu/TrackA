@@ -729,6 +729,7 @@ pub fn run() {
             commands::cmd_get_pill_dock_info,
             commands::cmd_set_pill_island_bounds,
             commands::cmd_restore_pill_resting_bounds,
+            commands::cmd_set_pill_key_input,
             commands::cmd_save_pill_avatar,
             commands::cmd_load_pill_avatar,
             commands::cmd_clear_pill_avatar,

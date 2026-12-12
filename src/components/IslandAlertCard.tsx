@@ -1,4 +1,4 @@
-import { useEffect, useState, type WheelEvent } from "react";
+import { useEffect, useRef, useState, type WheelEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   formatAgentLabel,
@@ -125,6 +125,7 @@ export function IslandAlertCard({
   const [denyReasonOpen, setDenyReasonOpen] = useState(false);
   const [denyReason, setDenyReason] = useState("");
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const denyInputRef = useRef<HTMLInputElement | null>(null);
   const safeIdx = Math.min(Math.max(activeIndex, 0), Math.max(queue.length - 1, 0));
   const item = queue[safeIdx];
 
@@ -139,6 +140,10 @@ export function IslandAlertCard({
     const needExtra = replyOpen || denyReasonOpen;
     onExpandedHeightNeeded?.(needExtra);
     onInputActiveChange?.(needExtra);
+    if (denyReasonOpen) {
+      const id = window.setTimeout(() => denyInputRef.current?.focus(), 45);
+      return () => window.clearTimeout(id);
+    }
   }, [replyOpen, denyReasonOpen, onExpandedHeightNeeded, onInputActiveChange]);
 
   useEffect(() => {
@@ -392,6 +397,7 @@ export function IslandAlertCard({
           className="mb-1.5 flex items-center gap-1.5"
         >
           <input
+            ref={denyInputRef}
             type="text"
             autoFocus
             value={denyReason}

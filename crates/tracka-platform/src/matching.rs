@@ -66,7 +66,7 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
     false
 }
 
-fn normalize_app_identity(raw: &str) -> String {
+pub(crate) fn normalize_app_identity(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stem = lower
         .strip_suffix(".exe")
@@ -84,7 +84,7 @@ fn normalize_app_identity(raw: &str) -> String {
     }
 }
 
-fn is_integrated_terminal_ide(app_norm: &str) -> bool {
+pub(crate) fn is_integrated_terminal_ide(app_norm: &str) -> bool {
     matches!(
         app_norm,
         "vscode"
