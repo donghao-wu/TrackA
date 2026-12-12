@@ -1,6 +1,9 @@
 use crate::{
-    FocusOutcome, ForegroundCallback, ForegroundInfo, HardwareNotchGeometry, MonitorChangeCallback,
+    classify_ide_ui_zone, is_in_left_sidebar_column, is_integrated_terminal_ide,
+    normalize_app_identity, score_window_candidate, select_best_session_ui_candidate, FocusOutcome,
+    ForegroundCallback, ForegroundInfo, HardwareNotchGeometry, IdeUiZone, MonitorChangeCallback,
     MonitorRect, NativeHoverCallback, NativeHoverEvent, PlatformBridge, PlatformError,
+    SessionUiCandidate, WindowCandidate,
 };
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -109,7 +112,17 @@ const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 const K_CG_DISPLAY_BEGIN_CONFIGURATION_FLAG: u32 = 1 << 0;
+const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+const K_VK_ANSI_V: u16 = 9;
 const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_VALUE_TYPE_CGPOINT: u32 = 1;
+const K_AX_VALUE_TYPE_CGSIZE: u32 = 2;
 
 // libproc constants (verified against macOS SDK <sys/proc_info.h>)
 const PROC_PIDTBSDINFO: c_int = 3;
@@ -170,6 +183,7 @@ extern "C" {
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
 
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
@@ -226,6 +240,21 @@ extern "C" {
     ) -> i32;
     fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
     fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    fn CGEventCreateKeyboardEvent(
+        source: CFTypeRef,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CFTypeRef;
+    fn CGEventSetFlags(event: CFTypeRef, flags: u64);
+    fn CGEventCreateMouseEvent(
+        source: CFTypeRef,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> CFTypeRef;
+    fn CGEventPost(tap: u32, event: CFTypeRef);
+    fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -245,6 +274,7 @@ extern "C" {
         value: CFTypeRef,
     ) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> u8;
 }
 
 #[link(name = "proc")]
@@ -783,12 +813,21 @@ fn query_primary_hardware_notch() -> Option<HardwareNotchGeometry> {
 // `pill` and `drawer` follow seamlessly across ALL Desktops and Fullscreen Spaces without
 // ever stealing focus or triggering Space switches.
 
+static PILL_KEY_INPUT_ENABLED: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn panel_return_no(_this: *mut c_void, _cmd: *const c_void) -> u8 {
     0
 }
 
 extern "C" fn panel_return_yes(_this: *mut c_void, _cmd: *const c_void) -> u8 {
     1
+}
+
+/// Allows `TrackaPillPanel` to stay strictly non-key during normal HUD hover/click operation
+/// (`0`, zero focus theft) while temporarily accepting keyboard input (`1`) ONLY when the user
+/// opens an inline Quick Reply or Remote Approval reason box inside Dynamic Island.
+extern "C" fn pill_panel_can_become_key(_this: *mut c_void, _cmd: *const c_void) -> u8 {
+    u8::from(PILL_KEY_INPUT_ENABLED.load(Ordering::Acquire))
 }
 
 /// Allows `TrackaPillPanel` to sit flush at physical screen top (`y = 0`) over the menu bar
@@ -823,7 +862,7 @@ fn register_panel_subclass(name: &CStr, can_become_key: bool) -> *const c_void {
         let key_imp = if can_become_key {
             panel_return_yes as *const c_void
         } else {
-            panel_return_no as *const c_void
+            pill_panel_can_become_key as *const c_void
         };
         class_addMethod(cls, sel_key, key_imp, types);
         if !can_become_key {
@@ -1246,6 +1285,55 @@ unsafe fn query_ax_bool_attr(elem: AXUIElementRef, attr: CFStringRef) -> Option<
     } else {
         None
     }
+}
+
+unsafe fn query_ax_rect(
+    elem: AXUIElementRef,
+    k_pos: CFStringRef,
+    k_size: CFStringRef,
+) -> Option<(i32, i32, i32, i32)> {
+    let mut pos_val: CFTypeRef = ptr::null();
+    if AXUIElementCopyAttributeValue(elem, k_pos, &mut pos_val) != K_AX_ERROR_SUCCESS
+        || pos_val.is_null()
+    {
+        return None;
+    }
+    let _pos_guard = CfOwned::new(pos_val);
+    let mut pt = CGPoint::default();
+    if AXValueGetValue(
+        pos_val,
+        K_AX_VALUE_TYPE_CGPOINT,
+        &mut pt as *mut CGPoint as *mut c_void,
+    ) == 0
+    {
+        return None;
+    }
+
+    let mut size_val: CFTypeRef = ptr::null();
+    if AXUIElementCopyAttributeValue(elem, k_size, &mut size_val) != K_AX_ERROR_SUCCESS
+        || size_val.is_null()
+    {
+        return None;
+    }
+    let _size_guard = CfOwned::new(size_val);
+    let mut sz = CGSize::default();
+    if AXValueGetValue(
+        size_val,
+        K_AX_VALUE_TYPE_CGSIZE,
+        &mut sz as *mut CGSize as *mut c_void,
+    ) == 0
+    {
+        return None;
+    }
+    if !pt.x.is_finite() || !pt.y.is_finite() || !sz.width.is_finite() || !sz.height.is_finite() {
+        return None;
+    }
+    Some((
+        pt.x.round() as i32,
+        pt.y.round() as i32,
+        (pt.x + sz.width).round() as i32,
+        (pt.y + sz.height).round() as i32,
+    ))
 }
 
 /// Checks CoreGraphics on-screen windows for `pid` to recover window title (when available)
@@ -1700,6 +1788,21 @@ fn activate_running_app_by_pid(pid: i32) -> bool {
     })
 }
 
+unsafe fn raise_specific_ax_window(pid: i32, win: AXUIElementRef) {
+    if let Some(k_minimized) = cfstring_from_str("AXMinimized") {
+        if query_ax_bool_attr(win, k_minimized.as_ptr()) == Some(true) {
+            let _ = AXUIElementSetAttributeValue(win, k_minimized.as_ptr(), kCFBooleanFalse);
+        }
+    }
+    if let Some(k_main) = cfstring_from_str("AXMain") {
+        let _ = AXUIElementSetAttributeValue(win, k_main.as_ptr(), kCFBooleanTrue);
+    }
+    if let Some(k_raise) = cfstring_from_str("AXRaise") {
+        let _ = AXUIElementPerformAction(win, k_raise.as_ptr());
+    }
+    let _ = activate_running_app_by_pid(pid);
+}
+
 fn try_raise_ax_window_for_pid(pid: i32, title_needle_lower: &str) -> bool {
     if title_needle_lower.is_empty() || unsafe { AXIsProcessTrusted() } == 0 {
         return false;
@@ -1711,15 +1814,6 @@ fn try_raise_ax_window_for_pid(pid: i32, title_needle_lower: &str) -> bool {
         return false;
     };
     let Some(k_title) = cfstring_from_str("AXTitle") else {
-        return false;
-    };
-    let Some(k_minimized) = cfstring_from_str("AXMinimized") else {
-        return false;
-    };
-    let Some(k_main) = cfstring_from_str("AXMain") else {
-        return false;
-    };
-    let Some(k_raise) = cfstring_from_str("AXRaise") else {
         return false;
     };
 
@@ -1747,15 +1841,443 @@ fn try_raise_ax_window_for_pid(pid: i32, title_needle_lower: &str) -> bool {
             if !title.to_ascii_lowercase().contains(title_needle_lower) {
                 continue;
             }
-            if query_ax_bool_attr(win, k_minimized.as_ptr()) == Some(true) {
-                let _ = AXUIElementSetAttributeValue(win, k_minimized.as_ptr(), kCFBooleanFalse);
-            }
-            let _ = AXUIElementSetAttributeValue(win, k_main.as_ptr(), kCFBooleanTrue);
-            let _ = AXUIElementPerformAction(win, k_raise.as_ptr());
-            let _ = activate_running_app_by_pid(pid);
+            raise_specific_ax_window(pid, win);
             return true;
         }
     }
+    false
+}
+
+/// Verifies that `(cx, cy)` hits an unoccluded onscreen window owned by `expected_pid`
+/// in Quartz front-to-back z-order before synthesizing a left click.
+fn point_hits_onscreen_window_of_pid(cx: i32, cy: i32, expected_pid: i32) -> bool {
+    let Some(list) = CfOwned::new(unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    }) else {
+        return false;
+    };
+    let (Some(k_pid), Some(k_bounds)) = (
+        cfstring_from_str("kCGWindowOwnerPID"),
+        cfstring_from_str("kCGWindowBounds"),
+    ) else {
+        return false;
+    };
+    let px = cx as f64;
+    let py = cy as f64;
+    unsafe {
+        if CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() {
+            return false;
+        }
+        let count = CFArrayGetCount(list.as_ptr());
+        for idx in 0..count {
+            let dict = CFArrayGetValueAtIndex(list.as_ptr(), idx);
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let bounds_val = CFDictionaryGetValue(dict, k_bounds.as_ptr());
+            if bounds_val.is_null() || CFGetTypeID(bounds_val) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let mut rect = CGRect::default();
+            if CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect) == 0
+                || rect.size.width <= 1.0
+                || rect.size.height <= 1.0
+            {
+                continue;
+            }
+            if px >= rect.origin.x
+                && px < rect.origin.x + rect.size.width
+                && py >= rect.origin.y
+                && py < rect.origin.y + rect.size.height
+            {
+                let owner_pid =
+                    cfnumber_to_i64(CFDictionaryGetValue(dict, k_pid.as_ptr())).unwrap_or(-1);
+                return owner_pid == expected_pid as i64;
+            }
+        }
+    }
+    false
+}
+
+fn send_macos_left_click_at(cx: i32, cy: i32, expected_pid: i32) -> bool {
+    if query_frontmost_running_app().map(|a| a.pid) != Some(expected_pid) {
+        return false;
+    }
+    if !point_hits_onscreen_window_of_pid(cx, cy, expected_pid) {
+        return false;
+    }
+    let prev_cursor = query_cursor_top_left_cg();
+    let pt = CGPoint {
+        x: cx as f64,
+        y: cy as f64,
+    };
+    let Some(down) = CfOwned::new(unsafe {
+        CGEventCreateMouseEvent(
+            ptr::null(),
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        )
+    }) else {
+        return false;
+    };
+    let Some(up) = CfOwned::new(unsafe {
+        CGEventCreateMouseEvent(
+            ptr::null(),
+            K_CG_EVENT_LEFT_MOUSE_UP,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        )
+    }) else {
+        return false;
+    };
+    unsafe {
+        CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr());
+        thread::sleep(Duration::from_millis(12));
+        CGEventPost(K_CG_HID_EVENT_TAP, up.as_ptr());
+        thread::sleep(Duration::from_millis(12));
+        if let Some((ox, oy)) = prev_cursor {
+            let _ = CGWarpMouseCursorPosition(CGPoint { x: ox, y: oy });
+        }
+    }
+    true
+}
+
+fn send_macos_cmd_v() -> bool {
+    let Some(down) =
+        CfOwned::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), K_VK_ANSI_V, true) })
+    else {
+        return false;
+    };
+    let Some(up) =
+        CfOwned::new(unsafe { CGEventCreateKeyboardEvent(ptr::null(), K_VK_ANSI_V, false) })
+    else {
+        return false;
+    };
+    unsafe {
+        CGEventSetFlags(down.as_ptr(), K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventSetFlags(up.as_ptr(), K_CG_EVENT_FLAG_MASK_COMMAND);
+        CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr());
+        thread::sleep(Duration::from_millis(10));
+        CGEventPost(K_CG_HID_EVENT_TAP, up.as_ptr());
+    }
+    true
+}
+
+/// Uses macOS `AXUIElement` (`AXManualAccessibility` for Electron/Chromium IDEs) + TrackA's shared
+/// sidebar/tab geometric disambiguator (`select_best_session_ui_candidate`) to switch directly to
+/// the target conversation row inside a single-window multi-conversation IDE (Antigravity / Cursor / VS Code).
+fn try_switch_ax_ide_session_in_window(
+    pid: i32,
+    app_ax: AXUIElementRef,
+    win_ax: AXUIElementRef,
+    exe_norm: &str,
+    session_title_hint: &str,
+    workspace_matcher: Option<&str>,
+) -> bool {
+    if session_title_hint.trim().chars().count() < 4 || unsafe { AXIsProcessTrusted() } == 0 {
+        return false;
+    }
+
+    // Wake Chromium / Electron lazy Accessibility tree (`AXManualAccessibility = true`)
+    if let Some(k_manual) = cfstring_from_str("AXManualAccessibility") {
+        unsafe {
+            let _ = AXUIElementSetAttributeValue(app_ax, k_manual.as_ptr(), kCFBooleanTrue);
+        }
+    }
+
+    let (
+        Some(k_children),
+        Some(k_role),
+        Some(k_title),
+        Some(k_desc),
+        Some(k_value),
+        Some(k_pos),
+        Some(k_size),
+        Some(k_press),
+        Some(k_confirm),
+    ) = (
+        cfstring_from_str("AXChildren"),
+        cfstring_from_str("AXRole"),
+        cfstring_from_str("AXTitle"),
+        cfstring_from_str("AXDescription"),
+        cfstring_from_str("AXValue"),
+        cfstring_from_str("AXPosition"),
+        cfstring_from_str("AXSize"),
+        cfstring_from_str("AXPress"),
+        cfstring_from_str("AXConfirm"),
+    ) else {
+        return false;
+    };
+
+    let Some(win_rect) = (unsafe { query_ax_rect(win_ax, k_pos.as_ptr(), k_size.as_ptr()) }) else {
+        return false;
+    };
+    let (wl, wt, wr, wb) = win_rect;
+    let ww = wr - wl;
+    let wh = wb - wt;
+    if ww <= 100 || wh <= 100 {
+        return false;
+    }
+
+    let left_prune_limit = wl + ((ww * 30) / 100).clamp(280, 500);
+    let right_prune_limit = wr - ((ww * 32) / 100).clamp(300, 540);
+    let top_prune_limit = wt + 125;
+
+    struct ArenaNode {
+        elem: CfOwned,
+        parent: Option<usize>,
+        rect: Option<(i32, i32, i32, i32)>,
+        is_interactive: bool,
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(550);
+
+    for attempt in 0..3 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some(win_retained) = CfOwned::new(unsafe { CFRetain(win_ax) }) else {
+            return false;
+        };
+        let mut arena: Vec<ArenaNode> = Vec::with_capacity(256);
+        arena.push(ArenaNode {
+            elem: win_retained,
+            parent: None,
+            rect: Some(win_rect),
+            is_interactive: false,
+        });
+
+        let mut queue: std::collections::VecDeque<(usize, u8)> = std::collections::VecDeque::new();
+        queue.push_back((0, 0));
+
+        let mut cands: Vec<SessionUiCandidate> = Vec::new();
+        let mut cand_arena_idx: Vec<usize> = Vec::new();
+        let mut interactive_seen: usize = 0;
+
+        while let Some((node_idx, depth)) = queue.pop_front() {
+            if std::time::Instant::now() >= deadline || arena.len() >= 1100 {
+                break;
+            }
+            let elem_ptr = arena[node_idx].elem.as_ptr();
+
+            let mut children_ref: CFTypeRef = ptr::null();
+            let rc = unsafe {
+                AXUIElementCopyAttributeValue(elem_ptr, k_children.as_ptr(), &mut children_ref)
+            };
+            if rc != K_AX_ERROR_SUCCESS || children_ref.is_null() {
+                continue;
+            }
+            let _children_guard = CfOwned::new(children_ref);
+            let count = unsafe {
+                if CFGetTypeID(children_ref) == CFArrayGetTypeID() {
+                    CFArrayGetCount(children_ref)
+                } else {
+                    0
+                }
+            };
+
+            for i in 0..count {
+                if arena.len() >= 1100 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let child = unsafe { CFArrayGetValueAtIndex(children_ref, i) };
+                if child.is_null() {
+                    continue;
+                }
+                let role =
+                    unsafe { query_ax_string_attr(child, k_role.as_ptr()) }.unwrap_or_default();
+                let is_editor = matches!(
+                    role.as_str(),
+                    "AXTextArea" | "AXTextField" | "AXComboBox"
+                );
+                let is_interactive = matches!(
+                    role.as_str(),
+                    "AXButton"
+                        | "AXRow"
+                        | "AXOutlineRow"
+                        | "AXCell"
+                        | "AXRadioButton"
+                        | "AXTabGroup"
+                        | "AXLink"
+                        | "AXMenuItem"
+                        | "AXPopUpButton"
+                );
+                if is_interactive {
+                    interactive_seen += 1;
+                }
+
+                let rect_opt = unsafe { query_ax_rect(child, k_pos.as_ptr(), k_size.as_ptr()) };
+                let Some(retained) = CfOwned::new(unsafe { CFRetain(child) }) else {
+                    continue;
+                };
+                let cur_idx = arena.len();
+                arena.push(ArenaNode {
+                    elem: retained,
+                    parent: Some(node_idx),
+                    rect: rect_opt,
+                    is_interactive,
+                });
+
+                if let Some(rect) = rect_opt {
+                    let label = unsafe {
+                        query_ax_string_attr(child, k_title.as_ptr())
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                query_ax_string_attr(child, k_desc.as_ptr())
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                if role == "AXStaticText" {
+                                    query_ax_string_attr(child, k_value.as_ptr())
+                                        .filter(|s| !s.trim().is_empty())
+                                } else {
+                                    None
+                                }
+                            })
+                    }
+                    .unwrap_or_default();
+
+                    if label.trim().chars().count() >= 4 {
+                        let rect_outside_win =
+                            rect.3 <= wt || rect.1 >= wb || rect.2 <= wl || rect.0 >= wr;
+                        let zone_opt = if !rect_outside_win {
+                            classify_ide_ui_zone(exe_norm, win_rect, rect)
+                        } else if is_in_left_sidebar_column(win_rect, rect) {
+                            Some(IdeUiZone::SidebarOrTab)
+                        } else {
+                            None
+                        };
+                        if let Some(zone) = zone_opt {
+                            cands.push(SessionUiCandidate {
+                                label,
+                                zone,
+                                rect,
+                                is_interactive,
+                                is_editor,
+                                is_offscreen: rect_outside_win,
+                            });
+                            cand_arena_idx.push(cur_idx);
+                        }
+                    }
+                }
+
+                if !is_editor && depth < 16 {
+                    // Geometric subtree pruning: skip descending into huge middle editor/chat-body
+                    // containers that cannot overlap the top tab strip or left/right sidebars.
+                    let should_descend = match rect_opt {
+                        Some((el, et, er, eb)) if er > el && eb > et => {
+                            let overlaps_top = et <= top_prune_limit;
+                            let overlaps_left = el <= left_prune_limit;
+                            let overlaps_right =
+                                exe_norm != "antigravity" && er >= right_prune_limit;
+                            overlaps_top || overlaps_left || overlaps_right
+                        }
+                        _ => true,
+                    };
+                    if should_descend {
+                        queue.push_back((cur_idx, depth + 1));
+                    }
+                }
+            }
+        }
+
+        if let Some(best_cand_idx) =
+            select_best_session_ui_candidate(&cands, session_title_hint, workspace_matcher)
+        {
+            let chosen_rect = cands[best_cand_idx].rect;
+            let mut chain_indices: Vec<usize> = Vec::with_capacity(4);
+            let mut walk = Some(cand_arena_idx[best_cand_idx]);
+            for _ in 0..4 {
+                let Some(idx) = walk else {
+                    break;
+                };
+                if idx == 0 {
+                    break;
+                }
+                if let Some(r) = arena[idx].rect {
+                    if (r.3 - r.1) > 150 {
+                        break;
+                    }
+                }
+                chain_indices.push(idx);
+                walk = arena[idx].parent;
+            }
+
+            unsafe {
+                raise_specific_ax_window(pid, win_ax);
+            }
+            thread::sleep(Duration::from_millis(45));
+
+            let title_before =
+                unsafe { query_ax_string_attr(win_ax, k_title.as_ptr()) }.unwrap_or_default();
+            let hint_lower = session_title_hint.trim().to_ascii_lowercase();
+
+            let mut action_ok = false;
+            for &idx in &chain_indices {
+                let ptr = arena[idx].elem.as_ptr();
+                let rc_press = unsafe { AXUIElementPerformAction(ptr, k_press.as_ptr()) };
+                if rc_press == K_AX_ERROR_SUCCESS {
+                    action_ok = true;
+                    break;
+                }
+                if arena[idx].is_interactive {
+                    let rc_conf = unsafe { AXUIElementPerformAction(ptr, k_confirm.as_ptr()) };
+                    if rc_conf == K_AX_ERROR_SUCCESS {
+                        action_ok = true;
+                        break;
+                    }
+                }
+            }
+
+            if action_ok {
+                if exe_norm == "antigravity"
+                    && !title_before.to_ascii_lowercase().contains(&hint_lower)
+                {
+                    thread::sleep(Duration::from_millis(85));
+                    let title_after = unsafe { query_ax_string_attr(win_ax, k_title.as_ptr()) }
+                        .unwrap_or_default();
+                    if title_after != title_before
+                        || title_after.to_ascii_lowercase().contains(&hint_lower)
+                    {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+
+            // Fallback for React `<div onClick>` sidebar items: foreground-verified, hit-tested left click
+            // on the title-safe left third of the row (avoiding right-edge hover action icons), then restore cursor.
+            let ew = chosen_rect.2 - chosen_rect.0;
+            let eh = chosen_rect.3 - chosen_rect.1;
+            if ew >= 4 && eh >= 4 && eh <= 140 {
+                let safe_dx = (ew / 3).clamp(6, 72).min(ew - 2);
+                let cx = chosen_rect.0 + safe_dx;
+                let cy = chosen_rect.1 + eh / 2;
+                if cx > wl + 2 && cx < wr - 2 && cy > wt + 2 && cy < wb - 2 {
+                    if send_macos_left_click_at(cx, cy, pid) {
+                        return true;
+                    }
+                }
+            }
+            return action_ok;
+        }
+
+        // Wait briefly for Electron/Chromium lazy AX hydration on first enable
+        if interactive_seen <= 6
+            && attempt < 2
+            && std::time::Instant::now() + Duration::from_millis(140) < deadline
+        {
+            thread::sleep(Duration::from_millis(130));
+            continue;
+        }
+        break;
+    }
+
     false
 }
 
@@ -1906,14 +2428,47 @@ impl PlatformBridge for MacosPlatformBridge {
     }
 
     fn hide_pill_window(&self, raw_window_handle: usize) -> Result<(), PlatformError> {
+        PILL_KEY_INPUT_ENABLED.store(false, Ordering::Release);
         if raw_window_handle == 0 {
             return Ok(());
         }
         track_pill_handle(None);
         let _ = run_on_main_sync(move || unsafe {
             let ns_win = raw_window_handle as *mut AnyObject;
+            let is_key: Bool = msg_send![ns_win, isKeyWindow];
+            if is_key.as_bool() {
+                let _: () = msg_send![ns_win, resignKeyWindow];
+            }
             let nil: *const AnyObject = ptr::null();
             let _: () = msg_send![ns_win, orderOut: nil];
+        });
+        Ok(())
+    }
+
+    fn set_pill_key_input_enabled(
+        &self,
+        raw_window_handle: usize,
+        enabled: bool,
+    ) -> Result<(), PlatformError> {
+        PILL_KEY_INPUT_ENABLED.store(enabled, Ordering::Release);
+        if raw_window_handle == 0 {
+            return Ok(());
+        }
+        let _ = run_on_main_sync(move || unsafe {
+            let ns_win = raw_window_handle as *mut AnyObject;
+            let vis: Bool = msg_send![ns_win, isVisible];
+            if !vis.as_bool() {
+                return;
+            }
+            if enabled {
+                let _: () = msg_send![ns_win, makeKeyWindow];
+                focus_webview_first_responder_main(ns_win);
+            } else {
+                let is_key: Bool = msg_send![ns_win, isKeyWindow];
+                if is_key.as_bool() {
+                    let _: () = msg_send![ns_win, resignKeyWindow];
+                }
+            }
         });
         Ok(())
     }
@@ -2051,51 +2606,163 @@ impl PlatformBridge for MacosPlatformBridge {
             }
         }
 
-        // iTerm2 / Terminal.app multi-tab selection via safe AppleScript argv (zero string interpolation!)
-        if (app_hint.eq_ignore_ascii_case("iTerm2") || app_hint.eq_ignore_ascii_case("Terminal"))
+        // iTerm2 / Terminal.app multi-tab selection via safe AppleScript argv (iterates all prioritized needles!)
+        if (app_hint.eq_ignore_ascii_case("iTerm")
+            || app_hint.eq_ignore_ascii_case("iTerm2")
+            || app_hint.eq_ignore_ascii_case("Terminal"))
             && !needles.is_empty()
         {
-            let needle = &needles[0];
-            let script = if app_hint.eq_ignore_ascii_case("iTerm2") {
-                "on run argv\nset q to item 1 of argv\ntell application \"iTerm2\"\nrepeat with w in windows\nrepeat with t in tabs of w\nrepeat with s in sessions of t\nif (name of s) contains q then\nselect t\nselect w\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
+            let script = if app_hint.eq_ignore_ascii_case("Terminal") {
+                "on run argv\ntell application \"Terminal\"\nrepeat with q in argv\nset needle to contents of q\nrepeat with w in windows\nrepeat with t in tabs of w\nif (custom title of t) contains needle or (name of w) contains needle then\nset selected of t to true\nset index of w to 1\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
             } else {
-                "on run argv\nset q to item 1 of argv\ntell application \"Terminal\"\nrepeat with w in windows\nrepeat with t in tabs of w\nif (custom title of t) contains q or (name of w) contains q then\nset selected of t to true\nset index of w to 1\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
+                "on run argv\ntell application \"iTerm2\"\nrepeat with q in argv\nset needle to contents of q\nrepeat with w in windows\nrepeat with t in tabs of w\nrepeat with s in sessions of t\nif (name of s) contains needle then\nselect t\nselect w\nactivate\nreturn \"ok\"\nend if\nend repeat\nend repeat\nend repeat\nend repeat\nend tell\nreturn \"miss\"\nend run"
             };
             if let Ok(out) = Command::new("/usr/bin/osascript")
-                .args(["-e", script, "--", needle])
+                .args(["-e", script, "--"])
+                .args(&needles)
                 .output()
             {
-                if out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).trim() == "ok"
-                {
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "ok" {
                     return Ok(FocusOutcome::FocusedExactSession);
                 }
             }
         }
 
         let running = list_running_regular_apps();
+        let ancestor_pids = target
+            .agent_pid
+            .map(collect_ancestor_pids_libproc)
+            .unwrap_or_default();
 
-        // Tier 1: Exact session/workspace window match via in-process AXUIElement (`AXRaise`)
-        for (idx, needle) in needles.iter().enumerate() {
-            let is_session_needle = idx == 0 && target.session_title_hint.is_some();
-            if !app_hint.is_empty() {
+        // Tier 1: Deterministic multi-window AX scoring (`score_window_candidate`) + Electron/IDE
+        // in-window conversation sidebar switching (`try_switch_ax_ide_session_in_window`)
+        if unsafe { AXIsProcessTrusted() } != 0 {
+            struct AxWinCand {
+                score: u32,
+                pid: i32,
+                exe_norm: String,
+                title: String,
+                app_ax: CfOwned,
+                win_ax: CfOwned,
+            }
+
+            let mut scored_wins: Vec<AxWinCand> = Vec::new();
+            if let (Some(k_windows), Some(k_title)) =
+                (cfstring_from_str("AXWindows"), cfstring_from_str("AXTitle"))
+            {
                 for app in &running {
-                    if app_matches_hint(&app.name, &app.bundle_id, app_hint)
-                        && try_raise_ax_window_for_pid(app.pid, needle)
-                    {
-                        return Ok(if pane_switched || is_session_needle {
-                            FocusOutcome::FocusedExactSession
+                    let matches_app = (!app_hint.is_empty()
+                        && app_matches_hint(&app.name, &app.bundle_id, app_hint))
+                        || is_known_dev_app(&app.name, &app.bundle_id)
+                        || ancestor_pids.contains(&(app.pid as u32));
+                    if !matches_app {
+                        continue;
+                    }
+                    let Some(app_ax) = CfOwned::new(unsafe { AXUIElementCreateApplication(app.pid) })
+                    else {
+                        continue;
+                    };
+                    let mut wins_ref: CFTypeRef = ptr::null();
+                    let rc = unsafe {
+                        AXUIElementCopyAttributeValue(
+                            app_ax.as_ptr(),
+                            k_windows.as_ptr(),
+                            &mut wins_ref,
+                        )
+                    };
+                    if rc != K_AX_ERROR_SUCCESS || wins_ref.is_null() {
+                        continue;
+                    }
+                    let _wins_guard = CfOwned::new(wins_ref);
+                    let count = unsafe {
+                        if CFGetTypeID(wins_ref) == CFArrayGetTypeID() {
+                            CFArrayGetCount(wins_ref)
                         } else {
-                            FocusOutcome::FocusedExactWindow
-                        });
+                            0
+                        }
+                    };
+                    let exe_norm = normalize_app_identity(normalize_macos_app_name(&app.name));
+                    for idx in 0..count {
+                        let win = unsafe { CFArrayGetValueAtIndex(wins_ref, idx) };
+                        if win.is_null() {
+                            continue;
+                        }
+                        let title = unsafe { query_ax_string_attr(win, k_title.as_ptr()) }
+                            .unwrap_or_default();
+                        let hwnd = synthetic_window_id(app.pid as u32, &title);
+                        let sc = score_window_candidate(
+                            &WindowCandidate {
+                                hwnd,
+                                pid: app.pid as u32,
+                                exe_lower: &exe_norm,
+                                title: &title,
+                            },
+                            target,
+                            &ancestor_pids,
+                        );
+                        if sc == 0 {
+                            continue;
+                        }
+                        if let (Some(app_ret), Some(win_ret)) = (
+                            CfOwned::new(unsafe { CFRetain(app_ax.as_ptr()) }),
+                            CfOwned::new(unsafe { CFRetain(win) }),
+                        ) {
+                            scored_wins.push(AxWinCand {
+                                score: sc,
+                                pid: app.pid,
+                                exe_norm: exe_norm.clone(),
+                                title,
+                                app_ax: app_ret,
+                                win_ax: win_ret,
+                            });
+                        }
                     }
                 }
             }
-            for app in &running {
-                if is_known_dev_app(&app.name, &app.bundle_id)
-                    && try_raise_ax_window_for_pid(app.pid, needle)
-                {
-                    return Ok(if pane_switched || is_session_needle {
+
+            scored_wins.sort_by(|a, b| b.score.cmp(&a.score));
+
+            let session_hint_opt = target
+                .session_title_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.chars().count() >= 4);
+
+            // 1a) Try exact session-level switch on top-scoring IDE windows first
+            if let Some(st_hint) = session_hint_opt {
+                let st_lower = st_hint.to_ascii_lowercase();
+                for cand in scored_wins.iter().take(3) {
+                    if cand.title.to_ascii_lowercase().contains(&st_lower) && cand.score >= 380 {
+                        unsafe {
+                            raise_specific_ax_window(cand.pid, cand.win_ax.as_ptr());
+                        }
+                        return Ok(FocusOutcome::FocusedExactSession);
+                    }
+                    if is_integrated_terminal_ide(&cand.exe_norm)
+                        && try_switch_ax_ide_session_in_window(
+                            cand.pid,
+                            cand.app_ax.as_ptr(),
+                            cand.win_ax.as_ptr(),
+                            &cand.exe_norm,
+                            st_hint,
+                            target.workspace_matcher.as_deref(),
+                        )
+                    {
+                        return Ok(FocusOutcome::FocusedExactSession);
+                    }
+                }
+            }
+
+            // 1b) Otherwise raise highest-scoring exact workspace/HWND/ancestor window
+            if let Some(best) = scored_wins.first() {
+                if best.score >= 300 {
+                    unsafe {
+                        raise_specific_ax_window(best.pid, best.win_ax.as_ptr());
+                    }
+                    let exact_session = pane_switched
+                        || session_hint_opt
+                            .is_some_and(|st| best.title.to_ascii_lowercase().contains(&st.to_ascii_lowercase()));
+                    return Ok(if exact_session {
                         FocusOutcome::FocusedExactSession
                     } else {
                         FocusOutcome::FocusedExactWindow
@@ -2186,24 +2853,11 @@ impl PlatformBridge for MacosPlatformBridge {
         let app_ok = expected_host_app
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .is_some_and(|exp| {
-                let fg_low = fg.app_name.to_ascii_lowercase();
-                let exp_low = normalize_macos_app_name(exp).to_ascii_lowercase();
-                fg_low == exp_low
-                    || (crate::is_terminal_exe(&fg_low) && crate::is_terminal_exe(&exp_low))
-            });
+            .is_some_and(|exp| app_matches_hint(&fg.app_name, "", exp));
         if !app_ok {
             return Ok(false);
         }
-        let ok = Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to keystroke \"v\" using command down",
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        Ok(ok)
+        Ok(send_macos_cmd_v())
     }
 
     fn focus_foreground_window(&self, target: &ForegroundInfo) -> Result<bool, PlatformError> {
@@ -2294,6 +2948,20 @@ impl PlatformBridge for MacosPlatformBridge {
             .map_err(|e| PlatformError::WindowOp(format!("pbcopy 退出异常: {e}")))?;
         Ok(st.success())
     }
+
+    fn user_idle_secs(&self) -> Option<u64> {
+        let secs = unsafe {
+            CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_ANY_INPUT_EVENT_TYPE,
+            )
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            Some(secs.floor() as u64)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2380,6 +3048,14 @@ mod tests {
         assert!(!pill_panel_class().is_null());
         assert!(!drawer_panel_class().is_null());
         assert_ne!(pill_panel_class(), drawer_panel_class());
+
+        // Pill panel must default to non-key (`0`) and toggle cleanly ONLY while inline input is active
+        PILL_KEY_INPUT_ENABLED.store(false, Ordering::Release);
+        assert_eq!(pill_panel_can_become_key(ptr::null_mut(), ptr::null()), 0);
+        PILL_KEY_INPUT_ENABLED.store(true, Ordering::Release);
+        assert_eq!(pill_panel_can_become_key(ptr::null_mut(), ptr::null()), 1);
+        PILL_KEY_INPUT_ENABLED.store(false, Ordering::Release);
+        assert_eq!(pill_panel_can_become_key(ptr::null_mut(), ptr::null()), 0);
     }
 
     #[test]
@@ -2388,8 +3064,9 @@ mod tests {
         let frame = top_left_rect_to_appkit_rect(1080.0, 2000, 90, 110, 38);
         let (x, y, w, h) = appkit_window_frame_to_top_left(1080.0, frame);
         assert_eq!((x, y, w, h), (2000.0, 90.0, 110.0, 38.0));
-        // CGEvent cursor query should succeed cleanly without Accessibility prompts
+        // CGEvent cursor & idle queries should succeed cleanly without Accessibility prompts
         assert!(query_cursor_top_left_cg().is_some());
+        assert!(MacosPlatformBridge.user_idle_secs().is_some());
     }
 
     #[test]

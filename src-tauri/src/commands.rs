@@ -411,10 +411,17 @@ pub(crate) async fn cmd_send_quick_reply(
         Some("focus_and_stage") => true,
         _ => cap.default_route != tracka_protocol::QuickReplyRoute::HeadlessResume,
     };
-    if will_focus_window && !state.drawer_pinned.load(Ordering::Relaxed) {
-        if let Some(drawer) = app.get_webview_window("drawer") {
-            let _ = drawer.hide();
-            let _ = app.emit("drawer:visibility_changed", false);
+    if will_focus_window {
+        if let Some(pill) = app.get_webview_window("pill") {
+            if let Some(handle) = native_window_handle(&pill) {
+                let _ = state.platform.set_pill_key_input_enabled(handle, false);
+            }
+        }
+        if !state.drawer_pinned.load(Ordering::Relaxed) {
+            if let Some(drawer) = app.get_webview_window("drawer") {
+                let _ = drawer.hide();
+                let _ = app.emit("drawer:visibility_changed", false);
+            }
         }
     }
 
@@ -841,6 +848,9 @@ pub(crate) fn cmd_set_pill_island_bounds(
     let Some(pill) = app.get_webview_window("pill") else {
         return Err("未找到胶囊窗口".to_string());
     };
+    if let Some(handle) = native_window_handle(&pill) {
+        let _ = state.platform.set_pill_key_input_enabled(handle, false);
+    }
     if !pill_is_visible(&pill, state.platform.as_ref()) {
         show_pill_silently(&app, &state.engine, state.platform.as_ref());
     }
@@ -955,6 +965,9 @@ pub(crate) fn cmd_restore_pill_resting_bounds(
     let Some(pill) = app.get_webview_window("pill") else {
         return Err("未找到胶囊窗口".to_string());
     };
+    if let Some(handle) = native_window_handle(&pill) {
+        let _ = state.platform.set_pill_key_input_enabled(handle, false);
+    }
 
     let settings = state.engine.get_settings();
     let scale = window_coord_scale(&pill);
@@ -1069,6 +1082,23 @@ pub(crate) fn cmd_restore_pill_resting_bounds(
         notch_width: dock_info.notch_width,
         notch_height: dock_info.notch_height,
     })
+}
+
+#[tauri::command]
+pub(crate) fn cmd_set_pill_key_input(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    if let Some(pill) = app.get_webview_window("pill") {
+        if let Some(handle) = native_window_handle(&pill) {
+            state
+                .platform
+                .set_pill_key_input_enabled(handle, enabled)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

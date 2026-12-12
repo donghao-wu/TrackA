@@ -21,6 +21,8 @@ pub use matching::{
     score_terminal_tab_title, score_window_candidate, select_best_session_ui_candidate,
     select_unique_session_match, IdeUiZone, SessionUiCandidate, WindowCandidate,
 };
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use matching::{is_integrated_terminal_ide, normalize_app_identity};
 pub use vault::{
     create_credential_vault, mask_api_key, CredentialVault, MemoryVault,
     CURSOR_SESSION_COOKIE_SLOT, LLM_API_KEY_SLOT, MOBILE_FEISHU_SECRET_SLOT,
@@ -111,6 +113,15 @@ pub trait PlatformBridge: Send + Sync {
         Ok(())
     }
     fn hide_pill_window(&self, _raw_window_handle: usize) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    /// Temporarily enables or disables keyboard focus routing into the non-activating pill window
+    /// (used on macOS `NSPanel` only while an inline Dynamic Island text input is open).
+    fn set_pill_key_input_enabled(
+        &self,
+        _raw_window_handle: usize,
+        _enabled: bool,
+    ) -> Result<(), PlatformError> {
         Ok(())
     }
     /// Shows and focuses the drawer window on the current Space without triggering an OS Space switch

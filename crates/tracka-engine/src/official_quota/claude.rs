@@ -189,7 +189,7 @@ fn load_claude_oauth_credentials() -> Option<(String, Option<String>)> {
     #[cfg(target_os = "macos")]
     {
         use std::process::{Command, Stdio};
-        if let Ok(out) = Command::new("security")
+        if let Ok(out) = Command::new("/usr/bin/security")
             .args([
                 "find-generic-password",
                 "-s",

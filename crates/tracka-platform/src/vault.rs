@@ -7,7 +7,7 @@ pub const LLM_API_KEY_SLOT: &str = "llm_api_key";
 pub const MOBILE_FEISHU_SECRET_SLOT: &str = "mobile_feishu_app_secret";
 pub const MOBILE_WEBHOOK_SECRET_SLOT: &str = "mobile_webhook_secret";
 pub const CURSOR_SESSION_COOKIE_SLOT: &str = "cursor_session_cookie";
-const MAX_API_KEY_BYTES: usize = 2048;
+const MAX_API_KEY_BYTES: usize = 4096;
 
 /// OS-native encrypted credential storage abstraction (PRD v0.2 M1 / Phase 10).
 /// API keys are NEVER written into `settings.json`, SQLite, or frontend localStorage.
@@ -55,7 +55,7 @@ fn validate_slot_and_secret(slot: &str, secret: Option<&str>) -> Result<(), Plat
         }
         if trimmed.len() > MAX_API_KEY_BYTES {
             return Err(PlatformError::WindowOp(
-                "API Key 长度超出安全上限 (2 KB)".to_string(),
+                "API Key 长度超出安全上限 (4 KB)".to_string(),
             ));
         }
         if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {

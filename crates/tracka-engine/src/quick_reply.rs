@@ -217,8 +217,16 @@ fn kill_child_process_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
+        // Send SIGTERM to the entire detached process group first (`-pgid`), then direct PID fallback
+        let neg_pgid = format!("-{pid}");
         let pid_str = pid.to_string();
-        let _ = Command::new("kill")
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &neg_pgid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/bin/kill")
             .args(["-TERM", &pid_str])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -603,6 +611,38 @@ impl QuickReplyManager {
                     _ => unreachable!(),
                 }
                 c.current_dir(ws_path);
+                #[cfg(unix)]
+                {
+                    // macOS `.app` bundles launched via Finder/Login Items inherit a minimal PATH
+                    // (`/usr/bin:/bin:/usr/sbin:/sbin`), causing `#!/usr/bin/env node` CLI shebangs
+                    // (`claude`, `codex`, `gemini`) to fail unless the resolved binary directory is in PATH.
+                    let mut path_dirs: Vec<PathBuf> = Vec::new();
+                    if let Some(bin_dir) = exe.parent() {
+                        path_dirs.push(bin_dir.to_path_buf());
+                    }
+                    for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+                        let p = PathBuf::from(extra);
+                        if !path_dirs.contains(&p) {
+                            path_dirs.push(p);
+                        }
+                    }
+                    if let Some(home) = env::var_os("HOME") {
+                        let local_bin = PathBuf::from(home).join(".local").join("bin");
+                        if !path_dirs.contains(&local_bin) {
+                            path_dirs.push(local_bin);
+                        }
+                    }
+                    if let Some(existing) = env::var_os("PATH") {
+                        for dir in env::split_paths(&existing) {
+                            if !dir.as_os_str().is_empty() && !path_dirs.contains(&dir) {
+                                path_dirs.push(dir);
+                            }
+                        }
+                    }
+                    if let Ok(joined) = env::join_paths(path_dirs) {
+                        c.env("PATH", joined);
+                    }
+                }
                 c
             }
         };
@@ -616,6 +656,11 @@ impl QuickReplyManager {
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         let mut child = cmd
