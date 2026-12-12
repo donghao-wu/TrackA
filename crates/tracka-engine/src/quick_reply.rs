@@ -62,6 +62,30 @@ pub fn extract_raw_cli_session_id(agent: &AgentKind, session_id: &str) -> Option
 /// get session-accurate jumping without waiting for fresh hooks.
 pub fn build_enriched_focus_target(session: &SessionRecord) -> HostWindowRef {
     let mut hw = session.host_window.clone();
+    if session.agent == AgentKind::Cursor {
+        // Cursor hooks often execute via a transient shell (`powershell.exe` / `cmd.exe`);
+        // always normalize host_app to Cursor so we focus the running Cursor 3.0 Agents App window!
+        let has_cursor_app = hw
+            .host_app
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("cursor"));
+        if !has_cursor_app {
+            hw.host_app = Some(if cfg!(windows) {
+                "Cursor.exe".to_string()
+            } else {
+                "Cursor".to_string()
+            });
+        }
+        // CRITICAL (Cursor 3.0 Glass): Never trigger `cursor://file/<workspace>` on session jump,
+        // because that URI forces Cursor to open a Classic IDE Editor Window instead of Agents App!
+        if hw
+            .deep_link_uri
+            .as_deref()
+            .is_some_and(|u| u.to_ascii_lowercase().starts_with("cursor://file/"))
+        {
+            hw.deep_link_uri = None;
+        }
+    }
     if hw.workspace_matcher.is_none() && !session.project_name.trim().is_empty() {
         hw.workspace_matcher = Some(session.project_name.clone());
     }
@@ -74,24 +98,19 @@ pub fn build_enriched_focus_target(session: &SessionRecord) -> HostWindowRef {
     if hw.workspace_ancestors.is_empty() {
         hw.workspace_ancestors = workspace_ancestors_from_path(session.workspace_path.as_deref());
     }
-    if hw.deep_link_uri.is_none() {
+    if hw.deep_link_uri.is_none() && session.agent != AgentKind::Cursor {
         if let Some(ref wp) = session.workspace_path {
             let norm = wp.replace('\\', "/");
             let clean = norm.trim_start_matches('/');
             if !clean.is_empty() && !matches!(session.environment, EnvContext::Wsl { .. }) {
-                let candidate = match session.agent {
-                    AgentKind::Cursor => Some(format!("cursor://file/{clean}")),
-                    _ => hw.host_app.as_deref().and_then(|app| {
-                        let lower = app.to_ascii_lowercase();
-                        if lower.contains("cursor") {
-                            Some(format!("cursor://file/{clean}"))
-                        } else if lower == "code.exe" || lower == "code" || lower.contains("visual studio code") {
-                            Some(format!("vscode://file/{clean}"))
-                        } else {
-                            None
-                        }
-                    }),
-                };
+                let candidate = hw.host_app.as_deref().and_then(|app| {
+                    let lower = app.to_ascii_lowercase();
+                    if lower == "code.exe" || lower == "code" || lower.contains("visual studio code") {
+                        Some(format!("vscode://file/{clean}"))
+                    } else {
+                        None
+                    }
+                });
                 if let Some(uri) = candidate {
                     if tracka_platform::is_allowed_deep_link_uri(&uri) {
                         hw.deep_link_uri = Some(uri);

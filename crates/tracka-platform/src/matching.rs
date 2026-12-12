@@ -215,6 +215,16 @@ fn app_identity_compatible(cand_exe: &str, expected_host: &str) -> bool {
     c == e || (is_terminal_exe(&c) && is_terminal_exe(&e))
 }
 
+/// Recognizes Cursor 3.0 Glass Agents Window ("Agent App") titles (`"Cursor"`, `"Agents"`,
+/// `"Cursor Agents"`, `"Agents - Cursor"`) as distinct from Classic IDE editor windows (`"<folder> - Cursor"`).
+pub fn is_cursor_agents_window_title(title: &str) -> bool {
+    let norm = title.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "cursor" | "agents" | "cursor agents" | "agents - cursor" | "cursor - agents"
+    )
+}
+
 /// Deterministically scores a visible OS window against a session's `HostWindowRef`.
 /// Higher score = stronger match (`>= 500` exact window/session match, `100` app-only fallback, `0` unrelated).
 pub fn score_window_candidate(
@@ -275,6 +285,11 @@ pub fn score_window_candidate(
     if app_compat {
         if session_title_hit {
             score = score.max(740);
+        }
+        // Cursor 3.0 Glass Agents Window ("Agent App") hosts multi-workspace conversations under
+        // bare `"Cursor"` / `"Agents"` titles; prefer it over generic Classic IDE folder windows (580).
+        if cand_norm == "cursor" && is_cursor_agents_window_title(cand.title) {
+            score = score.max(640);
         }
         if ws_hit {
             score = score.max(580);

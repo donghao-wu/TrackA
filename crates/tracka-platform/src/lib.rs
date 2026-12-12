@@ -17,9 +17,10 @@ pub use geometry::{
 pub use matching::{
     build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
     foreground_matches_session, foreground_matches_session_ex, is_allowed_deep_link_uri,
-    is_in_left_sidebar_column, is_terminal_exe, parse_valid_terminal_pane,
-    score_terminal_tab_title, score_window_candidate, select_best_session_ui_candidate,
-    select_unique_session_match, IdeUiZone, SessionUiCandidate, WindowCandidate,
+    is_cursor_agents_window_title, is_in_left_sidebar_column, is_terminal_exe,
+    parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
+    select_best_session_ui_candidate, select_unique_session_match, IdeUiZone,
+    SessionUiCandidate, WindowCandidate,
 };
 pub use vault::{
     create_credential_vault, mask_api_key, CredentialVault, MemoryVault,

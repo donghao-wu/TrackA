@@ -50,6 +50,24 @@ fn clear_turn_baseline(session_id: &str) {
     }
 }
 
+fn canonical_cursor_host_app() -> String {
+    if cfg!(windows) {
+        "Cursor.exe".to_string()
+    } else {
+        "Cursor".to_string()
+    }
+}
+
+fn sanitize_host_app_for_agent(agent: &AgentKind, raw: Option<String>) -> Option<String> {
+    if *agent == AgentKind::Cursor {
+        return match raw {
+            Some(ref s) if s.to_ascii_lowercase().contains("cursor") => raw,
+            _ => Some(canonical_cursor_host_app()),
+        };
+    }
+    raw
+}
+
 fn build_cursor_deep_link(workspace_path: &str) -> String {
     let normalized = workspace_path
         .trim()
@@ -190,7 +208,7 @@ pub fn apply_normalized_event(
                 status_reason: None,
                 host_window: HostWindowRef {
                     agent_pid: ev.agent_pid,
-                    host_app: ev.host_app.clone(),
+                    host_app: sanitize_host_app_for_agent(&ev.agent, ev.host_app.clone()),
                     workspace_matcher: Some(project_name.clone()),
                     deep_link_uri,
                     session_title_hint: ev.native_summary_title.clone(),
@@ -242,7 +260,7 @@ pub fn apply_normalized_event(
     if let Some(pid) = ev.agent_pid {
         rec.host_window.agent_pid = Some(pid);
     }
-    if let Some(app) = ev.host_app {
+    if let Some(app) = sanitize_host_app_for_agent(&rec.agent, ev.host_app) {
         rec.host_window.host_app = Some(app);
     }
     if let Some(wp) = ev.workspace_path {

@@ -35,15 +35,15 @@ pub fn parse_cursor_session_input(raw: &str) -> Option<(String, Option<String>)>
     if let Some(rest) = s.strip_prefix("WorkosCursorSessionToken=") {
         s = rest.trim();
     }
-    if let Some((uid, jwt)) = s
+    if let Some((uid, tok)) = s
         .split_once("::")
         .or_else(|| s.split_once("%3A%3A"))
         .or_else(|| s.split_once("%3a%3a"))
     {
         let u = uid.trim();
-        let j = jwt.trim();
-        if !u.is_empty() && is_plaintext_jwt(j) {
-            return Some((j.to_string(), Some(format!("{u}%3A%3A{j}"))));
+        let t = tok.trim();
+        if !u.is_empty() && t.len() >= 16 && !t.chars().any(char::is_whitespace) {
+            return Some((t.to_string(), Some(format!("{u}%3A%3A{t}"))));
         }
     }
     if is_plaintext_jwt(s) {

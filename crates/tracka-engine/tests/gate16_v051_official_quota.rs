@@ -199,6 +199,96 @@ fn gate16_all_four_provider_parsers_and_security_allowlist() {
         normalize_http_proxy_url("127.0.0.1:7897").as_deref(),
         Some("http://127.0.0.1:7897")
     );
+
+    // 6. Opaque non-JWT WorkosCursorSessionToken accepted cleanly
+    let opaque = tracka_engine::official_quota::cursor::parse_cursor_session_input(
+        "user_01ABCDEF::curs_opaque_token_1234567890",
+    )
+    .expect("parse opaque cursor cookie");
+    assert_eq!(opaque.0, "curs_opaque_token_1234567890");
+    assert_eq!(
+        opaque.1.as_deref(),
+        Some("user_01ABCDEF%3A%3Acurs_opaque_token_1234567890")
+    );
+}
+
+#[test]
+fn gate16_cursor_jump_prefers_agents_app_and_never_opens_classic_ide_deep_link() {
+    use tracka_engine::build_enriched_focus_target;
+    use tracka_platform::{score_window_candidate, WindowCandidate};
+    use tracka_protocol::{ContextSnapshot, HostWindowRef, SessionFlags, SessionRecord, SessionStatus};
+
+    // Reproduce exact legacy poisoned SQLite row: powershell.exe + cursor://file/...
+    let poisoned = SessionRecord {
+        session_id: "cursor:C:/Users/wudon/.cursor".into(),
+        parent_session_id: None,
+        active_subagent_count: 0,
+        agent: AgentKind::Cursor,
+        environment: EnvContext::WindowsNative,
+        project_name: "Coding".into(),
+        session_title: Some("GitHub README writing skills".into()),
+        disambiguation_index: 0,
+        workspace_path: Some("D:/Coding".into()),
+        git_branch: None,
+        model_name: None,
+        status: SessionStatus::Completed,
+        approval_confidence: None,
+        risk_level: None,
+        status_reason: None,
+        host_window: HostWindowRef {
+            agent_pid: Some(35064),
+            host_app: Some("powershell.exe".into()),
+            workspace_matcher: Some("Coding".into()),
+            deep_link_uri: Some("cursor://file/D:/Coding".into()),
+            session_title_hint: None,
+            workspace_ancestors: vec!["Coding".into()],
+            last_window_hwnd: None,
+            terminal_pane_id: None,
+        },
+        transcript_path: None,
+        transcript_offset: 0,
+        latest_context_tokens: 0,
+        total_session_tokens: 0,
+        memory_anchor: None,
+        context: ContextSnapshot::default(),
+        flags: SessionFlags::default(),
+        nag_sent: false,
+        created_at_ms: 1000,
+        turn_started_at_ms: None,
+        status_changed_at_ms: 1000,
+        last_heartbeat_at_ms: 1000,
+    };
+
+    let target = build_enriched_focus_target(&poisoned);
+    // Heals shell wrapper host_app -> Cursor and strips cursor://file/ deep-link!
+    assert!(target
+        .host_app
+        .as_deref()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("cursor"));
+    assert!(target.deep_link_uri.is_none());
+
+    // When BOTH Cursor 3.0 Agents Window ("Cursor") and Classic IDE ("Coding - Cursor") are open,
+    // Agents Window (640) strictly outranks generic Classic IDE folder match (580)!
+    let agents_win = WindowCandidate {
+        hwnd: 1001,
+        pid: 10,
+        exe_lower: "cursor.exe",
+        title: "Cursor",
+    };
+    let ide_win = WindowCandidate {
+        hwnd: 1002,
+        pid: 11,
+        exe_lower: "cursor.exe",
+        title: "Coding - Cursor",
+    };
+    let sc_agents = score_window_candidate(&agents_win, &target, &[]);
+    let sc_ide = score_window_candidate(&ide_win, &target, &[]);
+    assert!(
+        sc_agents > sc_ide,
+        "expected Cursor Agents App ({sc_agents}) > Classic IDE ({sc_ide})"
+    );
 }
 
 /// Optional live probe against local host credentials (never runs in normal CI; prints zero secrets).

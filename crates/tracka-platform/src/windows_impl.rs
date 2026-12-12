@@ -955,7 +955,11 @@ impl PlatformBridge for Win32PlatformBridge {
                 truncate_diag_label(&win.title, 40)
             ));
 
-            if score < 300 {
+            let is_agent_app_window = matches!(
+                win.exe_lower.as_str(),
+                "cursor.exe" | "antigravity.exe"
+            );
+            if score < 300 && !is_agent_app_window {
                 if let Some(ref uri) = target.deep_link_uri {
                     if open_uri_via_shell(uri) {
                         diag.push("outcome=OpenedViaDeepLink".to_string());
@@ -1055,12 +1059,38 @@ impl PlatformBridge for Win32PlatformBridge {
             return Ok(outcome);
         }
 
-        // Tier 4: No matching open window found — try workspace deep-link URI
+        // Tier 4: No matching open window found — try workspace deep-link URI,
+        // or for Cursor launch Cursor.exe directly (no folder arg) so Cursor 3.0 opens Agents Window!
         if let Some(ref uri) = target.deep_link_uri {
             if open_uri_via_shell(uri) {
                 diag.push("outcome=OpenedViaDeepLink(tier4)".to_string());
                 write_last_jump_diag(&diag);
                 return Ok(FocusOutcome::OpenedViaDeepLink);
+            }
+        }
+        if target
+            .host_app
+            .as_deref()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("cursor"))
+        {
+            if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                let cursor_exe = std::path::PathBuf::from(local_appdata)
+                    .join("Programs")
+                    .join("cursor")
+                    .join("Cursor.exe");
+                if cursor_exe.is_file() {
+                    if std::process::Command::new(&cursor_exe)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
+                        diag.push("outcome=OpenedCursorAgentApp(tier4)".to_string());
+                        write_last_jump_diag(&diag);
+                        return Ok(FocusOutcome::OpenedViaDeepLink);
+                    }
+                }
             }
         }
 
