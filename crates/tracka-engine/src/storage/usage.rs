@@ -707,6 +707,8 @@ impl SessionStore {
             window_hours: clamped_hours,
             overall,
             by_agent,
+            official_sync_enabled: false,
+            official: Vec::new(),
         })
     }
 }

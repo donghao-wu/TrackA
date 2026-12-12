@@ -187,13 +187,35 @@ impl MobileShared {
 
     fn format_quota_footer(&self) -> Option<String> {
         let q = self.engine.get_quota_radar().ok()?;
+        let live_official: Vec<String> = q
+            .official
+            .iter()
+            .filter(|o| o.source != "unavailable")
+            .filter_map(|o| {
+                let p = o.primary.as_ref()?;
+                let rem = p
+                    .remaining_ms
+                    .map(|ms| format!(" ({} 重置)", format_duration_short_ms(ms)))
+                    .unwrap_or_default();
+                Some(format!(
+                    "{} {} {:.0}%{}",
+                    o.agent.display_name(),
+                    p.label,
+                    p.used_pct,
+                    rem
+                ))
+            })
+            .collect();
+        if !live_official.is_empty() {
+            return Some(format!("官方额度: {}", live_official.join(" · ")));
+        }
         let o = &q.overall;
         if o.block_tokens == 0 && !o.active {
             return None;
         }
         let rem = format_duration_short_ms(o.remaining_ms);
         Some(format!(
-            "{}h 窗口 {:.0}% · 速率 {}/m · {} 后重置",
+            "{}h 估算 {:.0}% · 速率 {}/m · {} 后重置",
             q.window_hours,
             o.utilization_pct,
             format_compact_tokens(o.burn_rate_tokens_per_min.round() as u64),

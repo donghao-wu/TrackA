@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="发布版本 v0.5.0"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.1-18181b?style=flat-square&labelColor=0e0f12" alt="发布版本 v0.5.1"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="支持平台：Windows、macOS、WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="技术栈：Tauri v2、Rust、React 19">
-  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 项工作区测试通过">
+  <img src="https://img.shields.io/badge/tests-136%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="136 项工作区测试通过">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT 开源协议">
 </p>
 
@@ -55,7 +55,7 @@ TrackA 作为你的**被动式外部工作记忆与注意力路由器**，零抢
   - 空闲 CLI 会话优先支持无感后台 `--resume` 续聊；活跃窗口采用前台二次核验后安全粘贴（`Ctrl+V` / `Cmd+V`，绝不盲按回车），并支持自定义 6 条快捷短语。
 
 ### 3. 5 小时滚动配额雷达、Token 账本与实时 Git Diff
-- **5 小时滚动配额与燃烧率雷达**：自动按 5 小时滚动窗口切分本地 Token 账本，实时展示重置倒计时、近 15 分钟消耗速率、触顶时间预测及本地 30 天 p95 校准基线（支持按 Agent 手动自定义上限），并在 **用量** 标签页与 **胶囊悬停速览** 底部同步呈现。
+- **官方实时额度同步与本地 5h 速率雷达**：可选开启 **Codex CLI**（`wham/usage` + 本地日志回退）、**Claude Code**（v2.1.80+ 零外网 `statusLine` 捕获 + OAuth 接口）、**Cursor**（`GetCurrentPeriodUsage` / 系统凭据库 Session Token）与 **Gemini CLI**（`retrieveUserQuota`）官方真实剩余额度与重置倒计时，同时保留本地 5 小时燃烧率雷达（在 **用量** 页与 **胶囊悬停速览** 同步呈现）。
 - **跨平台精准 Token 账本**：在独立 **用量（Usage）** 标签页中统一去重核算 Claude Code、Antigravity、Codex CLI 与 Gemini CLI 的输入、输出及缓存命中 Token（支持原生与 WSL2 启动自动 30 天回填）。
 - **上下文膨胀预警**：会话上下文达到 `120K / 160K` 阈值时主动提示，支持一键压缩生成高密度接力 Prompt。
 - **按需实时 Git Diff 与跨会话视图**：5 秒缓存的 `git diff --numstat` 与未追踪文件统计、40 行密钥脱敏内联 Diff 预览、白名单 IDE 文件深链、跨会话文件修改冲突检测，以及多会话接力 Markdown 与每日/每周研发日报。
@@ -119,7 +119,7 @@ TrackA/
 # 1. 安装前端依赖
 npm install
 
-# 2. 构建零 Tokio 钩子二进制并运行全部 128 项工作区测试
+# 2. 构建零 Tokio 钩子二进制并运行全部 136 项工作区测试
 cargo build --release -p tracka-hook
 cargo test --workspace
 

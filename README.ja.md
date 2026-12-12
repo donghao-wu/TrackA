@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.5.0"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.1-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.5.1"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="対応プラットフォーム：Windows、macOS、WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="技術スタック：Tauri v2、Rust、React 19">
-  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 テスト通過">
+  <img src="https://img.shields.io/badge/tests-136%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="136 テスト通過">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT ライセンス">
 </p>
 
@@ -55,7 +55,7 @@ TrackA は **非侵襲な外部ワーキングメモリと注意ルーター** �
   - 待機中の CLI セッションは裏側で `--resume` 継続、稼働中ウィンドウは前面ウィンドウ再検証後に安全ペースト（`Ctrl+V` / `Cmd+V`、自動 Enter なし）を実行。定型フレーズは最大 6 件編集可能です。
 
 ### 3. 5 時間ローリング配額レーダー・Token 台帳・即時 Git Diff
-- **5 時間ローリング配額＆バーンレートレーダー**: ローカルログを 5 時間ブロック単位で自動集計し、リセット残り時間、直近 15 分バーンレート、上限到達予測、および 30 日 p95 校正・カスタム上限オーバーライドを **Usage** タブと **ホバー速覧** フッターに表示。
+- **公式リアルタイム配額同期＆ローカル 5h レーダー**：任意有効化で **Codex CLI**・**Claude Code**（v2.1.80+ `statusLine` ゼロ外部通信取得＋OAuth API）・**Cursor**・**Gemini CLI** の公式残量％とリセット残り時間をリアルタイム表示しつつ、ローカル 5 時間バーンレートレーダーも併用可能。
 - **複数 Agent 横断の精密 Token 集計**: Claude Code、Antigravity、Codex CLI、Gemini CLI の入力・出力・キャッシュ読込トークンを重複なく正規化集計（Native / WSL2 30 日分バックフィル対応）。
 - **コンテキスト膨張アラート＆即時 Git Diff**: `120K / 160K` 警告、5 秒キャッシュの `git diff --numstat`・40 行秘匿除去 Diff プレビュー、IDE ディープリンク、ファイル編集衝突検知、および日報・引き継ぎ Markdown 出力を搭載。
 
@@ -118,7 +118,7 @@ TrackA/
 # 1. フロントエンド依存関係をインストール
 npm install
 
-# 2. Zero-Tokio フック CLI をビルドし、全 128 テストを検証
+# 2. Zero-Tokio フック CLI をビルドし、全 136 テストを検証
 cargo build --release -p tracka-hook
 cargo test --workspace
 

@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.0-18181b?style=flat-square&labelColor=0e0f12" alt="Release v0.5.0"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.1-18181b?style=flat-square&labelColor=0e0f12" alt="Release v0.5.1"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="Platforms: Windows, macOS, WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="Built with Tauri v2, Rust, and React 19">
-  <img src="https://img.shields.io/badge/tests-128%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="128 workspace tests passing">
+  <img src="https://img.shields.io/badge/tests-136%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="136 workspace tests passing">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT License">
 </p>
 
@@ -55,7 +55,7 @@ TrackA acts as a **passive external working memory and attention router** with z
   - Reply inline via headless `--resume` continuation for idle CLI sessions, or foreground-verified focus-and-paste (`Ctrl+V` / `Cmd+V`, never blind Enter), backed by customizable preset phrases.
 
 ### 3. 5-Hour Rolling Quota Radar, Token Telemetry & Live Git Diff
-- **5-hour rolling quota & burn-rate radar**: Automatically partitions local transcript turns into rolling 5-hour quota blocks, displays reset countdown, trailing 15-minute burn rate, projected cap-hit warning, and local 30-day p95 calibration with custom per-agent cap overrides (surfaced in both **Usage** and the **Hover Peek** footer).
+- **Official real-time quota sync & 5h local radar**: Opt-in real-time official quota sync for **Codex CLI** (`chatgpt.com/backend-api/wham/usage` + rollout log fallback), **Claude Code** (v2.1.80+ zero-network `statusLine` capture + OAuth API), **Cursor** (`GetCurrentPeriodUsage` / OS-vault session token), and **Gemini CLI** (`retrieveUserQuota`), paired with the local 5-hour rolling token & 15-minute burn-rate radar (surfaced in both **Usage** and **Hover Peek**).
 - **Exact cross-platform token ledger**: Normalized disjoint input, output, and cache-read token accounting across Claude Code, Antigravity, Codex CLI, and Gemini CLI (native + WSL2 with 30-day startup backfill) inside the dedicated **Usage** tab.
 - **Context bloat guard**: Flags sessions crossing `120K` / `160K` context tokens and generates compact handoff prompts for fresh sessions.
 - **On-demand live Git diff & cross-session briefs**: 5-second cached `git diff --numstat` + untracked file stats, 40-line secret-scrubbed inline unified diff preview, allowlisted IDE file deep-links, cross-session file collision detection, and one-click Markdown handoffs or Daily/Weekly digests.
@@ -119,7 +119,7 @@ After launching TrackA, open **Integrations & Settings** (`Ctrl+4` / `⌘+4`) an
 # 1. Install frontend dependencies
 npm install
 
-# 2. Build the zero-Tokio hook relay & verify all 128 workspace tests
+# 2. Build the zero-Tokio hook relay & verify all 136 workspace tests
 cargo build --release -p tracka-hook
 cargo test --workspace
 

@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  formatAgentLabel,
   formatElapsed,
   formatTokenCompact,
   getSessionDisplayTitle,
   hasDistinctProjectBadge,
   isActionableSession,
   isRunningSession,
+  type OfficialProviderQuota,
   type QuotaRadarSnapshot,
   type SessionRecord,
   type SessionSummaryCounts,
@@ -233,54 +235,87 @@ export function IslandPeekCard({
       )}
 
       {/* Footer */}
-      <div
-        className="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5"
-        style={{ borderColor: "var(--hairline)" }}
-      >
-        {quotaRadar?.overall.active ? (
-          <span
-            className="font-mono-tabular text-hud-2xs truncate"
-            style={{
-              color:
-                quotaRadar.overall.utilization_pct >= 85
-                  ? "var(--st-error)"
-                  : quotaRadar.overall.utilization_pct >= 65
-                    ? "var(--st-wait)"
-                    : "var(--ink-3)",
-            }}
+      {(() => {
+        const topOfficial: OfficialProviderQuota | null =
+          (quotaRadar?.official ?? [])
+            .filter((o) => o.source !== "unavailable" && o.primary)
+            .sort(
+              (a, b) =>
+                (b.primary?.used_pct ?? 0) - (a.primary?.used_pct ?? 0),
+            )[0] ?? null;
+        return (
+          <div
+            className="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5"
+            style={{ borderColor: "var(--hairline)" }}
           >
-            {quotaRadar.window_hours}h 窗 {Math.round(quotaRadar.overall.utilization_pct)}% · 剩{" "}
-            {formatRemainingDuration(
-              quotaRadar.overall.reset_at_ms
-                ? Math.max(0, quotaRadar.overall.reset_at_ms - nowMs)
-                : quotaRadar.overall.remaining_ms,
+            {topOfficial && topOfficial.primary ? (
+              <span
+                className="font-mono-tabular text-hud-2xs truncate"
+                style={{
+                  color:
+                    topOfficial.primary.used_pct >= 85
+                      ? "var(--st-error)"
+                      : topOfficial.primary.used_pct >= 65
+                        ? "var(--st-wait)"
+                        : "var(--st-done)",
+                }}
+              >
+                {formatAgentLabel(topOfficial.agent)}{" "}
+                {topOfficial.primary.label}{" "}
+                {Math.round(topOfficial.primary.used_pct)}%
+                {topOfficial.primary.reset_at_ms
+                  ? ` · 剩 ${formatRemainingDuration(
+                      Math.max(0, topOfficial.primary.reset_at_ms - nowMs),
+                    )}`
+                  : ""}
+              </span>
+            ) : quotaRadar?.overall.active ? (
+              <span
+                className="font-mono-tabular text-hud-2xs truncate"
+                style={{
+                  color:
+                    quotaRadar.overall.utilization_pct >= 85
+                      ? "var(--st-error)"
+                      : quotaRadar.overall.utilization_pct >= 65
+                        ? "var(--st-wait)"
+                        : "var(--ink-3)",
+                }}
+              >
+                本地 {quotaRadar.window_hours}h{" "}
+                {Math.round(quotaRadar.overall.utilization_pct)}% · 剩{" "}
+                {formatRemainingDuration(
+                  quotaRadar.overall.reset_at_ms
+                    ? Math.max(0, quotaRadar.overall.reset_at_ms - nowMs)
+                    : quotaRadar.overall.remaining_ms,
+                )}
+                {quotaRadar.overall.burn_rate_tokens_per_min > 0
+                  ? ` · ${formatTokenCompact(quotaRadar.overall.burn_rate_tokens_per_min)}/m`
+                  : ""}
+              </span>
+            ) : (
+              <span className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
+                点击任意会话秒跳窗口
+              </span>
             )}
-            {quotaRadar.overall.burn_rate_tokens_per_min > 0
-              ? ` · ${formatTokenCompact(quotaRadar.overall.burn_rate_tokens_per_min)}/m`
-              : ""}
-          </span>
-        ) : (
-          <span className="text-hud-2xs" style={{ color: "var(--ink-3)" }}>
-            点击任意会话秒跳窗口
-          </span>
-        )}
-        <button
-          type="button"
-          data-pill-no-drag
-          onClick={(e) => {
-            e.stopPropagation();
-            handleOpenDrawer();
-          }}
-          className="hud-btn text-hud-xs cursor-pointer rounded px-2.5 py-0.5 font-medium"
-          style={{
-            background: "var(--accent-soft)",
-            color: "var(--accent)",
-            border: "1px solid var(--accent-border)",
-          }}
-        >
-          打开完整面板
-        </button>
-      </div>
+            <button
+              type="button"
+              data-pill-no-drag
+              onClick={(e) => {
+                e.stopPropagation();
+                handleOpenDrawer();
+              }}
+              className="hud-btn text-hud-xs cursor-pointer rounded px-2.5 py-0.5 font-medium"
+              style={{
+                background: "var(--accent-soft)",
+                color: "var(--accent)",
+                border: "1px solid var(--accent-border)",
+              }}
+            >
+              打开完整面板
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }

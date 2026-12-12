@@ -248,7 +248,7 @@ impl ureq::Resolver for PinnedResolver {
     }
 }
 
-fn shared_native_tls_connector() -> Result<Arc<ureq::native_tls::TlsConnector>, String> {
+pub(crate) fn shared_native_tls_connector() -> Result<Arc<ureq::native_tls::TlsConnector>, String> {
     static TLS_CONNECTOR: OnceLock<Result<Arc<ureq::native_tls::TlsConnector>, String>> =
         OnceLock::new();
     TLS_CONNECTOR

@@ -21,6 +21,7 @@ use crate::llm::{
     build_session_sampling_context, generate_memory_anchor, generate_smart_handoff_prompt,
     should_auto_summarize_status, test_llm_connection,
 };
+use crate::official_quota::OfficialQuotaManager;
 use crate::quick_reply::{QuickReplyManager, QuickReplyStatusCallback};
 use crate::storage::{HookBackupRecord, SessionStore, StorageError};
 use crate::synthesis::{
@@ -54,7 +55,8 @@ use tracka_adapters::{
 };
 use tracka_platform::{
     create_credential_vault, mask_api_key, parse_valid_terminal_pane, CredentialVault,
-    PlatformBridge, LLM_API_KEY_SLOT, MOBILE_FEISHU_SECRET_SLOT, MOBILE_WEBHOOK_SECRET_SLOT,
+    PlatformBridge, CURSOR_SESSION_COOKIE_SLOT, LLM_API_KEY_SLOT, MOBILE_FEISHU_SECRET_SLOT,
+    MOBILE_WEBHOOK_SECRET_SLOT,
 };
 use tracka_protocol::{
     drain_spool_envelopes_in, is_valid_identifier, now_epoch_ms, AgentKind, ApprovalConfidence,
@@ -126,6 +128,7 @@ struct CoreShared {
     quick_reply: QuickReplyManager,
     telemetry_scan_running: AtomicBool,
     git_diff_cache: Mutex<GitDiffCache>,
+    official_quota: OfficialQuotaManager,
     llm_queue: (Mutex<VecDeque<(String, Instant)>>, Condvar),
     llm_stop: AtomicBool,
 }
@@ -513,6 +516,19 @@ impl CoreShared {
     }
 
     fn handle_raw_envelope(&self, envelope: &RawHookEnvelope) {
+        // Zero-network passive official quota capture from Claude Code v2.1.80+ statusLine / hooks
+        if envelope.agent == AgentKind::ClaudeCode {
+            if let Some(q) = crate::official_quota::claude::parse_claude_statusline_rate_limits(
+                &envelope.stdin_json,
+                envelope.captured_at_ms.max(now_epoch_ms()),
+            ) {
+                self.official_quota.record_passive_quota(&self.store, q);
+            }
+            if envelope.raw_event_name.eq_ignore_ascii_case("StatusLine") {
+                return;
+            }
+        }
+
         let Ok(adapters_guard) = self.adapters.read() else {
             return;
         };
@@ -740,6 +756,8 @@ impl TrackaEngine {
         let _ = auto_archive_inactive_sessions(&store, boot_ttl_hours, now_epoch_ms());
         let data_dir = config.ingest.data_dir.clone();
         let ingest = IngestServer::start(config.ingest)?;
+        let official_quota = OfficialQuotaManager::new();
+        official_quota.load_from_store(&store);
         let core = Arc::new(CoreShared {
             data_dir,
             custom_home_override: RwLock::new(None),
@@ -755,6 +773,7 @@ impl TrackaEngine {
             quick_reply: QuickReplyManager::new(),
             telemetry_scan_running: AtomicBool::new(false),
             git_diff_cache: Mutex::new(GitDiffCache::default()),
+            official_quota,
             llm_queue: (Mutex::new(VecDeque::with_capacity(LLM_QUEUE_CAPACITY)), Condvar::new()),
             llm_stop: AtomicBool::new(false),
         });
@@ -1548,14 +1567,87 @@ impl TrackaEngine {
 
     pub fn get_quota_radar(&self) -> Result<tracka_protocol::QuotaRadarSnapshot, String> {
         let settings = self.get_settings();
-        self.core
+        let now_ms = now_epoch_ms();
+        let mut snap = self
+            .core
             .store
             .query_quota_radar(
-                now_epoch_ms(),
+                now_ms,
                 settings.quota_window_hours,
                 &settings.quota_block_caps,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        snap.official_sync_enabled = settings.official_quota_sync_enabled;
+        snap.official = self
+            .core
+            .official_quota
+            .snapshot_cached(&settings, now_ms);
+        Ok(snap)
+    }
+
+    pub fn refresh_official_quota(
+        &self,
+        force: bool,
+    ) -> Result<tracka_protocol::QuotaRadarSnapshot, String> {
+        let settings = self.get_settings();
+        let official = self.core.official_quota.refresh_enabled(
+            &self.core.store,
+            &self.core.vault,
+            &settings,
+            force,
+        );
+        let now_ms = now_epoch_ms();
+        let mut snap = self
+            .core
+            .store
+            .query_quota_radar(
+                now_ms,
+                settings.quota_window_hours,
+                &settings.quota_block_caps,
+            )
+            .map_err(|e| e.to_string())?;
+        snap.official_sync_enabled = settings.official_quota_sync_enabled;
+        snap.official = official;
+        Ok(snap)
+    }
+
+    pub fn get_cursor_quota_token_status(&self) -> LlmKeyStatus {
+        let backend = self.core.vault.backend_name().to_string();
+        match self.core.vault.get_api_key(CURSOR_SESSION_COOKIE_SLOT) {
+            Ok(Some(secret)) if !secret.trim().is_empty() => LlmKeyStatus {
+                configured: true,
+                masked_hint: Some(mask_api_key(&secret)),
+                backend,
+            },
+            _ => LlmKeyStatus {
+                configured: false,
+                masked_hint: None,
+                backend,
+            },
+        }
+    }
+
+    pub fn set_cursor_quota_token(&self, token: &str) -> Result<LlmKeyStatus, String> {
+        let trimmed = token.trim();
+        if crate::official_quota::cursor::parse_cursor_session_input(trimmed).is_none() {
+            return Err(
+                "格式无效：请粘贴完整的 WorkosCursorSessionToken（user_xxx::eyJ...）或 Cursor JWT"
+                    .to_string(),
+            );
+        }
+        self.core
+            .vault
+            .set_api_key(CURSOR_SESSION_COOKIE_SLOT, trimmed)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_cursor_quota_token_status())
+    }
+
+    pub fn clear_cursor_quota_token(&self) -> Result<LlmKeyStatus, String> {
+        self.core
+            .vault
+            .delete_api_key(CURSOR_SESSION_COOKIE_SLOT)
+            .map_err(|e| e.to_string())?;
+        Ok(self.get_cursor_quota_token_status())
     }
 
     pub fn adapters_dir(&self) -> PathBuf {

@@ -762,13 +762,51 @@ pub struct AgentQuotaWindow {
     pub historical_p95_block_tokens: u64,
 }
 
-/// Full local rolling quota & burn-rate snapshot returned to HUD and mobile `/status` (v0.5 M2).
+/// Single official rate-limit / quota window bucket returned by an AI provider (v0.5.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWindowBucket {
+    pub label: String,
+    pub used_pct: f64,
+    #[serde(default)]
+    pub reset_at_ms: Option<i64>,
+    #[serde(default)]
+    pub remaining_ms: Option<u64>,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Official real-time quota status captured for a specific AI coding platform (v0.5.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficialProviderQuota {
+    pub agent: AgentKind,
+    /// `"official_api" | "official_statusline" | "official_rollout_log" | "unavailable"`
+    pub source: String,
+    #[serde(default)]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub primary: Option<QuotaWindowBucket>,
+    #[serde(default)]
+    pub secondary: Option<QuotaWindowBucket>,
+    #[serde(default)]
+    pub extra_label: Option<String>,
+    pub fetched_at_ms: i64,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Full local rolling quota & official real-time quota snapshot returned to HUD and mobile `/status` (v0.5 / v0.5.1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaRadarSnapshot {
     pub generated_at_ms: i64,
     pub window_hours: u32,
     pub overall: AgentQuotaWindow,
     pub by_agent: Vec<AgentQuotaWindow>,
+    #[serde(default)]
+    pub official_sync_enabled: bool,
+    #[serde(default)]
+    pub official: Vec<OfficialProviderQuota>,
 }
 
 /// Write-only credential vault status for Mobile Bridge secrets (v0.5 M3).

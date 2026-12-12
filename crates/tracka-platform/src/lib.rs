@@ -22,8 +22,9 @@ pub use matching::{
     select_unique_session_match, IdeUiZone, SessionUiCandidate, WindowCandidate,
 };
 pub use vault::{
-    create_credential_vault, mask_api_key, CredentialVault, MemoryVault, LLM_API_KEY_SLOT,
-    MOBILE_FEISHU_SECRET_SLOT, MOBILE_WEBHOOK_SECRET_SLOT,
+    create_credential_vault, mask_api_key, CredentialVault, MemoryVault,
+    CURSOR_SESSION_COOKIE_SLOT, LLM_API_KEY_SLOT, MOBILE_FEISHU_SECRET_SLOT,
+    MOBILE_WEBHOOK_SECRET_SLOT,
 };
 
 use serde::{Deserialize, Serialize};

@@ -473,6 +473,38 @@ pub(crate) fn cmd_get_quota_radar(
 }
 
 #[tauri::command]
+pub(crate) async fn cmd_refresh_official_quota(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<QuotaRadarSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    let force_flag = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || engine.refresh_official_quota(force_flag))
+        .await
+        .map_err(|e| format!("同步官方额度异常: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_cursor_quota_token_status(state: State<'_, AppState>) -> LlmKeyStatus {
+    state.engine.get_cursor_quota_token_status()
+}
+
+#[tauri::command]
+pub(crate) fn cmd_set_cursor_quota_token(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<LlmKeyStatus, String> {
+    state.engine.set_cursor_quota_token(&token)
+}
+
+#[tauri::command]
+pub(crate) fn cmd_clear_cursor_quota_token(
+    state: State<'_, AppState>,
+) -> Result<LlmKeyStatus, String> {
+    state.engine.clear_cursor_quota_token()
+}
+
+#[tauri::command]
 pub(crate) fn cmd_get_session_transcript_tail(
     state: State<'_, AppState>,
     session_id: String,

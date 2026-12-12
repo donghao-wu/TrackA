@@ -171,6 +171,21 @@ pub struct AppSettings {
     /// Custom HTTPS webhook URL when `mobile_webhook_kind == "custom_webhook"` (SSRF-hardened).
     #[serde(default)]
     pub mobile_custom_webhook_url: String,
+    /// Opt-in official real-time quota sync for Codex / Claude / Cursor / Gemini (v0.5.1, default false).
+    #[serde(default)]
+    pub official_quota_sync_enabled: bool,
+    /// Enabled provider keys for official quota sync (`"codex_cli" | "claude_code" | "cursor" | "gemini_cli"`).
+    #[serde(default = "default_official_quota_providers")]
+    pub official_quota_providers: Vec<String>,
+}
+
+fn default_official_quota_providers() -> Vec<String> {
+    vec![
+        "codex_cli".to_string(),
+        "claude_code".to_string(),
+        "cursor".to_string(),
+        "gemini_cli".to_string(),
+    ]
 }
 
 fn default_quota_window_hours() -> u32 {
@@ -570,6 +585,17 @@ impl AppSettings {
             .chars()
             .take(1024)
             .collect();
+        let allowed_quota_providers = ["codex_cli", "claude_code", "cursor", "gemini_cli"];
+        let mut clean_qp: Vec<String> = Vec::with_capacity(4);
+        for item in &self.official_quota_providers {
+            let norm = item.trim().to_ascii_lowercase();
+            if allowed_quota_providers.contains(&norm.as_str())
+                && !clean_qp.iter().any(|p| p == &norm)
+            {
+                clean_qp.push(norm);
+            }
+        }
+        self.official_quota_providers = clean_qp;
         let mut clean_presets: Vec<String> = Vec::with_capacity(6);
         for item in &self.quick_reply_presets {
             let trimmed: String = item
@@ -770,6 +796,8 @@ impl Default for AppSettings {
             mobile_webhook_kind: default_mobile_webhook_kind(),
             mobile_wxpusher_uid: String::new(),
             mobile_custom_webhook_url: String::new(),
+            official_quota_sync_enabled: false,
+            official_quota_providers: default_official_quota_providers(),
         }
     }
 }

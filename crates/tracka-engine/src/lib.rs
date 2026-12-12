@@ -9,6 +9,7 @@ pub mod handoff;
 pub mod ingest;
 pub mod llm;
 pub mod mobile;
+pub mod official_quota;
 pub mod quick_reply;
 pub mod session_title;
 pub mod storage;
@@ -39,6 +40,7 @@ pub use llm::{
 pub use handoff::{export_multi_session_handoff_markdown, export_session_handoff_markdown};
 pub use ingest::{IngestConfig, IngestServer, IngestStatsSnapshot};
 pub use mobile::{evaluate_push_policy, MobileBridgeManager};
+pub use official_quota::OfficialQuotaManager;
 pub use quick_reply::{
     build_enriched_focus_target, extract_raw_cli_session_id, validate_cli_resume_session_id,
     QuickReplyManager, QuickReplyStatusCallback,

@@ -211,6 +211,8 @@ export interface AppSettings {
   mobile_webhook_kind?: "off" | "wxpusher" | "serverchan" | "custom_webhook" | string;
   mobile_wxpusher_uid?: string;
   mobile_custom_webhook_url?: string;
+  official_quota_sync_enabled?: boolean;
+  official_quota_providers?: string[];
 }
 
 export interface UsageTotals {
@@ -471,11 +473,38 @@ export interface AgentQuotaWindow {
   historical_p95_block_tokens: number;
 }
 
+export interface QuotaWindowBucket {
+  label: string;
+  used_pct: number;
+  reset_at_ms?: number | null;
+  remaining_ms?: number | null;
+  detail?: string | null;
+}
+
+export interface OfficialProviderQuota {
+  agent: string | { custom: string };
+  source:
+    | "official_api"
+    | "official_statusline"
+    | "official_rollout_log"
+    | "unavailable"
+    | string;
+  plan_label?: string | null;
+  primary?: QuotaWindowBucket | null;
+  secondary?: QuotaWindowBucket | null;
+  extra_label?: string | null;
+  fetched_at_ms: number;
+  stale: boolean;
+  error?: string | null;
+}
+
 export interface QuotaRadarSnapshot {
   generated_at_ms: number;
   window_hours: number;
   overall: AgentQuotaWindow;
   by_agent: AgentQuotaWindow[];
+  official_sync_enabled?: boolean;
+  official?: OfficialProviderQuota[];
 }
 
 export interface MobileSecretStatus {
