@@ -68,6 +68,60 @@ fn sanitize_host_app_for_agent(agent: &AgentKind, raw: Option<String>) -> Option
     raw
 }
 
+fn is_cursor_hooks_dir_workspace(wp: &str) -> bool {
+    wp.replace('\\', "/")
+        .trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case(".cursor"))
+}
+
+/// If a Cursor session initially captured Cursor's own `~/.cursor` hooks directory (or no workspace),
+/// heals `workspace_path`, `project_name`, `host_window.workspace_matcher`, `workspace_ancestors`,
+/// `deep_link_uri`, and `git_branch` from Cursor 3.34+ Molten's `molten-search-index.sqlite`.
+pub fn heal_cursor_workspace_from_molten(rec: &mut SessionRecord) -> bool {
+    if rec.agent != AgentKind::Cursor {
+        return false;
+    }
+    let needs_ws = rec.workspace_path.is_none()
+        || rec.project_name.eq_ignore_ascii_case(".cursor")
+        || rec
+            .workspace_path
+            .as_deref()
+            .is_some_and(is_cursor_hooks_dir_workspace);
+    if !needs_ws {
+        return false;
+    }
+    let Some(meta) = crate::session_title::lookup_cursor_molten_metadata(rec) else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(ws) = meta.workspace {
+        if !is_cursor_hooks_dir_workspace(&ws) {
+            rec.project_name = project_name_from_workspace(Some(&ws));
+            rec.host_window.workspace_matcher = Some(rec.project_name.clone());
+            rec.host_window.workspace_ancestors = workspace_ancestors_from_path(Some(&ws));
+            rec.host_window.deep_link_uri = Some(build_cursor_deep_link(&ws));
+            if rec.context.goal_source == GoalSource::FallbackWorkspace {
+                rec.context.goal = Some(format!("{} 会话进行中", rec.project_name));
+            }
+            let host_wp = resolve_host_readable_path(&ws, &rec.environment);
+            rec.git_branch = read_git_branch(&host_wp.to_string_lossy()).or(meta.branch);
+            rec.workspace_path = Some(ws);
+            changed = true;
+        }
+    }
+    if let Some(title) = meta.title {
+        if rec.session_title.as_deref() != Some(title.as_str()) {
+            rec.session_title = Some(title.clone());
+            rec.host_window.session_title_hint = Some(title);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn build_cursor_deep_link(workspace_path: &str) -> String {
     let normalized = workspace_path
         .trim()
@@ -264,12 +318,23 @@ pub fn apply_normalized_event(
         rec.host_window.host_app = Some(app);
     }
     if let Some(wp) = ev.workspace_path {
-        if rec.workspace_path.is_none() {
+        let existing_is_cursor_hooks_dir = rec.agent == AgentKind::Cursor
+            && (rec.project_name.eq_ignore_ascii_case(".cursor")
+                || rec
+                    .workspace_path
+                    .as_deref()
+                    .is_some_and(is_cursor_hooks_dir_workspace));
+        let should_apply_wp = rec.workspace_path.is_none()
+            || (existing_is_cursor_hooks_dir && !is_cursor_hooks_dir_workspace(&wp));
+        if should_apply_wp {
             rec.project_name = project_name_from_workspace(Some(&wp));
             rec.host_window.workspace_matcher = Some(rec.project_name.clone());
             rec.host_window.workspace_ancestors = workspace_ancestors_from_path(Some(&wp));
             if rec.agent == AgentKind::Cursor {
                 rec.host_window.deep_link_uri = Some(build_cursor_deep_link(&wp));
+            }
+            if rec.context.goal_source == GoalSource::FallbackWorkspace {
+                rec.context.goal = Some(format!("{} 会话进行中", rec.project_name));
             }
             let host_wp = resolve_host_readable_path(&wp, &rec.environment);
             rec.git_branch = read_git_branch(&host_wp.to_string_lossy());
@@ -567,18 +632,19 @@ pub fn apply_normalized_event(
     }
 
     // Eagerly resolve native session name on initial creation or key turn milestones
-    if rec.parent_session_id.is_none()
-        && !rec.flags.archived
-        && (rec.session_title.is_none()
+    if rec.parent_session_id.is_none() && !rec.flags.archived {
+        let _ = heal_cursor_workspace_from_molten(&mut rec);
+        if rec.session_title.is_none()
             || matches!(
                 ev.status_transition,
                 Some(SessionStatus::Completed)
                     | Some(SessionStatus::WaitingApproval)
                     | Some(SessionStatus::WaitingInput)
-            ))
-    {
-        if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
-            rec.session_title = Some(native_title);
+            )
+        {
+            if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
+                rec.session_title = Some(native_title);
+            }
         }
     }
     if let Some(ref st) = rec.session_title {

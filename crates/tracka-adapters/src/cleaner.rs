@@ -409,6 +409,14 @@ pub fn normalize_workspace_path(raw: &str) -> String {
             return format!("{}:/{}", drive.to_ascii_uppercase(), &s[7..]);
         }
     }
+    // Strip leading `/` before Windows drive letters emitted by VS Code / Cursor URI paths (`/D:/Coding` -> `D:/Coding`)
+    if s.len() >= 3
+        && s.as_bytes()[0] == b'/'
+        && (s.as_bytes()[1] as char).is_ascii_alphabetic()
+        && s.as_bytes()[2] == b':'
+    {
+        s = s[1..].to_string();
+    }
     // Normalize Windows drive letter casing `d:/...` -> `D:/...`
     if s.len() >= 2 && s.as_bytes()[1] == b':' && (s.as_bytes()[0] as char).is_ascii_alphabetic() {
         let mut chars = s.chars();

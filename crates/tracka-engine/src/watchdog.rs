@@ -538,9 +538,16 @@ pub fn reconcile_active_sessions_with_ttl(
         if rec.parent_session_id.is_none()
             && (rec.session_title.is_none() || transcript_grew || (now_ms / 5_000) % 6 == 0)
         {
+            if crate::fsm::heal_cursor_workspace_from_molten(&mut rec) {
+                dirty = true;
+            }
             if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
                 if rec.session_title.as_deref() != Some(native_title.as_str()) {
-                    rec.session_title = Some(native_title);
+                    rec.session_title = Some(native_title.clone());
+                    rec.host_window.session_title_hint = Some(native_title);
+                    dirty = true;
+                } else if rec.host_window.session_title_hint.as_deref() != Some(native_title.as_str()) {
+                    rec.host_window.session_title_hint = Some(native_title);
                     dirty = true;
                 }
             }

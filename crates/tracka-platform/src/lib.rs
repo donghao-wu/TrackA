@@ -22,7 +22,7 @@ pub use matching::{
     select_best_session_ui_candidate, select_unique_session_match, IdeUiZone,
     SessionUiCandidate, WindowCandidate,
 };
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) use matching::{is_integrated_terminal_ide, normalize_app_identity};
 pub use vault::{
     create_credential_vault, mask_api_key, CredentialVault, MemoryVault,

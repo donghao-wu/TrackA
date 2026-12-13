@@ -66,6 +66,33 @@ impl CursorAdapter {
     }
 }
 
+fn is_cursor_config_dir_path(norm_path: &str) -> bool {
+    let trimmed = norm_path.trim().trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case(".cursor"))
+}
+
+fn extract_uuid_from_cursor_transcript_path(tp: &str) -> Option<String> {
+    let norm = tp.replace('\\', "/");
+    let file_stem = norm
+        .rsplit('/')
+        .next()?
+        .strip_suffix(".jsonl")
+        .or_else(|| norm.rsplit('/').next()?.strip_suffix(".json"))?;
+    let trimmed = file_stem.trim();
+    if trimmed.len() >= 16
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 impl AgentAdapter for CursorAdapter {
     fn kind(&self) -> AgentKind {
         AgentKind::Cursor
@@ -111,33 +138,85 @@ impl AgentAdapter for CursorAdapter {
     ) -> Result<Vec<NormalizedEvent>, AdapterError> {
         let j = &envelope.stdin_json;
 
-        let workspace_path = j
-            .get("workspace_roots")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
+        let transcript_path = j
+            .get("transcript_path")
+            .or_else(|| j.get("transcriptPath"))
             .and_then(Value::as_str)
-            .or_else(|| j.get("workspace").and_then(Value::as_str))
-            .or_else(|| j.get("cwd").and_then(Value::as_str))
-            .or(envelope.cwd.as_deref())
-            .map(normalize_workspace_path);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let ws_from_roots = j
+            .get("workspace_roots")
+            .or_else(|| j.get("workspaceRoots"))
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize_workspace_path)
+                    .find(|p| !p.is_empty() && !is_cursor_config_dir_path(p))
+                    .or_else(|| {
+                        arr.first()
+                            .and_then(Value::as_str)
+                            .map(normalize_workspace_path)
+                            .filter(|p| !p.is_empty())
+                    })
+            });
+        let ws_from_fields = j
+            .get("workspace")
+            .or_else(|| j.get("cwd"))
+            .and_then(Value::as_str)
+            .map(normalize_workspace_path)
+            .filter(|p| !p.is_empty());
+        let ws_from_env = envelope
+            .cwd
+            .as_deref()
+            .map(normalize_workspace_path)
+            .filter(|p| !p.is_empty());
+
+        // Prefer a real project workspace over Cursor's own `~/.cursor` hooks directory
+        let workspace_path = ws_from_roots
+            .as_ref()
+            .filter(|p| !is_cursor_config_dir_path(p))
+            .cloned()
+            .or_else(|| {
+                ws_from_fields
+                    .as_ref()
+                    .filter(|p| !is_cursor_config_dir_path(p))
+                    .cloned()
+            })
+            .or_else(|| {
+                ws_from_env
+                    .as_ref()
+                    .filter(|p| !is_cursor_config_dir_path(p))
+                    .cloned()
+            })
+            .or(ws_from_roots)
+            .or(ws_from_fields)
+            .or(ws_from_env);
 
         let raw_sid = j
             .get("conversation_id")
+            .or_else(|| j.get("conversationId"))
             .or_else(|| j.get("composer_id"))
+            .or_else(|| j.get("composerId"))
             .or_else(|| j.get("session_id"))
+            .or_else(|| j.get("sessionId"))
+            .or_else(|| j.get("chat_id"))
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                transcript_path
+                    .as_deref()
+                    .and_then(extract_uuid_from_cursor_transcript_path)
+            })
             .unwrap_or_else(|| {
                 workspace_path
                     .clone()
                     .unwrap_or_else(|| format!("pid-{}", envelope.client_pid))
             });
-
-        let transcript_path = j
-            .get("transcript_path")
-            .and_then(Value::as_str)
-            .map(str::to_string);
 
         let model_name = j.get("model").and_then(Value::as_str).map(str::to_string);
 
@@ -424,5 +503,63 @@ impl AgentAdapter for CursorAdapter {
 
         delta.new_offset = cur_offset;
         Ok(delta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cursor_normalize_hook_handles_uri_drive_paths_camelcase_ids_and_transcript_uuid() {
+        let adapter = CursorAdapter::new();
+
+        // 1) Leading-slash Windows drive path + camelCase `conversationId` + `.cursor` cwd avoided
+        let env1 = RawHookEnvelope {
+            agent: AgentKind::Cursor,
+            raw_event_name: "beforeSubmitPrompt".to_string(),
+            environment: EnvContext::WindowsNative,
+            cwd: Some(r"C:\Users\wudon\.cursor".to_string()),
+            client_pid: 1234,
+            parent_pid: Some(1000),
+            agent_pid: Some(1000),
+            host_app: Some("powershell.exe".to_string()),
+            captured_at_ms: 1_797_087_013_000,
+            stdin_truncated: false,
+            stdin_json: json!({
+                "conversationId": "7e77841c-500c-4fb1-acc4-98aec9cc2b11",
+                "workspace_roots": ["/D:/Coding/my_project"],
+                "prompt": "帮我重构一下标题解析"
+            }),
+        };
+        let evs1 = adapter.normalize_hook(&env1).unwrap();
+        assert_eq!(evs1.len(), 1);
+        assert_eq!(evs1[0].session_key, "cursor:7e77841c-500c-4fb1-acc4-98aec9cc2b11");
+        assert_eq!(evs1[0].workspace_path.as_deref(), Some("D:/Coding/my_project"));
+
+        // 2) Missing conversation_id falls back to UUID extracted from transcript_path (never `.cursor`!)
+        let env2 = RawHookEnvelope {
+            agent: AgentKind::Cursor,
+            raw_event_name: "postToolUse".to_string(),
+            environment: EnvContext::WindowsNative,
+            cwd: Some(r"C:\Users\wudon\.cursor".to_string()),
+            client_pid: 1235,
+            parent_pid: Some(1000),
+            agent_pid: Some(1000),
+            host_app: Some("Cursor.exe".to_string()),
+            captured_at_ms: 1_797_087_020_000,
+            stdin_truncated: false,
+            stdin_json: json!({
+                "workspace_roots": ["/c:/Users/wudon/.cursor"],
+                "cwd": "D:\\Coding\\my_project",
+                "transcript_path": "c:\\Users\\wudon\\.cursor\\projects\\d-Coding\\agent-transcripts\\eaef56a6-e9bf-4259-9ed4-f093d558c913\\eaef56a6-e9bf-4259-9ed4-f093d558c913.jsonl",
+                "tool_name": "ReadFile"
+            }),
+        };
+        let evs2 = adapter.normalize_hook(&env2).unwrap();
+        assert_eq!(evs2[0].session_key, "cursor:eaef56a6-e9bf-4259-9ed4-f093d558c913");
+        assert_eq!(evs2[0].workspace_path.as_deref(), Some("D:/Coding/my_project"));
+        assert_eq!(evs2[0].tool_summary.as_deref(), Some("ReadFile"));
     }
 }

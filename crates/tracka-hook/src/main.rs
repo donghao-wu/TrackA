@@ -16,7 +16,10 @@ use tracka_protocol::{
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
-const STDIN_READ_TIMEOUT_MS: u64 = 15;
+/// Cursor 3.34+ on Windows runs hooks via `Get-Content ... | & { $input | & "tracka-hook.exe" ... }`
+/// inside PowerShell, which starts `tracka-hook.exe` before piping JSON bytes (~40-150ms).
+/// A 400ms bounded guard wakes immediately on EOF while still preventing hangs on unclosed pipes.
+const STDIN_READ_TIMEOUT_MS: u64 = 400;
 const CONNECT_TIMEOUT_MS: u64 = 8;
 const WRITE_TIMEOUT_MS: u64 = 8;
 const READ_TIMEOUT_MS: u64 = 8;
@@ -492,14 +495,17 @@ fn read_stdin_payload() -> (serde_json::Value, bool) {
         buf.truncate(MAX_STDIN_BYTES);
     }
 
-    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+    // Strip optional UTF-8 BOM (PowerShell 5.1 occasionally prepends EF BB BF)
+    let json_slice: &[u8] = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&buf);
+
+    if json_slice.iter().all(|b| b.is_ascii_whitespace()) {
         return (serde_json::Value::Null, false);
     }
 
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
+    match serde_json::from_slice::<serde_json::Value>(json_slice) {
         Ok(val) => (val, truncated),
         Err(_) => {
-            let fallback = String::from_utf8_lossy(&buf).into_owned();
+            let fallback = String::from_utf8_lossy(json_slice).into_owned();
             (serde_json::Value::String(fallback), truncated)
         }
     }

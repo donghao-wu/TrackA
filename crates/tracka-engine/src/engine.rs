@@ -1948,9 +1948,16 @@ fn reconcile_subagent_links_and_ghosts(store: &SessionStore) {
         }
 
         if rec.parent_session_id.is_none() {
+            if crate::fsm::heal_cursor_workspace_from_molten(&mut rec) {
+                changed = true;
+            }
             if let Some(native_title) = crate::session_title::resolve_native_session_title(&rec) {
                 if rec.session_title.as_deref() != Some(native_title.as_str()) {
-                    rec.session_title = Some(native_title);
+                    rec.session_title = Some(native_title.clone());
+                    rec.host_window.session_title_hint = Some(native_title);
+                    changed = true;
+                } else if rec.host_window.session_title_hint.as_deref() != Some(native_title.as_str()) {
+                    rec.host_window.session_title_hint = Some(native_title);
                     changed = true;
                 }
             }

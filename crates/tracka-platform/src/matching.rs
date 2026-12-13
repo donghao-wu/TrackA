@@ -215,14 +215,15 @@ fn app_identity_compatible(cand_exe: &str, expected_host: &str) -> bool {
     c == e || (is_terminal_exe(&c) && is_terminal_exe(&e))
 }
 
-/// Recognizes Cursor 3.0 Glass Agents Window ("Agent App") titles (`"Cursor"`, `"Agents"`,
-/// `"Cursor Agents"`, `"Agents - Cursor"`) as distinct from Classic IDE editor windows (`"<folder> - Cursor"`).
+/// Recognizes Cursor 3.0+ Glass / Molten Agents Window ("Agent App") titles (`"Cursor"`, `"Agents"`,
+/// `"Cursor Agents"`, `"Agents - Cursor"`, `"Grok Build 3.x"`) as distinct from Classic IDE editor windows (`"<folder> - Cursor"`).
 pub fn is_cursor_agents_window_title(title: &str) -> bool {
     let norm = title.trim().to_ascii_lowercase();
     matches!(
         norm.as_str(),
-        "cursor" | "agents" | "cursor agents" | "agents - cursor" | "cursor - agents"
-    )
+        "cursor" | "agents" | "cursor agents" | "agents - cursor" | "cursor - agents" | "grok build"
+    ) || norm.starts_with("grok build ")
+        || norm.starts_with("cursor agents ")
 }
 
 /// Deterministically scores a visible OS window against a session's `HostWindowRef`.
@@ -845,5 +846,40 @@ mod tests {
             !foreground_matches_session(&fg_tab_a, Some("WindowsTerminal.exe"), "ProjectB"),
             "Background tab ProjectB in the same WindowsTerminal must NOT be suppressed!"
         );
+    }
+
+    #[test]
+    fn grok_build_molten_window_scores_as_cursor_agents_app_above_classic_ide() {
+        assert!(is_cursor_agents_window_title("Grok Build 3.34.14"));
+        assert!(is_cursor_agents_window_title("Cursor"));
+        assert!(!is_cursor_agents_window_title("my_project - Cursor"));
+
+        let target = HostWindowRef {
+            agent_pid: None,
+            host_app: Some("Cursor.exe".to_string()),
+            workspace_matcher: Some("my_project".to_string()),
+            deep_link_uri: None,
+            session_title_hint: None,
+            workspace_ancestors: vec!["my_project".to_string()],
+            last_window_hwnd: None,
+            terminal_pane_id: None,
+        };
+        let molten_win = WindowCandidate {
+            hwnd: 1,
+            pid: 100,
+            exe_lower: "cursor.exe",
+            title: "Grok Build 3.34.14",
+        };
+        let classic_ide_win = WindowCandidate {
+            hwnd: 2,
+            pid: 200,
+            exe_lower: "cursor.exe",
+            title: "my_project - Cursor",
+        };
+        let molten_score = score_window_candidate(&molten_win, &target, &[]);
+        let classic_score = score_window_candidate(&classic_ide_win, &target, &[]);
+        assert_eq!(molten_score, 640);
+        assert_eq!(classic_score, 600);
+        assert!(molten_score > classic_score);
     }
 }
