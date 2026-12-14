@@ -125,6 +125,12 @@ pub trait PlatformBridge: Send + Sync {
     ) -> Result<(), PlatformError> {
         Ok(())
     }
+    /// Runs a synchronous non-activating mouse-drag loop until the primary mouse button is released.
+    /// Returns `Ok(true)` when handled natively (macOS 125Hz CoreGraphics loop, avoiding `NSApp.currentEvent`
+    /// async XPC drops on `NonactivatingPanel`), or `Ok(false)` to use Tauri's native window drag.
+    fn drag_non_activating_pill(&self, _raw_window_handle: usize) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
     /// Shows and focuses the drawer window on the current Space without triggering an OS Space switch
     /// (returns `Ok(true)` when handled natively, e.g. macOS Nonactivating NSPanel).
     fn show_and_focus_drawer(&self, _raw_window_handle: usize) -> Result<bool, PlatformError> {

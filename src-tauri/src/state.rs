@@ -5,7 +5,9 @@ use std::time::Instant;
 use tauri::menu::MenuItem;
 use tauri_plugin_global_shortcut::Shortcut;
 use tracka_engine::{MobileBridgeManager, PingPongJumpTracker, TrackaEngine};
-use tracka_platform::{DockSide, ForegroundInfo, PlatformBridge};
+use tracka_platform::{
+    DockSide, ForegroundInfo, IslandAnchorX, IslandAnchorY, PlatformBridge,
+};
 use tracka_protocol::{SessionRecord, SessionStatus, SessionSummaryCounts};
 
 pub(crate) const DWELL_AUTO_ACK_SECS: u64 = 3;
@@ -87,6 +89,8 @@ pub(crate) struct IslandTransitionPayload {
 pub(crate) struct PillIslandState {
     pub(crate) mode: IslandStageMode,
     pub(crate) resting_rect: Option<(i32, i32, u32, u32)>,
+    pub(crate) active_anchor: Option<(IslandAnchorX, IslandAnchorY)>,
+    pub(crate) is_dragging: bool,
     pub(crate) suppress_move_save_until: Option<Instant>,
     pub(crate) docked_side: Option<DockSide>,
 }
@@ -96,6 +100,8 @@ impl Default for PillIslandState {
         Self {
             mode: IslandStageMode::Resting,
             resting_rect: None,
+            active_anchor: None,
+            is_dragging: false,
             suppress_move_save_until: None,
             docked_side: None,
         }

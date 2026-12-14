@@ -11,7 +11,7 @@ use crate::notifications::{
 };
 use crate::pill_window::{
     build_pill_dock_info, compute_pill_initial_bounds, desired_pill_physical_dims,
-    hide_pill_silently, reposition_pill_for_style, show_pill_silently, snap_and_save_pill,
+    hide_pill_silently, reposition_pill_for_style, show_pill_silently, snap_and_save_pill_explicit,
     sync_pill_window_bounds, toggle_pill_window,
 };
 use crate::state::{
@@ -927,6 +927,10 @@ pub(crate) fn cmd_set_pill_island_bounds(
         force_center,
         allow_flush,
     );
+    if let Ok(mut guard) = state.island_state.lock() {
+        guard.active_anchor = Some((geo.anchor_x, geo.anchor_y));
+        guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
+    }
 
     if let Some(handle) = native_window_handle(&pill) {
         let _ = state
@@ -980,8 +984,9 @@ pub(crate) fn cmd_restore_pill_resting_bounds(
             .lock()
             .map_err(|_| "island_state lock poisoned".to_string())?;
         let rect = guard.resting_rect.take();
+        guard.active_anchor = None;
         guard.mode = IslandStageMode::Resting;
-        guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(260));
+        guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
         (rect, guard.docked_side)
     };
 
@@ -1365,6 +1370,39 @@ pub(crate) fn cmd_instant_jump(app: AppHandle, state: State<'_, AppState>) -> In
 
 #[tauri::command]
 pub(crate) fn cmd_snap_pill_position(app: AppHandle, state: State<'_, AppState>) {
-    snap_and_save_pill(&app, &state.engine, state.platform.as_ref());
+    snap_and_save_pill_explicit(&app, &state.engine, state.platform.as_ref());
+}
+
+#[tauri::command]
+pub(crate) async fn cmd_start_pill_drag(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let Some(pill) = app.get_webview_window("pill") else {
+        return Ok(false);
+    };
+    let Some(handle) = native_window_handle(&pill) else {
+        return Ok(false);
+    };
+    let platform = Arc::clone(&state.platform);
+    let engine = Arc::clone(&state.engine);
+    let island_state = Arc::clone(&state.island_state);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(mut guard) = island_state.lock() {
+            guard.is_dragging = true;
+        }
+        let handled = platform.drag_non_activating_pill(handle).unwrap_or(false);
+        if let Ok(mut guard) = island_state.lock() {
+            guard.is_dragging = false;
+        }
+        if handled {
+            snap_and_save_pill_explicit(&app_clone, &engine, platform.as_ref());
+        }
+        Ok(handled)
+    })
+    .await
+    .map_err(|e| format!("胶囊拖拽异常: {e}"))?
 }
 

@@ -422,8 +422,10 @@ fn gate1_5_all_audited_bugs_and_prd_rules_verified() {
         let status = child.wait().unwrap();
         let elapsed = t_start.elapsed();
         assert!(status.success());
+        // v0.5.3 raised `STDIN_READ_TIMEOUT_MS` from 15ms to 400ms for PowerShell hook piping,
+        // while still guaranteeing bounded exit well under 1s on unclosed pipes.
         assert!(
-            elapsed < Duration::from_millis(120),
+            elapsed < Duration::from_millis(800),
             "Unclosed stdin pipe took too long: {:?}",
             elapsed
         );

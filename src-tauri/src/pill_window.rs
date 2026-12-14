@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tracka_engine::TrackaEngine;
-use tracka_platform::{DockSide, PlatformBridge};
+use tracka_platform::{DockSide, IslandAnchorX, IslandAnchorY, PlatformBridge};
 
 pub(crate) fn canonical_calm_physical_dims(scale: f64) -> (u32, u32) {
     (
@@ -155,7 +155,7 @@ pub(crate) fn is_pill_move_save_suppressed(app: &AppHandle) -> bool {
     let Ok(guard) = st.island_state.lock() else {
         return false;
     };
-    if guard.mode != IslandStageMode::Resting {
+    if guard.is_dragging || guard.mode != IslandStageMode::Resting {
         return true;
     }
     if let Some(until) = guard.suppress_move_save_until {
@@ -209,6 +209,7 @@ pub(crate) fn reposition_pill_for_style(app: &AppHandle, engine: &TrackaEngine, 
             was_expanded = guard.mode != IslandStageMode::Resting;
             guard.mode = IslandStageMode::Resting;
             guard.resting_rect = None;
+            guard.active_anchor = None;
             guard.docked_side = next_side;
             guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
         }
@@ -293,8 +294,29 @@ pub(crate) fn handle_monitor_reconfiguration(
     snap_and_save_pill(app, engine, platform);
 }
 
-pub(crate) fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
-    if is_pill_move_save_suppressed(app) {
+pub(crate) fn snap_and_save_pill(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) {
+    snap_and_save_pill_inner(app, engine, platform, false);
+}
+
+pub(crate) fn snap_and_save_pill_explicit(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) {
+    snap_and_save_pill_inner(app, engine, platform, true);
+}
+
+fn snap_and_save_pill_inner(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+    explicit_user_drag: bool,
+) {
+    if !explicit_user_drag && is_pill_move_save_suppressed(app) {
         return;
     }
     let Some(pill) = app.get_webview_window("pill") else {
@@ -303,6 +325,16 @@ pub(crate) fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platfor
     if !pill_is_visible(&pill, platform) {
         return;
     }
+    let (cur_mode, saved_resting, saved_anchor) = app
+        .try_state::<AppState>()
+        .and_then(|st| {
+            st.island_state
+                .lock()
+                .ok()
+                .map(|g| (g.mode, g.resting_rect, g.active_anchor))
+        })
+        .unwrap_or((IslandStageMode::Resting, None, None));
+
     let settings_cur = engine.get_settings();
     if let (Some((px, py)), Some((pw, ph))) = (
         window_outer_pos_coords(&pill),
@@ -335,17 +367,31 @@ pub(crate) fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platfor
                     set_window_pos_coords(&pill, dx, dy);
                 }
             }
+            let scale = window_coord_scale(&pill);
+            let (rw, rh) = desired_pill_physical_dims(scale, engine, platform);
+            let (rail_dx, rail_dy, _) =
+                platform.compute_edge_dock(dx, dy, rw, rh, Some(side));
             if let Some(st) = app.try_state::<AppState>() {
                 if let Ok(mut guard) = st.island_state.lock() {
                     guard.docked_side = Some(side);
+                    if guard.mode != IslandStageMode::Resting {
+                        guard.resting_rect = Some((rail_dx, rail_dy, rw, rh));
+                        guard.active_anchor = Some((
+                            match side {
+                                DockSide::Left => IslandAnchorX::Left,
+                                DockSide::Right => IslandAnchorX::Right,
+                            },
+                            IslandAnchorY::Top,
+                        ));
+                    }
                 }
             }
             let dock_info = build_pill_dock_info("edge_dock", Some(side), platform);
             let _ = app.emit("pill:dock_changed", &dock_info);
             let mut settings = engine.get_settings();
-            if settings.pill_x != Some(dx) || settings.pill_y != Some(dy) {
-                settings.pill_x = Some(dx);
-                settings.pill_y = Some(dy);
+            if settings.pill_x != Some(rail_dx) || settings.pill_y != Some(rail_dy) {
+                settings.pill_x = Some(rail_dx);
+                settings.pill_y = Some(rail_dy);
                 if engine.update_settings(&settings).is_ok() {
                     let _ = app.emit("settings:updated", &engine.get_settings());
                 }
@@ -354,7 +400,64 @@ pub(crate) fn snap_and_save_pill(app: &AppHandle, engine: &TrackaEngine, platfor
         }
 
         let (cx, cy) = platform.clamp_to_visible_monitors(px, py, pw, ph);
-        // PRD v0.3 §5.1: pushing a classic capsule flush against the left/right monitor bezel snaps it into `edge_dock`
+
+        // When dragging an expanded Peek / Alert card (`cur_mode != Resting`), translate its
+        // saved `resting_rect` by the exact new stage coordinates so collapsing settles at the
+        // new dropped position instead of snapping back to the pre-drag spot!
+        if cur_mode != IslandStageMode::Resting {
+            if cx != px || cy != py {
+                mark_pill_programmatic_move(app);
+                if let Some(handle) = native_window_handle(&pill) {
+                    let _ = platform.move_non_activating_pill(handle, cx, cy);
+                } else {
+                    set_window_pos_coords(&pill, cx, cy);
+                }
+            }
+            let scale = window_coord_scale(&pill);
+            let (rw, rh) = saved_resting
+                .map(|r| (r.2, r.3))
+                .unwrap_or_else(|| desired_pill_physical_dims(scale, engine, platform));
+            let (ax, ay) = saved_anchor.unwrap_or((IslandAnchorX::Right, IslandAnchorY::Top));
+            let raw_rx = match ax {
+                IslandAnchorX::Left => cx,
+                IslandAnchorX::Center => cx + ((pw as i32) - (rw as i32)).div_euclid(2),
+                IslandAnchorX::Right => cx + (pw as i32) - (rw as i32),
+            };
+            let raw_ry = match ay {
+                IslandAnchorY::Top => cy,
+                IslandAnchorY::Bottom => cy + (ph as i32) - (rh as i32),
+            };
+            let (new_rx, new_ry) = platform.clamp_to_visible_monitors(raw_rx, raw_ry, rw, rh);
+
+            if let Some(st) = app.try_state::<AppState>() {
+                if let Ok(mut guard) = st.island_state.lock() {
+                    guard.resting_rect = Some((new_rx, new_ry, rw, rh));
+                }
+            }
+
+            let (canon_x, canon_y) = if settings_cur.pill_style == "orb" {
+                (new_rx, new_ry)
+            } else {
+                let (calm_w, calm_h) = canonical_calm_physical_dims(scale);
+                if rw.abs_diff(calm_w) > 2 || rh.abs_diff(calm_h) > 2 {
+                    platform.compute_morphed_pill_pos(new_rx, new_ry, rw, rh, calm_w, calm_h)
+                } else {
+                    (new_rx, new_ry)
+                }
+            };
+
+            let mut settings = engine.get_settings();
+            if settings.pill_x != Some(canon_x) || settings.pill_y != Some(canon_y) {
+                settings.pill_x = Some(canon_x);
+                settings.pill_y = Some(canon_y);
+                if engine.update_settings(&settings).is_ok() {
+                    let _ = app.emit("settings:updated", &engine.get_settings());
+                }
+            }
+            return;
+        }
+
+        // PRD v0.3 §5.1: pushing a resting classic capsule flush against the left/right monitor bezel snaps it into `edge_dock`
         if settings_cur.pill_style == "capsule" {
             let monitors = platform.monitor_work_rects();
             let mid_x = px + (pw as i32) / 2;
@@ -590,6 +693,7 @@ pub(crate) fn show_pill_silently(app: &AppHandle, engine: &TrackaEngine, platfor
             was_expanded = guard.mode != IslandStageMode::Resting;
             guard.mode = IslandStageMode::Resting;
             guard.resting_rect = None;
+            guard.active_anchor = None;
             guard.suppress_move_save_until = Some(Instant::now() + Duration::from_millis(650));
             if let Some(side) = next_side {
                 guard.docked_side = Some(side);
@@ -624,6 +728,7 @@ pub(crate) fn hide_pill_silently(app: &AppHandle, platform: &dyn PlatformBridge)
             was_expanded = guard.mode != IslandStageMode::Resting;
             guard.mode = IslandStageMode::Resting;
             guard.resting_rect = None;
+            guard.active_anchor = None;
         }
     }
     if was_expanded {

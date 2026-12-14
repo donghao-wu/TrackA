@@ -44,7 +44,7 @@ import {
   type NativeHoverPayload,
 } from "../utils/nativeHover";
 
-const DRAG_THRESHOLD_PX = 4;
+const DRAG_THRESHOLD_PX = 5;
 const MAX_PILL_AGENT_BADGES = 4;
 const MAX_ALERT_QUEUE = 8;
 const ALERT_STAGE_W = 392;
@@ -140,6 +140,8 @@ export function PillView({
   const [rimFlashGlow, setRimFlashGlow] = useState("rgba(56, 189, 248, 0.45)");
 
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const isDraggingRef = useRef(false);
+  const didDragRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const pendingCollapseReqRef = useRef<number | null>(null);
   const prevHoveredRef = useRef(false);
@@ -790,6 +792,7 @@ export function PillView({
   const activeSessionCountRef = useRef(activeSessionCount);
   activeSessionCountRef.current = activeSessionCount;
   const nativeHoveredRef = useRef(false);
+  const hasNativeHoverBridgeRef = useRef(false);
 
   const handleStageMouseEnter = useCallback(() => {
     setIsHovered(true);
@@ -843,6 +846,9 @@ export function PillView({
   }, [clearHoverTimers, expandStage]);
 
   const handleStageMouseLeave = useCallback(() => {
+    if (isDraggingRef.current) {
+      return;
+    }
     setIsHovered(false);
     clearHoverTimers();
     if (
@@ -880,6 +886,7 @@ export function PillView({
     const controller = createNativeHoverController({ dispatchMouseEvents: false });
     let unlisten: (() => void) | null = null;
     void listen<NativeHoverPayload>("pill:native_hover", (ev) => {
+      hasNativeHoverBridgeRef.current = true;
       if (ev.payload.hovered) {
         const needsEnter =
           !nativeHoveredRef.current ||
@@ -906,10 +913,17 @@ export function PillView({
     };
   }, [handleStageMouseEnter, handleStageMouseLeave]);
 
-  // Unified pointer gesture: < 4px movement toggles drawer; >= 4px starts native OS drag
+  // Unified pointer gesture: < 5px movement triggers click/toggle; >= 5px starts smooth OS drag
+  // across ALL non-notch stages (resting, orb, edge_expanded, hover peek, and alert card).
   const handleBodyPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("[data-pill-no-drag]")) return;
+    if (
+      (e.target as HTMLElement).closest(
+        "input, textarea, select, [data-pill-no-drag]",
+      )
+    ) {
+      return;
+    }
     dragOriginRef.current = { x: e.clientX, y: e.clientY };
   };
 
@@ -923,20 +937,35 @@ export function PillView({
     const dist = Math.hypot(e.clientX - origin.x, e.clientY - origin.y);
     if (dist >= DRAG_THRESHOLD_PX) {
       dragOriginRef.current = null;
-      const canDragStage =
-        stageModeRef.current === "resting" ||
-        stageModeRef.current === "edge_expanded";
-      if (
-        !canDragStage ||
-        settingsRef.current.pill_style === "notch_island"
-      ) {
+      if (settingsRef.current.pill_style === "notch_island") {
         return;
       }
+      didDragRef.current = true;
+      isDraggingRef.current = true;
       clearHoverTimers();
-      void getCurrentWindow()
-        .startDragging()
+      void invoke<boolean>("cmd_start_pill_drag")
+        .then(async (handledNatively) => {
+          if (!handledNatively) {
+            try {
+              await getCurrentWindow().startDragging();
+            } finally {
+              await invoke("cmd_snap_pill_position");
+            }
+          }
+        })
+        .catch(() => {})
         .finally(() => {
-          void invoke("cmd_snap_pill_position");
+          isDraggingRef.current = false;
+          if (
+            hasNativeHoverBridgeRef.current &&
+            !nativeHoveredRef.current &&
+            isHoveredRef.current
+          ) {
+            handleStageMouseLeave();
+          }
+          window.setTimeout(() => {
+            didDragRef.current = false;
+          }, 120);
         });
     }
   };
@@ -945,6 +974,13 @@ export function PillView({
     if (e.button !== 0) return;
     if (dragOriginRef.current) {
       dragOriginRef.current = null;
+      if (
+        (e.target as HTMLElement).closest(
+          "button, a, input, textarea, select, [data-pill-no-drag]",
+        )
+      ) {
+        return;
+      }
       if (stageModeRef.current === "alert") {
         const cur =
           alertQueueRef.current[
@@ -1533,6 +1569,13 @@ export function PillView({
           onPointerDown={handleBodyPointerDown}
           onPointerMove={handleBodyPointerMove}
           onPointerUp={handleBodyPointerUp}
+          onClickCapture={(e) => {
+            if (didDragRef.current) {
+              didDragRef.current = false;
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
           onKeyDown={handleBodyKeyDown}
           onTransitionEnd={(e) => {
             if (
@@ -1553,7 +1596,7 @@ export function PillView({
           } ${isRimFlashing ? "island-rim-flash" : ""} ${
             showShimmer ? "island-border-shimmer" : ""
           } ${
-            stageMode === "resting" || stageMode === "edge_expanded"
+            !isNotch
               ? "cursor-grab active:cursor-grabbing"
               : "cursor-default"
           }`}

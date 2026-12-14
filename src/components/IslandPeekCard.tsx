@@ -118,9 +118,25 @@ export function IslandPeekCard({
 
   return (
     <div className="island-content-enter flex h-full w-full flex-col justify-between px-3 py-2.5">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 pb-1.5">
+      {/* Header (draggable across screen) */}
+      <div className="flex items-center justify-between gap-2 pb-1.5 select-none">
         <div className="flex items-center gap-1.5">
+          <svg
+            width="8"
+            height="12"
+            viewBox="0 0 8 12"
+            fill="currentColor"
+            aria-hidden="true"
+            className="shrink-0 opacity-40"
+            style={{ color: "var(--ink-3)" }}
+          >
+            <circle cx="2" cy="2.5" r="1" />
+            <circle cx="6" cy="2.5" r="1" />
+            <circle cx="2" cy="6" r="1" />
+            <circle cx="6" cy="6" r="1" />
+            <circle cx="2" cy="9.5" r="1" />
+            <circle cx="6" cy="9.5" r="1" />
+          </svg>
           <span
             className="text-hud-sm font-semibold tracking-tight"
             style={{ color: "var(--ink)" }}
@@ -171,7 +187,6 @@ export function IslandPeekCard({
               >
                 <button
                   type="button"
-                  data-pill-no-drag
                   onClick={(e) => {
                     e.stopPropagation();
                     handleJump(s.session_id);
@@ -299,7 +314,6 @@ export function IslandPeekCard({
             )}
             <button
               type="button"
-              data-pill-no-drag
               onClick={(e) => {
                 e.stopPropagation();
                 handleOpenDrawer();

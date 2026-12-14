@@ -255,6 +255,7 @@ extern "C" {
     fn CGEventPost(tap: u32, event: CFTypeRef);
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> u8;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -2471,6 +2472,65 @@ impl PlatformBridge for MacosPlatformBridge {
             }
         });
         Ok(())
+    }
+
+    fn drag_non_activating_pill(&self, raw_window_handle: usize) -> Result<bool, PlatformError> {
+        if raw_window_handle == 0 {
+            return Ok(false);
+        }
+        let Some((start_mx, start_my)) = query_cursor_top_left_cg() else {
+            return Ok(false);
+        };
+        let Some((start_wx, start_wy)) = run_on_main_sync(move || unsafe {
+            let ns_win = raw_window_handle as *mut AnyObject;
+            let vis: Bool = msg_send![ns_win, isVisible];
+            if !vis.as_bool() {
+                return None;
+            }
+            let frame: CGRect = msg_send![ns_win, frame];
+            let primary_h = primary_screen_height_main();
+            let (wx, wy, _, _) = appkit_window_frame_to_top_left(primary_h, frame);
+            Some((wx, wy))
+        })
+        .flatten()
+        else {
+            return Ok(false);
+        };
+
+        let mut last_pos = (start_wx.round() as i32, start_wy.round() as i32);
+        let safety_deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+        while std::time::Instant::now() < safety_deadline {
+            let pressed = unsafe {
+                CGEventSourceButtonState(
+                    K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                ) != 0
+            };
+            if !pressed {
+                break;
+            }
+            if let Some((mx, my)) = query_cursor_top_left_cg() {
+                let nx = (start_wx + (mx - start_mx)).round() as i32;
+                let ny = (start_wy + (my - start_my)).round() as i32;
+                if (nx, ny) != last_pos {
+                    last_pos = (nx, ny);
+                    let _ = run_on_main_sync(move || unsafe {
+                        let ns_win = raw_window_handle as *mut AnyObject;
+                        let cur_frame: CGRect = msg_send![ns_win, frame];
+                        let primary_h = primary_screen_height_main();
+                        let next_origin = CGPoint {
+                            x: nx as f64,
+                            y: primary_h - (ny as f64 + cur_frame.size.height),
+                        };
+                        let _: () = msg_send![ns_win, setFrameOrigin: next_origin];
+                    });
+                }
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        Ok(true)
     }
 
     fn show_and_focus_drawer(&self, raw_window_handle: usize) -> Result<bool, PlatformError> {

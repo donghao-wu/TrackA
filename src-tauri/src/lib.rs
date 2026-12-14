@@ -726,6 +726,7 @@ pub fn run() {
             commands::cmd_toggle_pill,
             commands::cmd_instant_jump,
             commands::cmd_snap_pill_position,
+            commands::cmd_start_pill_drag,
             commands::cmd_get_pill_dock_info,
             commands::cmd_set_pill_island_bounds,
             commands::cmd_restore_pill_resting_bounds,
