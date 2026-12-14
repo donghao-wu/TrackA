@@ -393,6 +393,7 @@ fn gate7_batch_ping_pong_instant_jump_and_return_to_origin() {
         app_name: "chrome.exe".to_string(),
         window_title: "Architecture Docs - Google Chrome".to_string(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
     let alpha_fg = ForegroundInfo {
         hwnd: 2001,
@@ -400,6 +401,7 @@ fn gate7_batch_ping_pong_instant_jump_and_return_to_origin() {
         app_name: "WindowsTerminal.exe".to_string(),
         window_title: "RepoAlpha - Claude Code".to_string(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
     let beta_fg = ForegroundInfo {
         hwnd: 2002,
@@ -407,6 +409,7 @@ fn gate7_batch_ping_pong_instant_jump_and_return_to_origin() {
         app_name: "Cursor.exe".to_string(),
         window_title: "RepoBeta - Cursor".to_string(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
 
     let mut tracker = PingPongJumpTracker::default();

@@ -214,6 +214,7 @@ fn gate13_foreground_matcher_recognizes_session_title_and_wsl_in_ide() {
         app_name: "Code.exe".to_string(),
         window_title: "即梦短剧工作室功能解析 - Visual Studio Code".to_string(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
     assert!(foreground_matches_session_ex(
         &fg_ide,

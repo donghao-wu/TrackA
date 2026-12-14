@@ -1452,6 +1452,7 @@ fn query_foreground_native() -> Option<ForegroundInfo> {
         app_name,
         window_title,
         is_fullscreen,
+        is_exclusive_fullscreen: false,
     })
 }
 

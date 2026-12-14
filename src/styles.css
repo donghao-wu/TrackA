@@ -918,7 +918,7 @@ details.session-details:not([open])::details-content {
 
 @keyframes tracka-countdown {
   from {
-    transform: scaleX(1);
+    transform: scaleX(var(--countdown-from, 1));
   }
   to {
     transform: scaleX(0);

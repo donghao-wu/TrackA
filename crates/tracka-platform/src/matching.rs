@@ -860,6 +860,115 @@ pub fn select_unique_session_match(candidates: &[String], session_title_hint: &s
     None
 }
 
+/// Determines whether the active foreground window is very likely a fullscreen (exclusive D3D
+/// or borderless fullscreen) game that should be shielded from topmost transparent WebView2
+/// overlays, hover expansion, DWM surface rebuilds, and accidental hotkey interception.
+///
+/// Fullscreen browsers, media players, IDEs, terminals, and office/chat apps are excluded so
+/// watching fullscreen videos or coding in F11 mode keeps normal TrackA HUD behavior.
+pub fn is_likely_fullscreen_game(fg: &ForegroundInfo) -> bool {
+    if fg.is_exclusive_fullscreen {
+        return true;
+    }
+    if !fg.is_fullscreen {
+        return false;
+    }
+    let norm = normalize_app_identity(&fg.app_name);
+    if norm.is_empty() {
+        return false;
+    }
+    // Exclude known non-game desktop apps that commonly enter fullscreen (videos, F11 browsers,
+    // IDEs, terminals, slide decks, conferencing/chat apps, OS shell).
+    let is_non_game_app = matches!(
+        norm.as_str(),
+        "chrome"
+            | "google chrome"
+            | "msedge"
+            | "microsoft edge"
+            | "firefox"
+            | "brave"
+            | "arc"
+            | "opera"
+            | "vivaldi"
+            | "safari"
+            | "zen"
+            | "vlc"
+            | "mpv"
+            | "iina"
+            | "quicktime player"
+            | "mpc-hc"
+            | "mpc-hc64"
+            | "mpc-be"
+            | "mpc-be64"
+            | "potplayermini"
+            | "potplayermini64"
+            | "potplayer"
+            | "potplayer64"
+            | "bilibili"
+            | "iqiyi"
+            | "youku"
+            | "video.ui"
+            | "microsoft.media.player"
+            | "code"
+            | "code - insiders"
+            | "visual studio code"
+            | "cursor"
+            | "antigravity"
+            | "windsurf"
+            | "zed"
+            | "devenv"
+            | "idea64"
+            | "pycharm64"
+            | "webstorm64"
+            | "clion64"
+            | "goland64"
+            | "rider64"
+            | "rustrover64"
+            | "xcode"
+            | "windowsterminal"
+            | "wezterm-gui"
+            | "wezterm"
+            | "alacritty"
+            | "kitty"
+            | "ghostty"
+            | "warp"
+            | "iterm2"
+            | "terminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "powerpnt"
+            | "keynote"
+            | "wps"
+            | "wpp"
+            | "winword"
+            | "excel"
+            | "obsidian"
+            | "notion"
+            | "figma"
+            | "feishu"
+            | "lark"
+            | "wechat"
+            | "weixin"
+            | "qq"
+            | "dingtalk"
+            | "discord"
+            | "slack"
+            | "zoom"
+            | "teams"
+            | "ms-teams"
+            | "explorer"
+            | "finder"
+            | "mstsc"
+            | "moonlight"
+            | "parsec"
+            | "obs64"
+            | "obs"
+    ) || norm.starts_with("potplayer")
+        || norm.starts_with("mpc-");
+    !is_non_game_app
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +981,7 @@ mod tests {
             app_name: "WindowsTerminal.exe".to_string(),
             window_title: "ProjectA - Claude Code".to_string(),
             is_fullscreen: false,
+            is_exclusive_fullscreen: false,
         };
         assert!(foreground_matches_session(
             &fg_tab_a,
@@ -882,6 +992,54 @@ mod tests {
             !foreground_matches_session(&fg_tab_a, Some("WindowsTerminal.exe"), "ProjectB"),
             "Background tab ProjectB in the same WindowsTerminal must NOT be suppressed!"
         );
+    }
+
+    #[test]
+    fn fullscreen_game_guard_distinguishes_games_from_browsers_videos_and_ides() {
+        let exclusive_d3d = ForegroundInfo {
+            hwnd: 10,
+            process_id: 1000,
+            app_name: "chrome.exe".to_string(),
+            window_title: "Direct3D".to_string(),
+            is_fullscreen: true,
+            is_exclusive_fullscreen: true,
+        };
+        assert!(is_likely_fullscreen_game(&exclusive_d3d));
+
+        let borderless_game = ForegroundInfo {
+            hwnd: 11,
+            process_id: 1001,
+            app_name: "VALORANT-Win64-Shipping.exe".to_string(),
+            window_title: "VALORANT  ".to_string(),
+            is_fullscreen: true,
+            is_exclusive_fullscreen: false,
+        };
+        assert!(is_likely_fullscreen_game(&borderless_game));
+
+        let windowed_game = ForegroundInfo {
+            hwnd: 12,
+            process_id: 1002,
+            app_name: "cs2.exe".to_string(),
+            window_title: "Counter-Strike 2".to_string(),
+            is_fullscreen: false,
+            is_exclusive_fullscreen: false,
+        };
+        assert!(!is_likely_fullscreen_game(&windowed_game));
+
+        for non_game in ["chrome.exe", "msedge.exe", "vlc.exe", "PotPlayerMini64.exe", "Cursor.exe", "WindowsTerminal.exe"] {
+            let fg = ForegroundInfo {
+                hwnd: 13,
+                process_id: 1003,
+                app_name: non_game.to_string(),
+                window_title: "Video / Editor".to_string(),
+                is_fullscreen: true,
+                is_exclusive_fullscreen: false,
+            };
+            assert!(
+                !is_likely_fullscreen_game(&fg),
+                "{non_game} fullscreen should NOT be treated as a game"
+            );
+        }
     }
 
     #[test]

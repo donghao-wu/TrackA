@@ -18,7 +18,7 @@ pub use matching::{
     build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
     foreground_matches_session, foreground_matches_session_ex, is_allowed_deep_link_uri,
     is_allowed_release_url, is_cursor_agents_window_title, is_in_left_sidebar_column,
-    is_terminal_exe,
+    is_likely_fullscreen_game, is_terminal_exe,
     parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
     select_best_session_ui_candidate, select_unique_session_match, IdeUiZone,
     SessionUiCandidate, WindowCandidate,
@@ -51,6 +51,9 @@ pub struct ForegroundInfo {
     pub app_name: String,
     pub window_title: String,
     pub is_fullscreen: bool,
+    /// True when Windows reports `QUNS_RUNNING_D3D_FULL_SCREEN` (exclusive Direct3D game).
+    #[serde(default)]
+    pub is_exclusive_fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +293,10 @@ pub trait PlatformBridge: Send + Sync {
     fn user_idle_secs(&self) -> Option<u64> {
         None
     }
+
+    /// Notifies platform background helpers (e.g. Win32 hover bridge) whether a fullscreen game
+    /// is currently protected by Fullscreen Game Guard so hover polling pauses with zero overhead.
+    fn set_fullscreen_game_active(&self, _active: bool) {}
 }
 
 #[derive(Debug, Default)]

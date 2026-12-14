@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.5-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.5.5"></a>
+  <a href="https://github.com/donghao-wu/TrackA/releases"><img src="https://img.shields.io/badge/release-v0.5.6-18181b?style=flat-square&labelColor=0e0f12" alt="リリース v0.5.6"></a>
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20WSL2-18181b?style=flat-square&labelColor=0e0f12" alt="対応プラットフォーム：Windows、macOS、WSL2">
   <img src="https://img.shields.io/badge/stack-Tauri%20v2%20%C2%B7%20Rust%20%C2%B7%20React%2019-18181b?style=flat-square&labelColor=0e0f12" alt="技術スタック：Tauri v2、Rust、React 19">
-  <img src="https://img.shields.io/badge/tests-144%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="144 テスト通過">
+  <img src="https://img.shields.io/badge/tests-145%20passing-142a22?style=flat-square&labelColor=0e0f12&color=3da678" alt="145 テスト通過">
   <img src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square&labelColor=0e0f12" alt="MIT ライセンス">
 </p>
 

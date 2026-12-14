@@ -160,6 +160,7 @@ export interface AppSettings {
   dnd: boolean;
   notify_on_completed: boolean;
   hide_pill_in_fullscreen: boolean;
+  fullscreen_game_guard?: boolean;
   pill_x: number | null;
   pill_y: number | null;
   drawer_width: number | null;

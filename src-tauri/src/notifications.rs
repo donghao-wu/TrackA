@@ -21,7 +21,7 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 use tracka_engine::{StatusTransitionEvent, TrackaEngine};
-use tracka_platform::{foreground_matches_session_ex, PlatformBridge};
+use tracka_platform::{foreground_matches_session_ex, is_likely_fullscreen_game, PlatformBridge};
 use tracka_protocol::{
     is_safe_desktop_executable_path, now_epoch_ms, tracka_data_dir, write_launcher_config_in,
     CommandRiskLevel, EnvContext, LauncherConfig, SessionRecord, SessionStatus,
@@ -131,6 +131,28 @@ pub(crate) fn stage_stable_hook_binary(app: &AppHandle) -> Result<PathBuf, Strin
 }
 
 
+/// Returns `true` when Strict Fullscreen Game Guard is active and a fullscreen game is currently
+/// foregrounded — suppressing Dynamic Island popups, OS toast overlays, and acoustic hitches so
+/// DirectX Independent Flip / MPO is never disrupted.
+pub(crate) fn is_fullscreen_game_guarded(
+    app: &AppHandle,
+    engine: &TrackaEngine,
+    platform: &dyn PlatformBridge,
+) -> bool {
+    if !engine.get_settings().fullscreen_game_guard {
+        return false;
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        if st.in_fullscreen_game.load(Ordering::Relaxed) {
+            return true;
+        }
+    }
+    platform
+        .get_foreground_window_info()
+        .map(|fg| is_likely_fullscreen_game(&fg))
+        .unwrap_or(false)
+}
+
 pub(crate) fn emit_island_transition_event(
     app: &AppHandle,
     engine: &TrackaEngine,
@@ -141,6 +163,9 @@ pub(crate) fn emit_island_transition_event(
     is_nag: bool,
     waited_ms: Option<i64>,
 ) {
+    if is_fullscreen_game_guarded(app, engine, platform) {
+        return;
+    }
     let settings = engine.get_settings();
     // Play acoustic cue even in `"native"` notification mode (unless suppressed by focus)
     if !suppressed_by_focus && settings.sound_cues && settings.notification_style == "native" {
@@ -200,7 +225,7 @@ pub(crate) fn dispatch_status_toast(
     tr: &StatusTransitionEvent,
 ) {
     let settings = engine.get_settings();
-    if settings.dnd {
+    if settings.dnd || is_fullscreen_game_guarded(app, engine, platform) {
         return;
     }
     let s = &tr.session;
@@ -331,7 +356,7 @@ pub(crate) fn dispatch_nag_toast(
     nag: &StaleNagEvent,
 ) {
     let settings = engine.get_settings();
-    if settings.dnd {
+    if settings.dnd || is_fullscreen_game_guarded(app, engine, platform) {
         return;
     }
     // Honor `notify_on_completed == false` for 20-minute Completed-Unread stale nags too!

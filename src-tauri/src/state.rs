@@ -117,6 +117,14 @@ pub(crate) struct AppState {
     pub(crate) drawer_restore_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
     pub(crate) user_hid_pill: Arc<AtomicBool>,
     pub(crate) idle_stealth_until_active: Arc<AtomicBool>,
+    /// True when the pill was automatically hidden due to a fullscreen app or fullscreen game.
+    pub(crate) auto_hidden_fullscreen: Arc<AtomicBool>,
+    /// True while a fullscreen (exclusive D3D or borderless) game is foregrounded and
+    /// `settings.fullscreen_game_guard` is active.
+    pub(crate) in_fullscreen_game: Arc<AtomicBool>,
+    /// True while global shortcuts are temporarily unregistered during a protected fullscreen game
+    /// so key combos like `Alt+Shift+A` pass straight through to the game without being swallowed.
+    pub(crate) hotkeys_suspended_for_game: Arc<AtomicBool>,
     /// True when a hidden/fullscreen-hidden pill was temporarily popped out to display a Dynamic Island
     /// alert card; cleared and auto-rehidden once the alert dismisses (Decision #2).
     pub(crate) temp_island_reveal: Arc<AtomicBool>,
