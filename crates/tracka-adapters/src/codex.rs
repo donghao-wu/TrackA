@@ -278,6 +278,7 @@ impl AgentAdapter for CodexAdapter {
             tool_summary: None,
             increment_tool_count: false,
             agent_conclusion: None,
+            token_turn: None,
             subagent_delta: 0,
             is_subagent_only: false,
             is_session_end: false,

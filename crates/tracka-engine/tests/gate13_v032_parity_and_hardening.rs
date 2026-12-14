@@ -260,6 +260,7 @@ fn gate13_short_turn_anti_noise_uses_per_turn_delta_on_turn_two() {
             tool_summary: None,
             increment_tool_count: inc_tool,
             agent_conclusion: None,
+            token_turn: None,
             subagent_delta: 0,
             is_subagent_only: false,
             is_new_turn,

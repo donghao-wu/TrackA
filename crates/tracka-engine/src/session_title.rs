@@ -147,7 +147,7 @@ fn clean_cursor_title(raw: &str) -> Option<String> {
     }
 }
 
-fn candidate_cursor_data_roots(env_ctx: &EnvContext) -> Vec<PathBuf> {
+pub(crate) fn candidate_cursor_data_roots(env_ctx: &EnvContext) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(4);
     let mut push_unique = |p: PathBuf| {
         if !out.iter().any(|existing: &PathBuf| existing == &p) {
@@ -225,7 +225,7 @@ pub fn lookup_cursor_molten_in_db(db_path: &Path, session_id: &str) -> Option<Cu
     })
 }
 
-fn extract_cursor_session_id(rec: &SessionRecord) -> Option<String> {
+pub(crate) fn extract_cursor_session_id(rec: &SessionRecord) -> Option<String> {
     if let Some(raw) = strip_agent_prefix(&rec.session_id, "cursor:") {
         if !raw.contains('/') && !raw.contains('\\') {
             return Some(raw.to_string());

@@ -611,11 +611,23 @@ fn gate14_session_accurate_jump_window_scoring_tabs_and_unique_uia_match() {
         None,
         "Ambiguous matches MUST abort click!"
     );
-    assert_eq!(select_unique_session_match(&unique_list, "abc"), None);
+    assert_eq!(select_unique_session_match(&unique_list, "a"), None);
+    // Short 2-3 char session titles (e.g. "YWS", "测试") succeed strictly on exact unique match,
+    // while NEVER matching fuzzy substrings like "YWS Settings"!
+    let short_list = vec![
+        "YWS".to_string(),
+        "YWS Settings".to_string(),
+        "Refactor login flow".to_string(),
+    ];
+    assert_eq!(select_unique_session_match(&short_list, "YWS"), Some(0));
+    let short_fuzzy_only = vec!["YWS Settings".to_string(), "OpenAPI Docs".to_string()];
+    assert_eq!(select_unique_session_match(&short_fuzzy_only, "YWS"), None);
+    assert_eq!(select_unique_session_match(&short_fuzzy_only, "API"), None);
 
     // v0.4.1 Electron/IDE UIA sidebar zone classification, parent/child deduplication,
     // ellipsis truncation (Latin + CJK), and chat-body collision immunity!
     assert_eq!(build_uia_search_needle("Dongbao").as_deref(), Some("Dongbao"));
+    assert_eq!(build_uia_search_needle("YWS").as_deref(), Some("YWS"));
     assert_eq!(
         build_uia_search_needle("Bank Finance Questions Answers").as_deref(),
         Some("Bank Finance")
@@ -624,7 +636,7 @@ fn gate14_session_accurate_jump_window_scoring_tabs_and_unique_uia_match() {
         build_uia_search_needle("即梦短剧工作室功能解析").as_deref(),
         Some("即梦短剧工作")
     );
-    assert_eq!(build_uia_search_needle("abc"), None);
+    assert_eq!(build_uia_search_needle("a"), None);
 
     let win_rect = (0, 0, 1920, 1040);
     // Left sidebar item in Antigravity -> SidebarOrTab

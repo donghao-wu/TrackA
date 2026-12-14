@@ -625,6 +625,67 @@ export function formatUsdCompact(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+/**
+ * Infers the effective context window capacity (in tokens) for a session's model/agent
+ * so 1M-context models (Gemini / Antigravity / `[1m]`) and 256K+ models (Grok / Codex)
+ * are never falsely flagged red at a flat 160K threshold.
+ */
+export function inferModelContextWindow(
+  modelName: string | null | undefined,
+  agent: string | { custom: string },
+): number {
+  const m = (modelName ?? "").trim().toLowerCase();
+  const a = agentKey(agent);
+  if (m.includes("[1m]") || m.includes("-1m") || m.includes("1m-context")) {
+    return 1_000_000;
+  }
+  if (m.includes("gemini")) {
+    return 1_000_000;
+  }
+  if (m.includes("grok")) {
+    return 256_000;
+  }
+  if (m.includes("gpt-5") || m.includes("codex") || m.includes("o3") || m.includes("o4")) {
+    return 272_000;
+  }
+  if (m.includes("claude")) {
+    return 200_000;
+  }
+  if (a === "antigravity" || a === "gemini_cli") {
+    return 1_000_000;
+  }
+  if (a === "codex_cli") {
+    return 272_000;
+  }
+  return 200_000;
+}
+
+/**
+ * Scales user-configured baseline thresholds (calibrated for 200K models, default 120K / 160K = 60% / 80%)
+ * proportionally to the active model's actual context window capacity.
+ */
+export function resolveEffectiveContextThresholds(
+  session: Pick<SessionRecord, "model_name" | "agent">,
+  baseWarnTokens: number,
+  baseCriticalTokens: number,
+): { windowTokens: number; warnTokens: number; criticalTokens: number } {
+  const windowTokens = inferModelContextWindow(session.model_name, session.agent);
+  if (windowTokens <= 200_000) {
+    return {
+      windowTokens,
+      warnTokens: baseWarnTokens,
+      criticalTokens: baseCriticalTokens,
+    };
+  }
+  const warnRatio = Math.min(0.9, Math.max(0.4, baseWarnTokens / 200_000));
+  const critRatio = Math.min(0.95, Math.max(warnRatio + 0.05, baseCriticalTokens / 200_000));
+  return {
+    windowTokens,
+    warnTokens: Math.round(windowTokens * warnRatio),
+    criticalTokens: Math.round(windowTokens * critRatio),
+  };
+}
+
 function truncateTitleChars(raw: string, maxChars: number): string {
   const singleLine = raw.replace(/[\r\n\t]+/g, " ").trim();
   const chars = Array.from(singleLine);

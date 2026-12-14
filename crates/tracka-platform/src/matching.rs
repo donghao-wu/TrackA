@@ -398,11 +398,12 @@ fn contains_cjk(s: &str) -> bool {
 }
 
 /// Computes a safe, compact pre-filter substring for Win32 UIA `PropertyConditionFlags_MatchSubstring`
-/// so ellipsis-truncated sidebar titles (both Latin and CJK) are still returned for full Rust scoring.
+/// so ellipsis-truncated sidebar titles (both Latin and CJK) and short exact titles (`>= 2` chars, e.g. `"YWS"`, `"测试"`)
+/// are returned for full Rust scoring.
 pub fn build_uia_search_needle(session_title_hint: &str) -> Option<String> {
     let trimmed = session_title_hint.trim();
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() < 4 {
+    if chars.len() < 2 {
         return None;
     }
     let max_len = if contains_cjk(trimmed) { 6 } else { 12 };
@@ -450,25 +451,31 @@ fn contains_with_safe_boundary(haystack: &str, needle: &str) -> bool {
 }
 
 /// Classifies how strongly an accessible UI label matches `session_title_hint`:
-/// - `3`: exact full label or exact first line match
-/// - `2`: strong prefix match or ellipsis-truncated prefix match (`"Bank Finance Questions…"` vs `"Bank Finance Questions Answers"`)
-/// - `1`: safe substring match (e.g. `"Running · Dongbao · 2m"`)
+/// - `3`: exact full label or exact first line match (permitted for titles `>= 2` chars, e.g. `"YWS"`, `"测试"`)
+/// - `2`: strong prefix match or ellipsis-truncated prefix match (`>= 4` chars only)
+/// - `1`: safe substring match (`>= 4` chars only, e.g. `"Running · Dongbao · 2m"`)
 /// - `0`: no match
 pub fn classify_session_label_match(raw_label: &str, session_title_hint: &str) -> u8 {
     let hint = normalize_accessible_label(session_title_hint);
     let hint_chars = hint.chars().count();
-    if hint_chars < 4 {
+    if hint_chars < 2 {
         return 0;
     }
     let label = normalize_accessible_label(raw_label);
     let label_chars = label.chars().count();
-    if label_chars < 4 {
+    if label_chars < 2 {
         return 0;
     }
     let first_line = first_nonempty_normalized_line(raw_label);
 
     if label == hint || first_line == hint {
         return 3;
+    }
+
+    // For short 2–3 character titles (e.g. "YWS", "API", "测试"), require strict exact full/first-line match
+    // so we NEVER accidentally click an unrelated label like "API Settings" or "YWS Logs".
+    if hint_chars < 4 {
+        return 0;
     }
 
     let min_trunc_chars = if contains_cjk(&hint) { 5 } else { 8 };
@@ -629,7 +636,7 @@ pub fn select_best_session_ui_candidate(
     session_title_hint: &str,
     workspace_matcher: Option<&str>,
 ) -> Option<usize> {
-    if session_title_hint.trim().chars().count() < 4 {
+    if session_title_hint.trim().chars().count() < 2 {
         return None;
     }
 
@@ -796,11 +803,11 @@ pub fn select_best_session_ui_candidate(
 
 /// Strictly selects a UNIQUE sidebar/tab element matching `session_title_hint` for single-window
 /// multi-conversation IDEs (Antigravity / Cursor / VS Code). Returns `None` if hint is too short
-/// (`< 4` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
+/// (`< 2` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
 pub fn select_unique_session_match(candidates: &[String], session_title_hint: &str) -> Option<usize> {
     let hint = normalize_accessible_label(session_title_hint);
     let hint_chars = hint.chars().count();
-    if hint_chars < 4 {
+    if hint_chars < 2 {
         return None;
     }
 

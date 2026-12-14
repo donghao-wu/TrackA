@@ -142,6 +142,7 @@ export function PillView({
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const isDraggingRef = useRef(false);
   const didDragRef = useRef(false);
+  const pointerLeftDuringDragRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const pendingCollapseReqRef = useRef<number | null>(null);
   const prevHoveredRef = useRef(false);
@@ -847,6 +848,7 @@ export function PillView({
 
   const handleStageMouseLeave = useCallback(() => {
     if (isDraggingRef.current) {
+      pointerLeftDuringDragRef.current = true;
       return;
     }
     setIsHovered(false);
@@ -942,6 +944,7 @@ export function PillView({
       }
       didDragRef.current = true;
       isDraggingRef.current = true;
+      pointerLeftDuringDragRef.current = false;
       clearHoverTimers();
       void invoke<boolean>("cmd_start_pill_drag")
         .then(async (handledNatively) => {
@@ -956,11 +959,11 @@ export function PillView({
         .catch(() => {})
         .finally(() => {
           isDraggingRef.current = false;
-          if (
-            hasNativeHoverBridgeRef.current &&
-            !nativeHoveredRef.current &&
-            isHoveredRef.current
-          ) {
+          const shouldLeave = hasNativeHoverBridgeRef.current
+            ? !nativeHoveredRef.current && isHoveredRef.current
+            : pointerLeftDuringDragRef.current && isHoveredRef.current;
+          pointerLeftDuringDragRef.current = false;
+          if (shouldLeave) {
             handleStageMouseLeave();
           }
           window.setTimeout(() => {

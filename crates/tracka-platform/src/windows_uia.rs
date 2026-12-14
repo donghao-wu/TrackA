@@ -567,7 +567,7 @@ pub(crate) fn try_switch_ide_conversation_via_uia(
             }
             let is_editor = ctrl_type == UIA_EditControlTypeId;
             let label = read_uia_element_label(&elem);
-            if label.trim().chars().count() < 4 {
+            if label.trim().chars().count() < 2 {
                 continue;
             }
             let Ok(er) = (unsafe { elem.CurrentBoundingRectangle() }) else {

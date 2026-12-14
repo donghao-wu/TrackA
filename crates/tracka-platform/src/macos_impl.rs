@@ -1979,7 +1979,7 @@ fn try_switch_ax_ide_session_in_window(
     session_title_hint: &str,
     workspace_matcher: Option<&str>,
 ) -> bool {
-    if session_title_hint.trim().chars().count() < 4 || unsafe { AXIsProcessTrusted() } == 0 {
+    if session_title_hint.trim().chars().count() < 2 || unsafe { AXIsProcessTrusted() } == 0 {
         return false;
     }
 
@@ -2142,7 +2142,7 @@ fn try_switch_ax_ide_session_in_window(
                     }
                     .unwrap_or_default();
 
-                    if label.trim().chars().count() >= 4 {
+                    if label.trim().chars().count() >= 2 {
                         let rect_outside_win =
                             rect.3 <= wt || rect.1 >= wb || rect.2 <= wl || rect.0 >= wr;
                         let zone_opt = if !rect_outside_win {
