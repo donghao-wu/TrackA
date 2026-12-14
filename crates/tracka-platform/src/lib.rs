@@ -17,7 +17,8 @@ pub use geometry::{
 pub use matching::{
     build_uia_search_needle, classify_ide_ui_zone, classify_session_label_match,
     foreground_matches_session, foreground_matches_session_ex, is_allowed_deep_link_uri,
-    is_cursor_agents_window_title, is_in_left_sidebar_column, is_terminal_exe,
+    is_allowed_release_url, is_cursor_agents_window_title, is_in_left_sidebar_column,
+    is_terminal_exe,
     parse_valid_terminal_pane, score_terminal_tab_title, score_window_candidate,
     select_best_session_ui_candidate, select_unique_session_match, IdeUiZone,
     SessionUiCandidate, WindowCandidate,
@@ -154,6 +155,9 @@ pub trait PlatformBridge: Send + Sync {
         Ok(false)
     }
     fn open_deep_link(&self, _uri: &str) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+    fn open_release_url(&self, _url: &str) -> Result<bool, PlatformError> {
         Ok(false)
     }
     fn monitor_work_rects(&self) -> Vec<MonitorRect>;

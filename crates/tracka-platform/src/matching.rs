@@ -66,6 +66,35 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
     false
 }
 
+/// Strict allowlist for official TrackA GitHub Release pages and installer download URLs,
+/// preventing arbitrary URL execution through OS shell launchers.
+pub fn is_allowed_release_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b == b'"'
+                || b == b'\''
+                || b == b'`'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b == b'@'
+                || b == 0x7f
+        })
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%5c") || lower.contains("%00") || lower.contains("..") || lower.contains("%2e")
+    {
+        return false;
+    }
+    lower == "https://github.com/donghao-wu/tracka/releases"
+        || lower.starts_with("https://github.com/donghao-wu/tracka/releases/")
+}
+
 pub(crate) fn normalize_app_identity(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stem = lower

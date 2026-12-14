@@ -16,6 +16,7 @@ pub mod storage;
 pub mod synthesis;
 pub mod telemetry;
 pub mod transcript_tail;
+pub mod updater;
 pub mod watchdog;
 
 pub use digest::build_daily_digest;
@@ -52,6 +53,10 @@ pub use synthesis::{
 };
 pub use telemetry::{ModelPricePerMillion, PricingCatalog};
 pub use transcript_tail::{extract_latest_decision_snippet, extract_session_transcript_tail};
+pub use updater::{
+    check_latest_github_release, is_newer_version, parse_github_release_payload, parse_semver,
+    UpdateCheckResult,
+};
 pub use tracka_adapters::{AgentAdapter, DetectReport};
 pub use tracka_platform::PlatformBridge;
 pub use watchdog::{

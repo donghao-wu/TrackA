@@ -30,10 +30,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tracka_engine::{
-    build_enriched_focus_target, AppSettings, CommunityPresetStatus, DetectReport,
-    HookBackupRecord, IngestStatsSnapshot,
+    build_enriched_focus_target, check_latest_github_release, AppSettings, CommunityPresetStatus,
+    DetectReport, HookBackupRecord, IngestStatsSnapshot, UpdateCheckResult,
 };
-use tracka_platform::{DockSide, FocusOutcome, IslandAnchorX, IslandAnchorY};
+use tracka_platform::{
+    is_allowed_release_url, DockSide, FocusOutcome, IslandAnchorX, IslandAnchorY,
+};
 use tracka_protocol::{
     now_epoch_ms, AgentKind, ApprovalConfidence, ApprovalGateDecision, CommandRiskLevel,
     ContextSnapshot, CrossSessionSynthesis, EnvContext, GitDiffSnapshot, GoalSource, HostWindowRef,
@@ -74,6 +76,34 @@ pub(crate) fn cmd_copy_to_clipboard(state: State<'_, AppState>, text: String) ->
     state
         .platform
         .copy_text_to_clipboard(&text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub(crate) async fn cmd_check_for_updates() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_latest_github_release(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| format!("检查更新任务异常: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn cmd_open_release_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<bool, String> {
+    if !is_allowed_release_url(&url) {
+        return Err("仅允许打开官方 TrackA GitHub Releases 页面或安装包链接".to_string());
+    }
+    state
+        .platform
+        .open_release_url(&url)
         .map_err(|e| e.to_string())
 }
 

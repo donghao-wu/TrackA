@@ -2955,6 +2955,16 @@ impl PlatformBridge for MacosPlatformBridge {
         Ok(false)
     }
 
+    fn open_release_url(&self, url: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_release_url(url) {
+            return Ok(false);
+        }
+        if let Ok(st) = Command::new("/usr/bin/open").arg(url).status() {
+            return Ok(st.success());
+        }
+        Ok(false)
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         query_monitor_work_rects()
     }

@@ -542,6 +542,18 @@ export interface MobileTestResult {
   message: string;
 }
 
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version?: string | null;
+  has_update: boolean;
+  release_url?: string | null;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  published_at?: string | null;
+  notes_preview?: string | null;
+  error?: string | null;
+}
+
 export function agentKey(agent: string | { custom: string }): string {
   return typeof agent === "string" ? agent : agent.custom ?? "custom";
 }

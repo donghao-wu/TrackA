@@ -1203,6 +1203,13 @@ impl PlatformBridge for Win32PlatformBridge {
         Ok(open_uri_via_shell(uri))
     }
 
+    fn open_release_url(&self, url: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_release_url(url) {
+            return Ok(false);
+        }
+        Ok(open_uri_via_shell(url))
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         collect_monitor_work_rects()
     }

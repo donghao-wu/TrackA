@@ -1,28 +1,136 @@
-name: CI & Cross-Platform Release
+name: Release (Windows & macOS)
 
 on:
   push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v0.5.5; leave empty to use package.json version)"
+        required: false
+        default: ""
+      draft:
+        description: "Keep GitHub Release as draft instead of publishing automatically"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  verify:
+  validate:
+    name: Validate Version & Generate Notes
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      draft: ${{ steps.meta.outputs.draft }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+
+    steps:
+      - name: Checkout repository with full tag history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify version parity across Cargo.toml, package.json, and tauri.conf.json
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")
+          TAURI_VER=$(node -e "console.log(JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version)")
+          CARGO_VER=$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/,""); print; exit}' Cargo.toml)
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${PKG_VER}"
+          fi
+          EXPECTED_VER="${TAG#v}"
+
+          echo "Tag:          ${TAG}"
+          echo "Cargo.toml:   ${CARGO_VER}"
+          echo "package.json: ${PKG_VER}"
+          echo "tauri.conf:   ${TAURI_VER}"
+
+          if [ "${CARGO_VER}" != "${EXPECTED_VER}" ] || [ "${PKG_VER}" != "${EXPECTED_VER}" ] || [ "${TAURI_VER}" != "${EXPECTED_VER}" ]; then
+            echo "::error::Version mismatch! Tag ${TAG} requires Cargo.toml (${CARGO_VER}), package.json (${PKG_VER}), and tauri.conf.json (${TAURI_VER}) to all equal ${EXPECTED_VER}."
+            exit 1
+          fi
+
+          TARGET_SHA=$(git rev-parse HEAD)
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TARGET_SHA}^" 2>/dev/null || true)
+          if [ -n "${PREV_TAG}" ]; then
+            COMMITS=$(git log "${PREV_TAG}..${TARGET_SHA}" --no-merges --pretty=format:"- %s (%h)")
+          else
+            COMMITS=$(git log -n 20 --no-merges --pretty=format:"- %s (%h)")
+          fi
+
+          TAG="${TAG}" EXPECTED_VER="${EXPECTED_VER}" COMMITS="${COMMITS}" node -e '
+            const fs = require("fs");
+            const tag = process.env.TAG;
+            const ver = process.env.EXPECTED_VER;
+            const commits = (process.env.COMMITS || "").trim() || `- Maintenance release ${tag}`;
+            const md = [
+              `## TrackA ${tag}`,
+              "",
+              "### Changes",
+              commits,
+              "",
+              "### Downloads",
+              `- **Windows (x64)**: \`TrackA_${ver}_x64-setup.exe\` (NSIS per-user installer; supports silent upgrade via \`/S\`)`,
+              `- **macOS (Apple Silicon)**: \`TrackA_${ver}_aarch64.dmg\` (macOS 12.0+; if Gatekeeper warns on unsigned open-source builds, run \`xattr -cr /Applications/TrackA.app\`)`,
+              "- **Checksums**: `SHA256SUMS.txt`",
+              "",
+            ].join("\n");
+            fs.writeFileSync("release-notes.md", md, "utf8");
+          '
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${EXPECTED_VER}" >> "${GITHUB_OUTPUT}"
+          echo "draft=${{ inputs.draft == true }}" >> "${GITHUB_OUTPUT}"
+          echo "checkout_ref=${TARGET_SHA}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload generated release notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 7
+
+  build:
+    name: Build (${{ matrix.artifact_name }})
+    needs: validate
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, macos-latest]
+        include:
+          - platform: windows-latest
+            artifact_name: installer-windows-x64
+            bundle_config: src-tauri/tauri.bundle.windows.json
+            os_kind: windows
+          - platform: macos-latest
+            artifact_name: installer-macos-aarch64
+            bundle_config: src-tauri/tauri.bundle.macos.json
+            os_kind: macos
 
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout target tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -45,55 +153,106 @@ jobs:
       - name: Run full Rust workspace test gates
         run: cargo test --workspace
 
-      - name: Verify frontend TypeScript & Vite production bundle
-        run: npm run build
+      - name: Build Tauri desktop bundle
+        run: npx tauri build --config ${{ matrix.bundle_config }}
 
-  release:
-    needs: verify
-    if: startsWith(github.ref, 'refs/tags/v')
+      - name: Stage Windows installer artifacts
+        if: matrix.os_kind == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $installers = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue
+          if (-not $installers) {
+            Write-Error "No Windows NSIS .exe installer found under target/release/bundle/nsis"
+            exit 1
+          }
+          foreach ($f in $installers) {
+            Copy-Item $f.FullName -Destination "release-assets/$($f.Name)"
+            Write-Host "Staged: $($f.Name) ($($f.Length) bytes)"
+          }
+
+      - name: Stage macOS installer artifacts
+        if: matrix.os_kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          DMGS=(target/release/bundle/dmg/*.dmg)
+          if [ ${#DMGS[@]} -eq 0 ]; then
+            echo "::error::No macOS .dmg installer found under target/release/bundle/dmg"
+            exit 1
+          fi
+          for f in "${DMGS[@]}"; do
+            cp "$f" "release-assets/$(basename "$f")"
+            ls -lh "release-assets/$(basename "$f")"
+          done
+
+      - name: Upload platform installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release (${{ needs.validate.outputs.tag }})
+    needs: [validate, build]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            bundle_config: src-tauri/tauri.bundle.windows.json
-          - platform: macos-latest
-            bundle_config: src-tauri/tauri.bundle.macos.json
-
-    runs-on: ${{ matrix.platform }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
+          ref: ${{ needs.validate.outputs.checkout_ref }}
 
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Download release notes and platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
 
-      - name: Rust build cache
-        uses: Swatinem/rust-cache@v2
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist-release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build zero-tokio hook CLI (release)
-        run: cargo build --release -p tracka-hook
-
-      - name: Package Tauri installers
-        uses: tauri-apps/tauri-action@v0
+      - name: Create or update GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "TrackA ${{ github.ref_name }}"
-          releaseBody: "TrackA multi-agent session radar & 3-second context recovery HUD."
-          releaseDraft: true
-          prerelease: false
-          args: --config ${{ matrix.bundle_config }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_DRAFT: ${{ needs.validate.outputs.draft }}
+          CHECKOUT_REF: ${{ needs.validate.outputs.checkout_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DRAFT_FLAG=""
+          LATEST_FLAG="--latest"
+          if [ "${IS_DRAFT}" = "true" ]; then
+            DRAFT_FLAG="--draft"
+            LATEST_FLAG=""
+          fi
+
+          ASSETS=(dist-release/*.exe dist-release/*.dmg dist-release/SHA256SUMS.txt)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
+            if [ "${IS_DRAFT}" = "true" ]; then
+              gh release edit "${TAG}" --title "TrackA ${TAG}" --notes-file dist-release/release-notes.md --draft=true
+            else
+              gh release edit "${TAG}" --title "TrackA ${TAG}" --notes-file dist-release/release-notes.md --draft=false --latest
+            fi
+          else
+            # shellcheck disable=SC2086
+            gh release create "${TAG}" "${ASSETS[@]}" \
+              --target "${CHECKOUT_REF}" \
+              --title "TrackA ${TAG}" \
+              --notes-file dist-release/release-notes.md \
+              ${DRAFT_FLAG} ${LATEST_FLAG}
+          fi
