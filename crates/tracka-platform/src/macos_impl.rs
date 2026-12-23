@@ -116,6 +116,7 @@ const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
 const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
@@ -1547,6 +1548,108 @@ fn query_panel_hover_bounds() -> Option<PanelHoverBoundsSnapshot> {
     })
 }
 
+/// Hit-tests `(mx, my)` against the pill window rect, trimming the 3pt outer transparent
+/// padding on resting classic/orb/notch capsules so invisible margins never trigger hover,
+/// while keeping flush `edge_dock` rails (`w <= 30`) and expanded Peek/Alert cards (`h > 60`) exact.
+pub(crate) fn point_in_pill_hit_rect(
+    mx: f64,
+    my: f64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> bool {
+    if w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let inset = if w > 30.0 && h > 24.0 && h <= 60.0 {
+        3.0
+    } else {
+        0.0
+    };
+    mx >= x + inset && mx <= x + w - inset && my >= y + inset && my <= y + h - inset
+}
+
+/// Returns `true` if TrackA's visible drawer or any higher-layer macOS system overlay
+/// (e.g. menu bar dropdowns at layer 101, Spotlight, Control Center) covers `(mx, my)`.
+fn is_point_covered_above_pill(
+    mx: f64,
+    my: f64,
+    drawer_rect: Option<(f64, f64, f64, f64)>,
+) -> bool {
+    if let Some((dx, dy, dw, dh)) = drawer_rect {
+        if mx >= dx && mx <= dx + dw && my >= dy && my <= dy + dh {
+            return true;
+        }
+    }
+    let Some(list) = CfOwned::new(unsafe {
+        CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        )
+    }) else {
+        return false;
+    };
+    let (Some(k_layer), Some(k_bounds), Some(k_pid)) = (
+        cfstring_from_str("kCGWindowLayer"),
+        cfstring_from_str("kCGWindowBounds"),
+        cfstring_from_str("kCGWindowOwnerPID"),
+    ) else {
+        return false;
+    };
+    let self_pid = std::process::id() as i64;
+    unsafe {
+        if CFGetTypeID(list.as_ptr()) != CFArrayGetTypeID() {
+            return false;
+        }
+        let count = CFArrayGetCount(list.as_ptr());
+        for idx in 0..count {
+            let dict = CFArrayGetValueAtIndex(list.as_ptr(), idx);
+            if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let layer = cfnumber_to_i64(CFDictionaryGetValue(dict, k_layer.as_ptr())).unwrap_or(0);
+            if layer <= NS_PILL_NOTCH_WINDOW_LEVEL as i64 {
+                continue;
+            }
+            let owner_pid =
+                cfnumber_to_i64(CFDictionaryGetValue(dict, k_pid.as_ptr())).unwrap_or(-1);
+            if owner_pid == self_pid {
+                continue;
+            }
+            let bounds_val = CFDictionaryGetValue(dict, k_bounds.as_ptr());
+            if bounds_val.is_null() || CFGetTypeID(bounds_val) != CFDictionaryGetTypeID() {
+                continue;
+            }
+            let mut rect = CGRect::default();
+            if CGRectMakeWithDictionaryRepresentation(bounds_val, &mut rect) != 0
+                && rect.size.width > 1.0
+                && rect.size.height > 1.0
+                && mx >= rect.origin.x
+                && mx <= rect.origin.x + rect.size.width
+                && my >= rect.origin.y
+                && my <= rect.origin.y + rect.size.height
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn any_primary_mouse_button_down() -> bool {
+    unsafe {
+        CGEventSourceButtonState(
+            K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+            K_CG_MOUSE_BUTTON_LEFT,
+        ) != 0
+            || CGEventSourceButtonState(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_MOUSE_BUTTON_RIGHT,
+            ) != 0
+    }
+}
+
 fn ensure_macos_hover_watcher_thread() {
     HOVER_WATCHER_STARTED.get_or_init(|| {
         let _ = thread::Builder::new()
@@ -1586,13 +1689,20 @@ fn ensure_macos_hover_watcher_thread() {
 
                     let mut events: Vec<(&'static str, NativeHoverEvent)> = Vec::new();
 
-                    // Pill is non-key / non-activating -> always bridge hover into PillView
+                    // Pill is non-key / non-activating -> authoritative single source of hover truth on macOS.
+                    // Never initiate a NEW hover enter while the user is dragging/selecting in another app
+                    // or while a system popup/dropdown/drawer covers the pill.
                     let next_pill = snap.pill.and_then(|(x, y, w, h)| {
-                        if mx >= x && mx <= x + w && my >= y && my <= y + h {
-                            Some((mx - x, my - y))
-                        } else {
-                            None
+                        if !point_in_pill_hit_rect(mx, my, x, y, w, h) {
+                            return None;
                         }
+                        if !pill_inside && any_primary_mouse_button_down() {
+                            return None;
+                        }
+                        if is_point_covered_above_pill(mx, my, snap.drawer) {
+                            return None;
+                        }
+                        Some((mx - x, my - y))
                     });
                     match next_pill {
                         Some((lx, ly)) => {
@@ -2533,6 +2643,46 @@ impl PlatformBridge for MacosPlatformBridge {
         Ok(true)
     }
 
+    fn is_cursor_inside_pill(&self, raw_window_handle: usize) -> Option<bool> {
+        if raw_window_handle == 0 {
+            return Some(false);
+        }
+        if any_primary_mouse_button_down() {
+            return Some(false);
+        }
+        let (mx, my) = query_cursor_top_left_cg()?;
+        let drawer_raw = active_drawer_slot().lock().ok().and_then(|g| *g).unwrap_or(0);
+        let rects = run_on_main_sync(move || unsafe {
+            let primary_h = primary_screen_height_main();
+            let query_one = |raw: usize| -> Option<(f64, f64, f64, f64)> {
+                if raw == 0 {
+                    return None;
+                }
+                let win = raw as *mut AnyObject;
+                let vis: Bool = msg_send![win, isVisible];
+                if !vis.as_bool() {
+                    return None;
+                }
+                let frame: CGRect = msg_send![win, frame];
+                if frame.size.width <= 0.0 || frame.size.height <= 0.0 {
+                    return None;
+                }
+                Some(appkit_window_frame_to_top_left(primary_h, frame))
+            };
+            (query_one(raw_window_handle), query_one(drawer_raw))
+        })?;
+        let Some((x, y, w, h)) = rects.0 else {
+            return Some(false);
+        };
+        if !point_in_pill_hit_rect(mx, my, x, y, w, h) {
+            return Some(false);
+        }
+        if is_point_covered_above_pill(mx, my, rects.1) {
+            return Some(false);
+        }
+        Some(true)
+    }
+
     fn show_and_focus_drawer(&self, raw_window_handle: usize) -> Result<bool, PlatformError> {
         if raw_window_handle == 0 {
             return Err(PlatformError::WindowOp("null NSWindow pointer".to_string()));
@@ -3127,6 +3277,12 @@ mod tests {
         // CGEvent cursor & idle queries should succeed cleanly without Accessibility prompts
         assert!(query_cursor_top_left_cg().is_some());
         assert!(MacosPlatformBridge.user_idle_secs().is_some());
+
+        // Resting pill hit-rect trims 3pt outer transparent padding while keeping edge-dock & expanded cards exact
+        assert!(!point_in_pill_hit_rect(100.5, 100.5, 100.0, 100.0, 110.0, 38.0));
+        assert!(point_in_pill_hit_rect(105.0, 118.0, 100.0, 100.0, 110.0, 38.0));
+        assert!(point_in_pill_hit_rect(0.0, 120.0, 0.0, 100.0, 14.0, 68.0));
+        assert!(point_in_pill_hit_rect(100.5, 100.5, 100.0, 100.0, 344.0, 220.0));
     }
 
     #[test]

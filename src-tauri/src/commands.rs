@@ -848,8 +848,14 @@ pub(crate) fn cmd_set_pill_island_bounds(
     let Some(pill) = app.get_webview_window("pill") else {
         return Err("未找到胶囊窗口".to_string());
     };
-    if let Some(handle) = native_window_handle(&pill) {
-        let _ = state.platform.set_pill_key_input_enabled(handle, false);
+    // Hardware cursor verification gate: physically prevent ghost hover-peek / edge-expanded
+    // popups whenever the real OS pointer is not resting unoccluded inside the visible pill.
+    if matches!(mode, IslandStageMode::Peek | IslandStageMode::EdgeExpanded) {
+        if let Some(handle) = native_window_handle(&pill) {
+            if state.platform.is_cursor_inside_pill(handle) == Some(false) {
+                return Err("指针已移出胶囊区域".to_string());
+            }
+        }
     }
     if !pill_is_visible(&pill, state.platform.as_ref()) {
         show_pill_silently(&app, &state.engine, state.platform.as_ref());

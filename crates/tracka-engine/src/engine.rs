@@ -832,6 +832,10 @@ impl TrackaEngine {
                             }
                             let now = now_epoch_ms();
                             let _ = catch_unwind(AssertUnwindSafe(|| {
+                                // Drain any hook envelopes spooled during brief ingest jitter so no event is orphaned
+                                for env in drain_spool_envelopes_in(&wd_core.data_dir) {
+                                    wd_core.handle_raw_envelope(&env);
+                                }
                                 let _ = wd_core.run_watchdog_tick(now);
                                 if now.saturating_sub(last_prune_ms) >= PRUNE_PERIOD_MS {
                                     let _ = wd_core.store.prune_expired_history(30, now);

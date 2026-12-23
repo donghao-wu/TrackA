@@ -37,7 +37,7 @@ import {
 } from "./IslandAvatars";
 import { IslandAlertCard, islandAlertTone } from "./IslandAlertCard";
 import { computePeekStageHeight, IslandPeekCard } from "./IslandPeekCard";
-import { traySurfaceLabel } from "../utils/platform";
+import { isMacOS, traySurfaceLabel } from "../utils/platform";
 import { playTrackaSound } from "../utils/sound";
 import {
   createNativeHoverController,
@@ -226,7 +226,11 @@ export function PillView({
           });
         }
       } catch {
-        // Fallback silently if window was destroyed/hidden
+        // Backend refused (e.g. hardware cursor already left pill) or window hidden -> clear stale hover
+        if (mode === "peek" || mode === "edge_expanded") {
+          setIsHovered(false);
+          nativeHoveredRef.current = false;
+        }
       }
     },
     [clearCollapseTimer],
@@ -277,6 +281,7 @@ export function PillView({
         return;
       }
 
+      setIsHovered(false);
       setExpandedVisually(false);
       const isOff =
         immediate ||
@@ -456,6 +461,8 @@ export function PillView({
 
       const u4 = await listen<boolean>("drawer:visibility_changed", (ev) => {
         const visible = Boolean(ev.payload);
+        clearHoverTimers();
+        setIsHovered(false);
         setDrawerVisible(visible);
         if (visible && (stageModeRef.current === "peek" || stageModeRef.current === "edge_expanded")) {
           collapseToResting(true);
@@ -474,6 +481,8 @@ export function PillView({
           clearHoverTimers();
           clearCollapseTimer();
           stageReqIdRef.current += 1;
+          nativeHoveredRef.current = false;
+          setIsHovered(false);
           setExpandedVisually(false);
           setStageMode("resting");
           setStageGeo(null);
@@ -489,6 +498,7 @@ export function PillView({
         clearHoverTimers();
         clearCollapseTimer();
         stageReqIdRef.current += 1;
+        setIsHovered(false);
         setExpandedVisually(false);
         setIslandExtraExpanded(false);
         setIslandInputActive(false);
@@ -795,6 +805,9 @@ export function PillView({
   const hasNativeHoverBridgeRef = useRef(false);
 
   const handleStageMouseEnter = useCallback(() => {
+    if (isDraggingRef.current) {
+      return;
+    }
     setIsHovered(true);
     clearHoverTimers();
     if (stageModeRef.current === "alert") {
@@ -809,6 +822,8 @@ export function PillView({
         hoverOpenTimerRef.current = window.setTimeout(() => {
           hoverOpenTimerRef.current = null;
           if (
+            !isHoveredRef.current ||
+            isDraggingRef.current ||
             stageModeRef.current !== "resting" ||
             drawerVisibleRef.current ||
             dragOriginRef.current !== null
@@ -824,11 +839,13 @@ export function PillView({
           } else {
             void expandStage("edge_expanded", EDGE_EXPANDED_W, EDGE_EXPANDED_H);
           }
-        }, 120);
+        }, 160);
       } else if (settingsRef.current.island_hover_peek) {
         hoverOpenTimerRef.current = window.setTimeout(() => {
           hoverOpenTimerRef.current = null;
           if (
+            !isHoveredRef.current ||
+            isDraggingRef.current ||
             stageModeRef.current !== "resting" ||
             drawerVisibleRef.current ||
             dragOriginRef.current !== null
@@ -840,7 +857,7 @@ export function PillView({
             PEEK_STAGE_W,
             computePeekStageHeight(activeSessionCountRef.current),
           );
-        }, 240);
+        }, 320);
       }
     }
   }, [clearHoverTimers, expandStage]);
@@ -869,19 +886,7 @@ export function PillView({
     }
   }, [clearHoverTimers, collapseToResting]);
 
-  // Re-schedule Quick-Peek if cursor re-entered during the 235ms collapse transition (or drawer closed under cursor)
-  useEffect(() => {
-    if (
-      stageMode === "resting" &&
-      isHovered &&
-      !drawerVisible &&
-      hoverOpenTimerRef.current === null
-    ) {
-      handleStageMouseEnter();
-    }
-  }, [stageMode, isHovered, drawerVisible, handleStageMouseEnter]);
-
-  // macOS zero-focus-theft native cursor hover bridge for non-key floating pill NSPanel
+  // macOS zero-focus-theft native cursor hover bridge (SOLE authoritative hover source on macOS)
   useEffect(() => {
     const controller = createNativeHoverController({ dispatchMouseEvents: false });
     let unlisten: (() => void) | null = null;
@@ -889,9 +894,7 @@ export function PillView({
       hasNativeHoverBridgeRef.current = true;
       if (ev.payload.hovered) {
         const needsEnter =
-          !nativeHoveredRef.current ||
-          !isHoveredRef.current ||
-          hoverCloseTimerRef.current !== null;
+          !nativeHoveredRef.current || hoverCloseTimerRef.current !== null;
         nativeHoveredRef.current = true;
         if (needsEnter) {
           handleStageMouseEnter();
@@ -899,8 +902,9 @@ export function PillView({
         controller.update(ev.payload.x, ev.payload.y);
       } else {
         controller.clear();
-        if (nativeHoveredRef.current) {
-          nativeHoveredRef.current = false;
+        const hadHover = nativeHoveredRef.current || isHoveredRef.current;
+        nativeHoveredRef.current = false;
+        if (hadHover) {
           handleStageMouseLeave();
         }
       }
@@ -917,6 +921,10 @@ export function PillView({
   // across ALL non-notch stages (resting, orb, edge_expanded, hover peek, and alert card).
   const handleBodyPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
     if (
       (e.target as HTMLElement).closest(
         "input, textarea, select, [data-pill-no-drag]",
@@ -1554,11 +1562,13 @@ export function PillView({
   const showOrbExternalBadge =
     isOrb && !isExpandedStage && orbBadgeNum > 0;
 
+  const useNativeHoverOnly = isMacOS();
+
   return (
     <div
       className={`flex h-screen w-screen ${stageAlignClass}`}
-      onMouseEnter={handleStageMouseEnter}
-      onMouseLeave={handleStageMouseLeave}
+      onMouseEnter={useNativeHoverOnly ? undefined : handleStageMouseEnter}
+      onMouseLeave={useNativeHoverOnly ? undefined : handleStageMouseLeave}
     >
       <div className={isOrb && !isExpandedStage ? "relative inline-flex" : "contents"}>
         <div

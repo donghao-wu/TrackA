@@ -1217,6 +1217,20 @@ pub fn clear_wake_slot_in(base_dir: &Path) {
     let _ = fs::remove_file(wake_lock_path_in(base_dir));
 }
 
+/// Returns `true` if `wake.lock` was written within `window_ms` of `now_ms`,
+/// indicating an in-flight background hook auto-wake rather than a user-initiated app reopen.
+pub fn is_recent_wake_slot_in(base_dir: &Path, now_ms: i64, window_ms: i64) -> bool {
+    let lock_path = wake_lock_path_in(base_dir);
+    fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|ts| {
+            let delta = now_ms.saturating_sub(ts);
+            (0..=window_ms).contains(&delta)
+        })
+        .unwrap_or(false)
+}
+
 /// Enqueues a single missed `RawHookEnvelope` into `<base_dir>/spool/` while TrackA Desktop
 /// is waking up, bounded strictly to `MAX_SPOOL_FILES` and `MAX_SPOOL_FILE_BYTES`.
 pub fn enqueue_spool_envelope_in(
@@ -1419,11 +1433,15 @@ mod tests {
         assert_eq!(drained.last().unwrap().raw_event_name, "ev-35");
         assert!(drain_spool_envelopes_in(&dir).is_empty());
 
-        // Wake lock stampede protection + window expiry
+        // Wake lock stampede protection + window expiry + recent-wake detection
+        assert!(!is_recent_wake_slot_in(&dir, 10_000, 10_000));
         assert!(try_acquire_wake_slot_in(&dir, 10_000, 4_000));
+        assert!(is_recent_wake_slot_in(&dir, 10_500, 10_000));
+        assert!(!is_recent_wake_slot_in(&dir, 20_001, 10_000));
         assert!(!try_acquire_wake_slot_in(&dir, 11_500, 4_000));
         assert!(try_acquire_wake_slot_in(&dir, 14_001, 4_000));
         clear_wake_slot_in(&dir);
+        assert!(!is_recent_wake_slot_in(&dir, 14_050, 10_000));
         assert!(try_acquire_wake_slot_in(&dir, 14_100, 4_000));
 
         let _ = fs::remove_dir_all(&dir);

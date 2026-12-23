@@ -38,6 +38,8 @@ use tracka_engine::{
     EngineConfig, MobileBridgeManager, PingPongJumpTracker, StatusTransitionEvent, TrackaEngine,
 };
 use tracka_platform::{create_platform_bridge, foreground_matches_session_ex, ForegroundInfo};
+#[cfg(target_os = "macos")]
+use tracka_protocol::{is_recent_wake_slot_in, now_epoch_ms};
 use tracka_protocol::{clear_wake_slot_in, EnvContext, PendingApprovalView, StaleNagEvent};
 
 pub fn run() {
@@ -742,6 +744,17 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let RunEvent::Reopen { .. } = event {
                 if let Some(st) = app.try_state::<AppState>() {
+                    // Always replay any spooled events first
+                    if st.engine.drain_spooled_events() > 0 {
+                        refresh_tray_appearance(app, &st.engine);
+                    }
+                    // Belt-and-suspenders guard against legacy or third-party `open -g -a TrackA.app`
+                    // hook auto-wakes: if `wake.lock` was touched within the last 10s, swallow the
+                    // Reopen silently and NEVER pop open the full Drawer over the user's work!
+                    if is_recent_wake_slot_in(st.engine.data_dir(), now_epoch_ms(), 10_000) {
+                        clear_wake_slot_in(st.engine.data_dir());
+                        return;
+                    }
                     st.user_hid_pill.store(false, Ordering::Relaxed);
                     st.temp_island_reveal.store(false, Ordering::Relaxed);
                     st.idle_stealth_until_active.store(false, Ordering::Relaxed);

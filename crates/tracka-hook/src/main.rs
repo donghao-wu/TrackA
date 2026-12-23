@@ -10,9 +10,9 @@ use std::thread;
 use std::time::Duration;
 use tracka_protocol::{
     enqueue_spool_envelope_in, hook_stdout_contract, is_safe_desktop_executable_path,
-    is_valid_identifier, now_epoch_ms, read_launcher_config_from, read_runtime, tracka_data_dir,
-    try_acquire_wake_slot_in, AgentKind, ApprovalGateDecision, ApprovalGateResponse, EnvContext,
-    RawHookEnvelope, APPROVAL_GATE_PATH, INGEST_EVENTS_PATH,
+    is_valid_identifier, now_epoch_ms, read_launcher_config_from, read_runtime, read_runtime_from,
+    tracka_data_dir, try_acquire_wake_slot_in, AgentKind, ApprovalGateDecision,
+    ApprovalGateResponse, EnvContext, RawHookEnvelope, APPROVAL_GATE_PATH, INGEST_EVENTS_PATH,
 };
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
@@ -20,9 +20,11 @@ const MAX_STDIN_BYTES: usize = 256 * 1024;
 /// inside PowerShell, which starts `tracka-hook.exe` before piping JSON bytes (~40-150ms).
 /// A 400ms bounded guard wakes immediately on EOF while still preventing hangs on unclosed pipes.
 const STDIN_READ_TIMEOUT_MS: u64 = 400;
-const CONNECT_TIMEOUT_MS: u64 = 8;
-const WRITE_TIMEOUT_MS: u64 = 8;
-const READ_TIMEOUT_MS: u64 = 8;
+/// Loopback `ECONNREFUSED` returns in <1ms when offline; generous read/write timeouts prevent
+/// false offline detection (and spurious macOS auto-wake launches) during App Nap or CPU spikes.
+const CONNECT_TIMEOUT_MS: u64 = 25;
+const WRITE_TIMEOUT_MS: u64 = 50;
+const READ_TIMEOUT_MS: u64 = 120;
 const APPROVAL_GATE_READ_TIMEOUT_SECS: u64 = 58;
 const AUTO_WAKE_LOCK_WINDOW_MS: i64 = 4_000;
 
@@ -833,6 +835,109 @@ fn extract_macos_app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn is_tracka_desktop_exe_path(exe_path: &str) -> bool {
+    let base = exe_path.rsplit(['/', '\\']).next().unwrap_or(exe_path);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "tracka" | "tracka-desktop"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_pid_tracka_desktop(pid: u32) -> bool {
+    use std::ffi::{c_int, c_void};
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+    }
+    if pid <= 1 {
+        return false;
+    }
+    let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+    let path_len = unsafe {
+        proc_pidpath(
+            pid as c_int,
+            path_buf.as_mut_ptr() as *mut c_void,
+            path_buf.len() as u32,
+        )
+    };
+    if path_len <= 0 {
+        return false;
+    }
+    let full = String::from_utf8_lossy(&path_buf[..path_len as usize]);
+    is_tracka_desktop_exe_path(&full)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_pid_tracka_desktop(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if unsafe { kill(pid as i32, 0) } != 0 {
+        return false;
+    }
+    if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+        return is_tracka_desktop_exe_path(&exe.to_string_lossy());
+    }
+    true
+}
+
+#[cfg(windows)]
+fn is_pid_tracka_desktop(pid: u32) -> bool {
+    type Handle = *mut core::ffi::c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut exit_code: u32 = 0;
+        let alive = GetExitCodeProcess(h, &mut exit_code) != 0 && exit_code == STILL_ACTIVE;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let matched = alive
+            && QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
+            && len > 0
+            && is_tracka_desktop_exe_path(&String::from_utf16_lossy(&buf[..len as usize]));
+        let _ = CloseHandle(h);
+        matched
+    }
+}
+
+/// Checks whether the TrackA Desktop daemon recorded in `runtime.json` is still alive.
+fn is_desktop_daemon_alive_in(data_dir: &Path) -> bool {
+    let Ok(rt) = read_runtime_from(data_dir) else {
+        return false;
+    };
+    is_pid_tracka_desktop(rt.daemon_pid)
+}
+
 /// When TrackA Desktop is not running, buffers the envelope into `~/.tracka/spool/` and
 /// spawns `TrackA` detached in the background (if auto-wake is enabled
 /// and outside any manual-quit cooldown), with stampede protection via `wake.lock`.
@@ -853,8 +958,15 @@ fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
         return;
     }
 
-    // Always spool the envelope before waking so even the very first prompt/approval is captured
+    // Always spool the envelope before waking so even a transient timeout never drops events
     let _ = enqueue_spool_envelope_in(&data_dir, envelope);
+
+    // If the recorded desktop daemon is STILL alive (e.g. brief CPU/App-Nap latency jitter
+    // timed out the HTTP ack), never launch a duplicate wake — the running daemon's watchdog
+    // will drain `~/.tracka/spool/` cleanly with zero UI disruption!
+    if is_desktop_daemon_alive_in(&data_dir) {
+        return;
+    }
 
     if !try_acquire_wake_slot_in(&data_dir, now_ms, AUTO_WAKE_LOCK_WINDOW_MS) {
         return;
@@ -862,9 +974,12 @@ fn try_spool_and_auto_wake(envelope: &RawHookEnvelope) {
 
     #[cfg(target_os = "macos")]
     if let Some(app_bundle) = extract_macos_app_bundle_root(exe_path) {
-        // LaunchServices `-g` wakes TrackA.app strictly in the background with ZERO focus theft!
+        // LaunchServices `-g -n` wakes TrackA.app strictly in the background AND passes
+        // `--args --woken-by-hook` to a new process instead of delivering `kAEReopenApplication`
+        // (`RunEvent::Reopen`) to an already-running instance (which would pop open the Drawer!).
         let _ = Command::new("/usr/bin/open")
             .arg("-g")
+            .arg("-n")
             .arg("-a")
             .arg(app_bundle)
             .args(["--args", "--woken-by-hook"])
@@ -1075,5 +1190,23 @@ mod macos_tests {
     fn resolves_self_ancestors_via_libproc_without_subprocess() {
         let info = resolve_ancestors_fast();
         assert!(info.parent_pid.is_some());
+    }
+
+    #[test]
+    fn desktop_exe_matcher_and_pid_liveness_guard_work_strictly() {
+        assert!(is_tracka_desktop_exe_path(
+            "/Applications/TrackA.app/Contents/MacOS/tracka-desktop"
+        ));
+        assert!(is_tracka_desktop_exe_path(
+            "/Applications/TrackA.app/Contents/MacOS/TrackA"
+        ));
+        assert!(is_tracka_desktop_exe_path(
+            r"C:\Program Files\TrackA\TrackA.exe"
+        ));
+        assert!(!is_tracka_desktop_exe_path("/usr/bin/zsh"));
+        assert!(!is_tracka_desktop_exe_path("/Users/wdy/.tracka/bin/tracka-hook"));
+        // Test runner binary is never `tracka-desktop`, and PID 0/dead PIDs are never alive.
+        assert!(!is_pid_tracka_desktop(0));
+        assert!(!is_pid_tracka_desktop(std::process::id()));
     }
 }

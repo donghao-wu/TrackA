@@ -131,6 +131,12 @@ pub trait PlatformBridge: Send + Sync {
     fn drag_non_activating_pill(&self, _raw_window_handle: usize) -> Result<bool, PlatformError> {
         Ok(false)
     }
+    /// Hardware-verified check of whether the live OS cursor is currently resting unoccluded inside
+    /// the pill window with no mouse buttons pressed (used to physically prevent ghost hover-peek popups).
+    /// Returns `None` on platforms without an out-of-band cursor verifier.
+    fn is_cursor_inside_pill(&self, _raw_window_handle: usize) -> Option<bool> {
+        None
+    }
     /// Shows and focuses the drawer window on the current Space without triggering an OS Space switch
     /// (returns `Ok(true)` when handled natively, e.g. macOS Nonactivating NSPanel).
     fn show_and_focus_drawer(&self, _raw_window_handle: usize) -> Result<bool, PlatformError> {
