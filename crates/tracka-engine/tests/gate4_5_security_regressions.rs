@@ -425,6 +425,7 @@ fn bh05_none_pid_stall_detection_and_cross_platform_app_matching() {
         app_name: "Cursor".into(),
         window_title: "TrackA — src/App.tsx".into(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
     assert!(foreground_matches_session(&fg_mac, Some("Cursor.exe"), "TrackA"));
     assert!(foreground_matches_session(&fg_mac, Some("Cursor.app"), "TrackA"));

@@ -1,11 +1,13 @@
 use crate::llm::strip_think_blocks;
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::Duration;
 use tracka_adapters::cleaner::{is_safe_local_file_path, parse_iso8601_to_epoch_ms, scrub_secrets};
 use tracka_protocol::{
-    now_epoch_ms, SessionRecord, SessionStatus, TranscriptTailSnapshot, TranscriptTurn,
+    now_epoch_ms, AgentKind, SessionRecord, SessionStatus, TranscriptTailSnapshot, TranscriptTurn,
 };
 
 /// Maximum bytes read from the tail of a transcript file (64 KiB keeps reads < 1ms even on 50MB logs).
@@ -391,6 +393,92 @@ fn build_session_context_fallback_turns(session: &SessionRecord) -> Vec<Transcri
 
 /// Extracts the most recent secret-scrubbed conversation turns for 3-second context recovery (v0.5 M1).
 /// Never panics, never follows unsafe symlinks/UNC paths, and gracefully falls back to `SessionRecord.context`.
+/// Reads the most recent user/assistant message turns for a Cursor 3.34+ Molten session
+/// directly from `molten/molten-search-index.sqlite` (read-only, secret-scrubbed).
+pub fn extract_cursor_molten_tail_in_db(
+    db_path: &Path,
+    session_id: &str,
+    max_turns: usize,
+) -> Option<(Vec<TranscriptTurn>, bool)> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(120));
+
+    let fetch_limit = (max_turns.saturating_mul(3).max(8)).min(48) as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.idx, b.c0, s.updated_at
+             FROM sessions s
+             JOIN messages m ON m.session = s.id
+             JOIN bodies_content b ON b.id = m.id
+             WHERE s.session_id = ?1
+             ORDER BY m.turn DESC, m.idx DESC
+             LIMIT ?2",
+        )
+        .ok()?;
+
+    let rows = stmt
+        .query_map(params![session_id, fetch_limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .ok()?;
+
+    let mut picked: Vec<TranscriptTurn> = Vec::with_capacity(max_turns);
+    let mut saw_extra = false;
+    for row in rows.flatten() {
+        let (idx, body_opt, updated_at) = row;
+        let Some(raw) = body_opt else {
+            continue;
+        };
+        let role = if idx == 0 { "user" } else { "assistant" };
+        if role == "user" && is_noise_user_prompt(&raw) {
+            continue;
+        }
+        let (clean, _) = truncate_clean_text(&raw, MAX_TURN_CHARS);
+        if clean.is_empty() {
+            continue;
+        }
+        if picked.len() >= max_turns {
+            saw_extra = true;
+            break;
+        }
+        picked.push(TranscriptTurn {
+            role: role.to_string(),
+            text: clean,
+            timestamp_ms: updated_at,
+        });
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    picked.reverse();
+    Some((picked, saw_extra))
+}
+
+fn extract_cursor_molten_tail(
+    session: &SessionRecord,
+    limit: usize,
+) -> Option<(Vec<TranscriptTurn>, bool)> {
+    if session.agent != AgentKind::Cursor {
+        return None;
+    }
+    let sid = crate::session_title::extract_cursor_session_id(session)?;
+    for root in crate::session_title::candidate_cursor_data_roots(&session.environment) {
+        let molten_db = root.join("molten").join("molten-search-index.sqlite");
+        if let Some(res) = extract_cursor_molten_tail_in_db(&molten_db, &sid, limit) {
+            return Some(res);
+        }
+    }
+    None
+}
+
 pub fn extract_session_transcript_tail(
     session: &SessionRecord,
     max_turns: usize,
@@ -451,6 +539,16 @@ pub fn extract_session_transcript_tail(
                 }
             }
         }
+    }
+
+    if let Some((turns, truncated)) = extract_cursor_molten_tail(session, limit) {
+        return TranscriptTailSnapshot {
+            session_id: session.session_id.clone(),
+            turns,
+            truncated,
+            source: "cursor_molten_sqlite".to_string(),
+            captured_at_ms: now,
+        };
     }
 
     let fallback = build_session_context_fallback_turns(session);
@@ -604,6 +702,47 @@ mod tests {
         let fsnap = extract_session_transcript_tail(&dummy_session(None), 4);
         assert_eq!(fsnap.source, "session_context");
         assert!(fsnap.turns.iter().any(|t| t.text.contains("等待确认是否迁移旧表")));
+
+        // Cursor 3.34+ Molten SQLite transcript tail extracts chronological turns and scrubs secrets
+        let molten_db = dir.join("molten-search-index.sqlite");
+        {
+            let conn = Connection::open(&molten_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id INTEGER PRIMARY KEY, session_id TEXT UNIQUE, updated_at INTEGER);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, session INTEGER, turn INTEGER, idx INTEGER);
+                 CREATE TABLE bodies_content (id INTEGER PRIMARY KEY, c0 TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, session_id, updated_at) VALUES (14, '7e77841c-500c-4fb1-acc4-98aec9cc2b11', 1797174159000)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO messages (id, session, turn, idx) VALUES (1, 14, 1, 0)", []).unwrap();
+            conn.execute("INSERT INTO messages (id, session, turn, idx) VALUES (2, 14, 1, 3)", []).unwrap();
+            conn.execute(
+                "INSERT INTO bodies_content (id, c0) VALUES (1, '帮我核对 key sk-proj-9876543210abcdefghijklmnop')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bodies_content (id, c0) VALUES (2, '已定位问题，接下来直接修。')",
+                [],
+            )
+            .unwrap();
+        }
+        let (mturns, mtrunc) = extract_cursor_molten_tail_in_db(
+            &molten_db,
+            "7e77841c-500c-4fb1-acc4-98aec9cc2b11",
+            4,
+        )
+        .expect("molten tail");
+        assert!(!mtrunc);
+        assert_eq!(mturns.len(), 2);
+        assert_eq!(mturns[0].role, "user");
+        assert!(!mturns[0].text.contains("sk-proj-9876543210"));
+        assert_eq!(mturns[1].role, "assistant");
+        assert!(mturns[1].text.contains("已定位问题"));
 
         let _ = fs::remove_dir_all(&dir);
     }

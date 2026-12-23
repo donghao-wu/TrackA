@@ -249,14 +249,18 @@ pub fn parse_cursor_usage(
             .or_else(|| plan.get("totalSpend"))
             .and_then(|v| v.as_f64());
         let limit = plan.get("limit").and_then(|v| v.as_f64());
-        let pct_opt = plan
+        // Prefer real billing spend ratio (`used / limit`) whenever available so the progress bar
+        // NEVER contradicts the displayed `$used / $limit` detail (Cursor's `totalPercentUsed` field
+        // frequently desyncs/freezes at low values like 3% even when spend is at 60%+).
+        let spend_pct = match (used, limit) {
+            (Some(u), Some(l)) if l > 0.0 && u >= 0.0 => Some((u / l) * 100.0),
+            _ => None,
+        };
+        let api_total_pct = plan
             .get("totalPercentUsed")
             .or_else(|| plan.get("total_percent_used"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| match (used, limit) {
-                (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
-                _ => None,
-            });
+            .and_then(|v| v.as_f64());
+        let pct_opt = spend_pct.or(api_total_pct);
         if let Some(pct) = pct_opt {
             let detail = match (used, limit) {
                 (Some(u), Some(l)) if l > 0.0 => {
@@ -515,5 +519,25 @@ mod tests {
         assert!((p.used_pct - 7.58).abs() < 0.01);
         assert_eq!(p.detail.as_deref(), Some("$15.16 / $200.00"));
         assert_eq!(q.extra_label.as_deref(), Some("按量 $4.50 / $50.00"));
+
+        // Desynced/frozen `totalPercentUsed` (3.3%) vs real billing spend (`$41.48 / $70.00` = 59.26%):
+        // progress bar MUST match real `$used / $limit` ratio instead of showing contradictory 3%!
+        let desynced = json!({
+            "billingCycleEnd": "2026-12-31T00:00:00.000Z",
+            "membershipType": "pro_plus",
+            "individualUsage": {
+                "plan": {
+                    "used": 4148,
+                    "limit": 7000,
+                    "autoPercentUsed": 3.0,
+                    "apiPercentUsed": 3.0,
+                    "totalPercentUsed": 3.305
+                }
+            }
+        });
+        let q2 = parse_cursor_usage(&desynced, None, now).expect("parse desynced cursor");
+        let p2 = q2.primary.unwrap();
+        assert!((p2.used_pct - 59.257).abs() < 0.05, "expected ~59.26%, got {}", p2.used_pct);
+        assert_eq!(p2.detail.as_deref(), Some("$41.48 / $70.00"));
     }
 }

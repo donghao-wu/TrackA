@@ -33,11 +33,14 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use tauri::RunEvent;
 use tauri::{Emitter, Manager, WindowEvent};
-use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracka_engine::{
     EngineConfig, MobileBridgeManager, PingPongJumpTracker, StatusTransitionEvent, TrackaEngine,
 };
-use tracka_platform::{create_platform_bridge, foreground_matches_session_ex, ForegroundInfo};
+use tracka_platform::{
+    create_platform_bridge, foreground_matches_session_ex, is_likely_fullscreen_game,
+    ForegroundInfo,
+};
 #[cfg(target_os = "macos")]
 use tracka_protocol::{is_recent_wake_slot_in, now_epoch_ms};
 use tracka_protocol::{clear_wake_slot_in, EnvContext, PendingApprovalView, StaleNagEvent};
@@ -115,6 +118,8 @@ pub fn run() {
             let drawer_restore_bounds = Arc::new(Mutex::new(None::<(i32, i32, u32, u32)>));
             let user_hid_pill = Arc::new(AtomicBool::new(false));
             let auto_hidden_fullscreen = Arc::new(AtomicBool::new(false));
+            let in_fullscreen_game = Arc::new(AtomicBool::new(false));
+            let hotkeys_suspended_for_game = Arc::new(AtomicBool::new(false));
             let started_via_autostart = env::args().any(|a| a == "--autostart");
 
             let engine = Arc::new(
@@ -177,6 +182,9 @@ pub fn run() {
                 drawer_restore_bounds: Arc::clone(&drawer_restore_bounds),
                 user_hid_pill: Arc::clone(&user_hid_pill),
                 idle_stealth_until_active: Arc::clone(&idle_stealth_until_active),
+                auto_hidden_fullscreen: Arc::clone(&auto_hidden_fullscreen),
+                in_fullscreen_game: Arc::clone(&in_fullscreen_game),
+                hotkeys_suspended_for_game: Arc::clone(&hotkeys_suspended_for_game),
                 temp_island_reveal: Arc::clone(&temp_island_reveal),
                 hotkey_bindings: Arc::clone(&hotkey_bindings),
                 hotkey_recording: Arc::clone(&hotkey_recording),
@@ -199,11 +207,16 @@ pub fn run() {
                     let _ = platform.configure_non_activating_pill(handle);
                 }
                 let settings = engine.get_settings();
-                let hide_for_fs = settings.hide_pill_in_fullscreen
-                    && platform
-                        .get_foreground_window_info()
-                        .map(|fg| fg.is_fullscreen)
-                        .unwrap_or(false);
+                let init_fg_info = platform.get_foreground_window_info();
+                let init_fs_game = settings.fullscreen_game_guard
+                    && init_fg_info.as_ref().is_some_and(is_likely_fullscreen_game);
+                if init_fs_game {
+                    in_fullscreen_game.store(true, Ordering::SeqCst);
+                    platform.set_fullscreen_game_active(true);
+                }
+                let hide_for_fs = init_fs_game
+                    || (settings.hide_pill_in_fullscreen
+                        && init_fg_info.as_ref().is_some_and(|fg| fg.is_fullscreen));
                 if hide_for_fs {
                     auto_hidden_fullscreen.store(true, Ordering::Relaxed);
                 } else if !initial_idle_stealth {
@@ -367,9 +380,12 @@ pub fn run() {
                 let blur_handle = handle.clone();
                 let blur_bindings = Arc::clone(&hotkey_bindings);
                 let blur_recording = Arc::clone(&hotkey_recording);
+                let blur_hotkeys_suspended = Arc::clone(&hotkeys_suspended_for_game);
                 drawer.on_window_event(move |event| match event {
                     WindowEvent::Focused(false) => {
-                        if blur_recording.swap(false, Ordering::SeqCst) {
+                        if blur_recording.swap(false, Ordering::SeqCst)
+                            && !blur_hotkeys_suspended.load(Ordering::SeqCst)
+                        {
                             restore_registered_hotkeys(&blur_handle, &blur_bindings);
                         }
                         if !pin_flag.load(Ordering::Relaxed) && !fs_flag.load(Ordering::Relaxed) {
@@ -416,6 +432,11 @@ pub fn run() {
                         let Some(st) = app.try_state::<AppState>() else {
                             return;
                         };
+                        if st.in_fullscreen_game.load(Ordering::Relaxed)
+                            && st.engine.get_settings().fullscreen_game_guard
+                        {
+                            return;
+                        }
                         match action {
                             HotkeyAction::ToggleDrawer => {
                                 toggle_drawer_window(app, st.platform.as_ref());
@@ -440,6 +461,11 @@ pub fn run() {
             for warning in apply_global_hotkeys_startup(&handle, &hotkey_bindings, &initial_settings) {
                 eprintln!("[TrackA] Global shortcut startup notice: {warning}");
             }
+            if in_fullscreen_game.load(Ordering::SeqCst)
+                && !hotkeys_suspended_for_game.swap(true, Ordering::SeqCst)
+            {
+                let _ = handle.global_shortcut().unregister_all();
+            }
 
             // Push live session snapshots + dynamically morph pill & recolor tray icon on changes
             let emit_handle = handle.clone();
@@ -448,21 +474,26 @@ pub fn run() {
             let emit_stealth = Arc::clone(&idle_stealth_until_active);
             let emit_user_hid = Arc::clone(&user_hid_pill);
             let emit_fs_hid = Arc::clone(&auto_hidden_fullscreen);
+            let emit_in_fs_game = Arc::clone(&in_fullscreen_game);
             engine.on_sessions_changed(Arc::new(move || {
                 if let Some(eng) = weak_engine.upgrade() {
                     let counts = eng.summary_counts();
+                    let fs_game_active = emit_in_fs_game.load(Ordering::Relaxed)
+                        && eng.get_settings().fullscreen_game_guard;
                     // If booted silently via `--autostart` with 0 sessions, reveal pill non-actively
-                    // as soon as the first AI session becomes active!
-                    if counts.total_active > 0
+                    // as soon as the first AI session becomes active (unless shielded by Fullscreen Game Guard).
+                    if !fs_game_active
+                        && counts.total_active > 0
                         && emit_stealth.swap(false, Ordering::Relaxed)
                         && !emit_user_hid.load(Ordering::Relaxed)
                         && !emit_fs_hid.load(Ordering::Relaxed)
                     {
-                        let hide_for_fs = eng.get_settings().hide_pill_in_fullscreen
-                            && emit_platform
-                                .get_foreground_window_info()
-                                .map(|fg| fg.is_fullscreen)
-                                .unwrap_or(false);
+                        let cur_set = eng.get_settings();
+                        let fg_info = emit_platform.get_foreground_window_info();
+                        let hide_for_fs = (cur_set.fullscreen_game_guard
+                            && fg_info.as_ref().is_some_and(is_likely_fullscreen_game))
+                            || (cur_set.hide_pill_in_fullscreen
+                                && fg_info.as_ref().is_some_and(|fg| fg.is_fullscreen));
                         if hide_for_fs {
                             emit_fs_hid.store(true, Ordering::Relaxed);
                         } else {
@@ -474,7 +505,9 @@ pub fn run() {
                         counts,
                     };
                     let _ = emit_handle.emit("sessions:updated", payload);
-                    sync_pill_window_bounds(&emit_handle, &eng, emit_platform.as_ref());
+                    if !fs_game_active {
+                        sync_pill_window_bounds(&emit_handle, &eng, emit_platform.as_ref());
+                    }
                     refresh_tray_appearance(&emit_handle, &eng);
                 }
             }));
@@ -594,6 +627,10 @@ pub fn run() {
             let fg_user_hid = Arc::clone(&user_hid_pill);
             let fg_temp_reveal = Arc::clone(&temp_island_reveal);
             let fg_fs_hidden = Arc::clone(&auto_hidden_fullscreen);
+            let fg_in_fs_game = Arc::clone(&in_fullscreen_game);
+            let fg_hotkeys_suspended = Arc::clone(&hotkeys_suspended_for_game);
+            let fg_hotkey_bindings = Arc::clone(&hotkey_bindings);
+            let fg_hotkey_recording = Arc::clone(&hotkey_recording);
             let fg_platform = Arc::clone(&platform);
             let fg_last_ext = Arc::clone(&last_external_fg);
             let _ = platform.start_foreground_watcher(Arc::new(move |fg: ForegroundInfo| {
@@ -618,14 +655,43 @@ pub fn run() {
                         }
                     }
                 }
-                // (1) Optional fullscreen auto-hide (opt-in via `settings.hide_pill_in_fullscreen`,
-                // default false so pill floats non-actively over fullscreen videos without popping taskbar)
+                // (1) Strict Fullscreen Game Guard (default ON) + optional fullscreen video auto-hide:
+                // - Fullscreen games (exclusive D3D or borderless) immediately hide the pill (even if
+                //   an alert was open), pause hover polling, and release global shortcuts so DirectX
+                //   Independent Flip / MPO and in-game key combos (e.g. Shift+Alt+A) are never disrupted.
+                // - Non-game fullscreen apps (browsers/videos) keep honoring `hide_pill_in_fullscreen`.
                 if let Some(eng) = fg_engine.upgrade() {
-                    let should_hide_fs = eng.get_settings().hide_pill_in_fullscreen;
+                    let cur_settings = eng.get_settings();
+                    let is_fs_game =
+                        cur_settings.fullscreen_game_guard && is_likely_fullscreen_game(&fg);
+                    let was_fs_game = fg_in_fs_game.swap(is_fs_game, Ordering::SeqCst);
+                    if is_fs_game != was_fs_game {
+                        fg_platform.set_fullscreen_game_active(is_fs_game);
+                        if is_fs_game {
+                            if !fg_hotkey_recording.load(Ordering::SeqCst)
+                                && !fg_hotkeys_suspended.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = fg_handle.global_shortcut().unregister_all();
+                            }
+                        } else if fg_hotkeys_suspended.swap(false, Ordering::SeqCst)
+                            && !fg_hotkey_recording.load(Ordering::SeqCst)
+                        {
+                            restore_registered_hotkeys(&fg_handle, &fg_hotkey_bindings);
+                        }
+                    }
+
+                    let should_hide_fs =
+                        is_fs_game || (cur_settings.hide_pill_in_fullscreen && fg.is_fullscreen);
                     if let Some(pill) = fg_handle.get_webview_window("pill") {
-                        if should_hide_fs && fg.is_fullscreen {
-                            // Never interrupt a temporary Dynamic Island alert reveal while it's open
-                            if pill_is_visible(&pill, fg_platform.as_ref())
+                        if should_hide_fs {
+                            if is_fs_game {
+                                // Strictly shield fullscreen games even if a temporary island alert was open
+                                fg_temp_reveal.store(false, Ordering::Relaxed);
+                                if pill_is_visible(&pill, fg_platform.as_ref()) {
+                                    fg_fs_hidden.store(true, Ordering::Relaxed);
+                                    hide_pill_silently(&fg_handle, fg_platform.as_ref());
+                                }
+                            } else if pill_is_visible(&pill, fg_platform.as_ref())
                                 && !fg_temp_reveal.load(Ordering::Relaxed)
                             {
                                 fg_fs_hidden.store(true, Ordering::Relaxed);
@@ -656,6 +722,9 @@ pub fn run() {
             commands::cmd_request_macos_accessibility,
             commands::cmd_open_macos_accessibility_settings,
             commands::cmd_copy_to_clipboard,
+            commands::cmd_get_app_version,
+            commands::cmd_check_for_updates,
+            commands::cmd_open_release_url,
             commands::cmd_list_sessions,
             commands::cmd_get_summary_counts,
             commands::cmd_update_user_note,

@@ -15,6 +15,7 @@ import { MobileBridgeSettingsSection } from "./settings/MobileBridgeSettingsSect
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { LlmEngineSection } from "./settings/LlmEngineSection";
 import { AgentIntegrationsSection } from "./settings/AgentIntegrationsSection";
+import { VersionAndUpdateSection } from "./settings/VersionAndUpdateSection";
 
 export function AgentsSettingsPanel({
   stats,
@@ -240,6 +241,7 @@ export function AgentsSettingsPanel({
           updateSetting={updateSetting}
           setNotice={setNotice}
         />
+        <VersionAndUpdateSection mac={mac} setNotice={setNotice} />
       </div>
     </div>
   );

@@ -1453,6 +1453,7 @@ fn query_foreground_native() -> Option<ForegroundInfo> {
         app_name,
         window_title,
         is_fullscreen,
+        is_exclusive_fullscreen: false,
     })
 }
 
@@ -2089,7 +2090,7 @@ fn try_switch_ax_ide_session_in_window(
     session_title_hint: &str,
     workspace_matcher: Option<&str>,
 ) -> bool {
-    if session_title_hint.trim().chars().count() < 4 || unsafe { AXIsProcessTrusted() } == 0 {
+    if session_title_hint.trim().chars().count() < 2 || unsafe { AXIsProcessTrusted() } == 0 {
         return false;
     }
 
@@ -2252,7 +2253,7 @@ fn try_switch_ax_ide_session_in_window(
                     }
                     .unwrap_or_default();
 
-                    if label.trim().chars().count() >= 4 {
+                    if label.trim().chars().count() >= 2 {
                         let rect_outside_win =
                             rect.3 <= wt || rect.1 >= wb || rect.2 <= wl || rect.0 >= wr;
                         let zone_opt = if !rect_outside_win {
@@ -3100,6 +3101,16 @@ impl PlatformBridge for MacosPlatformBridge {
             return Ok(false);
         }
         if let Ok(st) = Command::new("/usr/bin/open").arg(uri).status() {
+            return Ok(st.success());
+        }
+        Ok(false)
+    }
+
+    fn open_release_url(&self, url: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_release_url(url) {
+            return Ok(false);
+        }
+        if let Ok(st) = Command::new("/usr/bin/open").arg(url).status() {
             return Ok(st.success());
         }
         Ok(false)

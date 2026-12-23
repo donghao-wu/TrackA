@@ -1,5 +1,6 @@
 {
   "bundle": {
+    "targets": ["nsis"],
     "resources": {
       "../target/release/tracka-hook.exe": "bin/tracka-hook.exe"
     }

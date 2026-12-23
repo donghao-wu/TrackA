@@ -413,6 +413,23 @@ pub fn apply_normalized_event(
     if let Some(conclusion) = ev.agent_conclusion {
         rec.context.last_agent_conclusion = Some(scrub_secrets(&conclusion));
     }
+    let mut recorded_hook_exact_tokens = false;
+    if let Some(hook_turn) = ev.token_turn {
+        if let Ok((ctx_w, tot_w)) = store.record_token_turns(
+            &rec.session_id,
+            &rec.agent,
+            &rec.environment,
+            &rec.project_name,
+            rec.workspace_path.as_deref(),
+            rec.model_name.as_deref(),
+            &[hook_turn],
+            ev.timestamp_ms,
+        ) {
+            rec.latest_context_tokens = ctx_w;
+            rec.total_session_tokens = tot_w;
+            recorded_hook_exact_tokens = true;
+        }
+    }
 
     // Detect multi-turn resume even if agent's invocationNum doesn't reset to 1
     let resuming_new_turn = ev.is_new_turn
@@ -441,7 +458,8 @@ pub fn apply_normalized_event(
         ev.status_transition,
         Some(SessionStatus::Completed) | Some(SessionStatus::Error)
     ) {
-        let mut recorded_exact_tokens = false;
+        let mut recorded_exact_tokens =
+            recorded_hook_exact_tokens || rec.latest_context_tokens > 0;
         if let Some(ref tp) = rec.transcript_path {
             let host_tp = resolve_host_readable_path(tp, &rec.environment);
             if is_safe_local_file_path(&host_tp, &rec.environment) {

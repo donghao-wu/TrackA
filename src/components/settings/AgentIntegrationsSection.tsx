@@ -422,9 +422,30 @@ export function AgentIntegrationsSection({
           />
         </div>
 
+        <div
+          className="flex items-center justify-between py-2.5"
+          style={{ borderBottom: "1px solid var(--hairline)" }}
+        >
+          <HudTooltip
+            content="检测到独占或无边框全屏游戏时自动隐藏胶囊、暂停弹窗与悬停预览并临时释放全局快捷键，防止打断显卡直出造成卡顿或按键失控；全屏看视频不受影响"
+            placement="top"
+          >
+            <span className="text-hud-sm" style={{ color: "var(--ink)" }}>
+              全屏游戏防卡顿免打扰
+            </span>
+          </HudTooltip>
+          <ToggleSwitch
+            checked={settings.fullscreen_game_guard !== false}
+            onChange={(v) =>
+              void updateSetting({ fullscreen_game_guard: v })
+            }
+            label="全屏游戏防卡顿免打扰"
+          />
+        </div>
+
         <div className="flex items-center justify-between py-2.5">
           <HudTooltip
-            content="全屏应用/视频时隐藏静息胶囊，遇到待审批或异常仍临时浮出提醒并自动收隐"
+            content="全屏浏览器/视频时隐藏静息胶囊，遇到待审批或异常仍临时浮出提醒并自动收隐"
             placement="top"
           >
             <span className="text-hud-sm" style={{ color: "var(--ink)" }}>

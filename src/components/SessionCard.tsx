@@ -13,6 +13,7 @@ import {
   getSessionDisplayTitle,
   hasDistinctProjectBadge,
   isRunningSession,
+  resolveEffectiveContextThresholds,
   toViewTransitionName,
   type FocusOutcome,
   type MemoryAnchor,
@@ -131,8 +132,19 @@ export function SessionCard({
       : null;
   const ctxTokens = session.latest_context_tokens ?? 0;
   const totalTokens = session.total_session_tokens ?? 0;
-  const isCtxCritical = ctxTokens >= contextCriticalTokens;
-  const isCtxWarn = !isCtxCritical && ctxTokens >= contextWarnTokens;
+  const {
+    windowTokens: ctxWindowTokens,
+    warnTokens: effectiveCtxWarn,
+    criticalTokens: effectiveCtxCritical,
+  } = resolveEffectiveContextThresholds(
+    session,
+    contextWarnTokens,
+    contextCriticalTokens,
+  );
+  const ctxPct =
+    ctxWindowTokens > 0 ? Math.min(100, Math.round((ctxTokens / ctxWindowTokens) * 100)) : 0;
+  const isCtxCritical = ctxTokens >= effectiveCtxCritical;
+  const isCtxWarn = !isCtxCritical && ctxTokens >= effectiveCtxWarn;
   const elapsed = formatElapsed(session.status_changed_at_ms, nowMs);
   const doneSteps = session.context.steps.filter(
     (st) => st.status === "done",
@@ -459,8 +471,8 @@ export function SessionCard({
                 placement="top"
                 content={
                   isCtxCritical
-                    ? `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok（高膨胀衰减区），建议展开复制接力摘要新开会话`
-                    : `当前会话上下文已达 ${ctxTokens.toLocaleString()} tok，接近长上下文预警线`
+                    ? `当前会话上下文已达 ${ctxTokens.toLocaleString()} / ${ctxWindowTokens.toLocaleString()} tok（${ctxPct}%，高膨胀衰减区），建议展开复制接力摘要新开会话`
+                    : `当前会话上下文已达 ${ctxTokens.toLocaleString()} / ${ctxWindowTokens.toLocaleString()} tok（${ctxPct}%），接近长上下文预警线`
                 }
               >
                 <span
@@ -479,7 +491,7 @@ export function SessionCard({
                         }
                   }
                 >
-                  {formatTokenCompact(ctxTokens)} ctx
+                  {formatTokenCompact(ctxTokens)} · {ctxPct}%
                 </span>
               </HudTooltip>
             )}
@@ -851,7 +863,7 @@ export function SessionCard({
               }
             >
               <span className="min-w-0 truncate">
-                上下文窗口 {formatTokenCompact(ctxTokens)} ·{" "}
+                上下文窗口 {formatTokenCompact(ctxTokens)} / {formatTokenCompact(ctxWindowTokens)} ({ctxPct}%) ·{" "}
                 {isCtxCritical ? "建议新开清爽会话降本提速" : "上下文水位偏高"}
               </span>
               <button

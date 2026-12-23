@@ -488,6 +488,7 @@ impl AgentAdapter for DeclarativeCustomAdapter {
             tool_summary: tool_name.map(|t| scrub_secrets(&truncate_chars(t, 80))),
             increment_tool_count: tool_name.is_some(),
             agent_conclusion: conclusion,
+            token_turn: None,
             subagent_delta: 0,
             is_subagent_only: false,
             is_session_end: false,

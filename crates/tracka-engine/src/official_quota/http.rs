@@ -75,7 +75,7 @@ pub fn normalize_http_proxy_url(raw: &str) -> Option<String> {
     None
 }
 
-fn detect_system_http_proxy() -> Option<String> {
+pub(crate) fn detect_system_http_proxy() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(val) = env::var(key) {
             if let Some(norm) = normalize_http_proxy_url(&val) {

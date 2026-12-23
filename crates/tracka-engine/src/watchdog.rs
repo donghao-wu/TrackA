@@ -8,6 +8,7 @@ use tracka_protocol::{
 };
 
 pub const STALL_THRESHOLD_MS: i64 = 5 * 60 * 1000; // 5 minutes
+pub const CHILD_SUBAGENT_SILENT_COMPLETE_MS: i64 = 30 * 60 * 1000; // 30 minutes silent -> auto-complete abandoned subagent
 pub const SUSPECTED_WAIT_THRESHOLD_MS: i64 = 12 * 1000; // 12s without children on non-explicit agents
 pub const NAG_APPROVAL_MS: i64 = 10 * 60 * 1000; // 10 minutes
 pub const NAG_INPUT_OR_ERROR_MS: i64 = 15 * 60 * 1000; // 15 minutes
@@ -86,9 +87,32 @@ impl ProcessSnapshot {
         (agent_pid, host_app)
     }
 
-    /// Checks whether `root_pid` currently has any descendant worker process running
-    /// (e.g. `cargo.exe`, `rustc.exe`, `node.exe`, `pytest.exe`, `powershell.exe`, `git.exe`).
+    /// Returns `true` when `pid` belongs to a long-lived shared IDE language-server daemon
+    /// (e.g. Antigravity's `language_server_windows_x64.exe`) that serves many conversations
+    /// simultaneously and permanently owns MCP/LSP helper children.
+    pub fn is_shared_daemon_process(&self, pid: u32) -> bool {
+        self.processes
+            .get(&pid)
+            .map(|(_, exe)| is_shared_daemon_exe(exe))
+            .unwrap_or(false)
+    }
+
+    /// Checks whether `root_pid` currently has any active worker descendant process running
+    /// (e.g. `cargo.exe`, `rustc.exe`, `pytest.exe`, `powershell.exe`, `git.exe`),
+    /// while ignoring Electron/IDE multi-process helpers (same-exe renderer/GPU children,
+    /// crashpad handlers, and shared `language_server*` daemon subtrees) so idle GUI IDEs
+    /// never falsely keep dead sessions `RUNNING` forever.
     pub fn has_active_descendant(&self, root_pid: u32) -> bool {
+        let root_exe = self
+            .processes
+            .get(&root_pid)
+            .map(|(_, exe)| exe.as_str())
+            .unwrap_or("");
+        if is_shared_daemon_exe(root_exe) {
+            return false;
+        }
+        let root_is_gui_ide = is_gui_ide_host_exe(root_exe);
+
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
         for (&pid, &(ppid, _)) in &self.processes {
             if pid != ppid && ppid != 0 {
@@ -107,8 +131,24 @@ impl ProcessSnapshot {
                 continue;
             }
             if let Some((_, exe_lower)) = self.processes.get(&cid) {
-                // Ignore idle console host wrappers; count actual shell/build/tool processes
-                if exe_lower != "conhost.exe" && exe_lower != "tracka-hook.exe" {
+                // Never traverse into or count shared language-server daemons (permanent MCP/LSP trees)
+                if is_shared_daemon_exe(exe_lower) {
+                    continue;
+                }
+                let is_passive_helper = matches!(
+                    exe_lower.as_str(),
+                    "conhost.exe"
+                        | "tracka-hook.exe"
+                        | "tracka-hook"
+                        | "crashpad_handler.exe"
+                        | "crashpad_handler"
+                        | "chrome_crashpad_handler"
+                ) || (root_is_gui_ide
+                    && (exe_lower == root_exe
+                        || exe_lower.contains("helper")
+                        || exe_lower == "electron.exe"
+                        || exe_lower == "electron"));
+                if !is_passive_helper {
                     return true;
                 }
             }
@@ -118,6 +158,32 @@ impl ProcessSnapshot {
         }
         false
     }
+}
+
+fn is_shared_daemon_exe(exe_lower: &str) -> bool {
+    exe_lower.starts_with("language_server")
+        || exe_lower.contains("language-server")
+        || exe_lower.starts_with("cursor-agent-host")
+}
+
+fn is_gui_ide_host_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "cursor.exe"
+            | "cursor"
+            | "antigravity.exe"
+            | "antigravity"
+            | "code.exe"
+            | "code"
+            | "code - insiders.exe"
+            | "code - insiders"
+            | "windsurf.exe"
+            | "windsurf"
+            | "zed.exe"
+            | "zed"
+            | "electron.exe"
+            | "electron"
+    )
 }
 
 pub trait ProcessInspector: Send + Sync {
@@ -342,8 +408,16 @@ pub fn auto_archive_inactive_sessions(
     let mut archived_count = 0usize;
 
     for rec in sessions {
-        if rec.flags.archived || rec.flags.pinned || rec.parent_session_id.is_some() {
+        if rec.flags.archived || rec.flags.pinned {
             continue;
+        }
+        // If a child subagent's parent is already archived, retire the child immediately as well.
+        if let Some(ref parent_id) = rec.parent_session_id {
+            if store.is_ancestor_archived(parent_id).unwrap_or(false) {
+                store.archive_session(&rec.session_id)?;
+                archived_count += 1;
+                continue;
+            }
         }
         if rec.status == SessionStatus::Running {
             continue;
@@ -405,6 +479,12 @@ pub fn reconcile_active_sessions_with_ttl(
     if sessions.is_empty() {
         return Ok(ReconcileOutcome::default());
     }
+    // Capture parent statuses once so abandoned child subagents can converge cleanly when parent finished
+    let parent_statuses: HashMap<String, (SessionStatus, bool)> = sessions
+        .iter()
+        .filter(|s| s.parent_session_id.is_none())
+        .map(|s| (s.session_id.clone(), (s.status, s.flags.archived)))
+        .collect();
     // Reconcile child subagents BEFORE root parent sessions so active subagents refresh their
     // parent's heartbeat in the same tick and a pinned parent never gets a false 1-tick STALLED.
     sessions.sort_by_key(|s| if s.parent_session_id.is_some() { 0u8 } else { 1u8 });
@@ -580,7 +660,9 @@ pub fn reconcile_active_sessions_with_ttl(
                         rec.active_subagent_count = 0;
                         rec.status_changed_at_ms = now_ms;
                         dirty = true;
-                    } else if proc_snap.has_active_descendant(agent_pid) {
+                    } else if rec.parent_session_id.is_none()
+                        && proc_snap.has_active_descendant(agent_pid)
+                    {
                         rec.last_heartbeat_at_ms = now_ms;
                         if rec.status == SessionStatus::WaitingApproval
                             && rec.approval_confidence == Some(ApprovalConfidence::Suspected)
@@ -604,10 +686,30 @@ pub fn reconcile_active_sessions_with_ttl(
                     {
                         let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
                         if idle_ms >= STALL_THRESHOLD_MS {
-                            rec.status = SessionStatus::Stalled;
+                            let parent_finished = rec.parent_session_id.as_deref().is_some_and(|pid| {
+                                parent_statuses
+                                    .get(pid)
+                                    .map(|(st, arch)| {
+                                        *arch
+                                            || matches!(
+                                                st,
+                                                SessionStatus::Completed | SessionStatus::Archived
+                                            )
+                                    })
+                                    .unwrap_or(true)
+                            });
+                            if rec.parent_session_id.is_some()
+                                && (parent_finished || idle_ms >= CHILD_SUBAGENT_SILENT_COMPLETE_MS)
+                            {
+                                rec.status = SessionStatus::Completed;
+                                rec.status_reason = Some("子会话已静默结束".to_string());
+                            } else {
+                                rec.status = SessionStatus::Stalled;
+                                rec.status_reason =
+                                    Some("超过 5 分钟无新事件或日志写入".to_string());
+                            }
                             rec.approval_confidence = None;
                             rec.risk_level = None;
-                            rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
                             rec.status_changed_at_ms = now_ms;
                             dirty = true;
                         } else if rec.status == SessionStatus::Running
@@ -631,10 +733,29 @@ pub fn reconcile_active_sessions_with_ttl(
                     // still enforce 5-minute STALLED detection and Cursor/Antigravity suspected wait!
                     let idle_ms = now_ms.saturating_sub(rec.last_heartbeat_at_ms);
                     if idle_ms >= STALL_THRESHOLD_MS {
-                        rec.status = SessionStatus::Stalled;
+                        let parent_finished = rec.parent_session_id.as_deref().is_some_and(|pid| {
+                            parent_statuses
+                                .get(pid)
+                                .map(|(st, arch)| {
+                                    *arch
+                                        || matches!(
+                                            st,
+                                            SessionStatus::Completed | SessionStatus::Archived
+                                        )
+                                })
+                                .unwrap_or(true)
+                        });
+                        if rec.parent_session_id.is_some()
+                            && (parent_finished || idle_ms >= CHILD_SUBAGENT_SILENT_COMPLETE_MS)
+                        {
+                            rec.status = SessionStatus::Completed;
+                            rec.status_reason = Some("子会话已静默结束".to_string());
+                        } else {
+                            rec.status = SessionStatus::Stalled;
+                            rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
+                        }
                         rec.approval_confidence = None;
                         rec.risk_level = None;
-                        rec.status_reason = Some("超过 5 分钟无新事件或日志写入".to_string());
                         rec.status_changed_at_ms = now_ms;
                         dirty = true;
                     } else if rec.status == SessionStatus::Running
@@ -707,4 +828,130 @@ pub fn reconcile_active_sessions_with_ttl(
     outcome.changed_count += auto_archived;
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tracka_protocol::{ContextSnapshot, HostWindowRef, SessionFlags};
+
+    struct StaticProcessInspector(ProcessSnapshot);
+
+    impl ProcessInspector for StaticProcessInspector {
+        fn capture_snapshot(&self) -> ProcessSnapshot {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn shared_daemon_and_electron_helpers_never_falsely_keep_sessions_alive() {
+        let mut snap = ProcessSnapshot {
+            snapshot_valid: true,
+            processes: HashMap::new(),
+        };
+        // Antigravity shared language_server daemon with permanent MCP child
+        snap.processes
+            .insert(34268, (1000, "language_server_windows_x64.exe".to_string()));
+        snap.processes.insert(34299, (34268, "node.exe".to_string()));
+        assert!(snap.is_shared_daemon_process(34268));
+        assert!(
+            !snap.has_active_descendant(34268),
+            "Shared language_server daemon MUST NOT keep idle sessions alive!"
+        );
+
+        // Cursor GUI process with only passive Electron helpers -> false
+        snap.processes.insert(4000, (1000, "cursor.exe".to_string()));
+        snap.processes.insert(4001, (4000, "cursor.exe".to_string()));
+        snap.processes
+            .insert(4002, (4000, "crashpad_handler.exe".to_string()));
+        snap.processes
+            .insert(4003, (4000, "language_server.exe".to_string()));
+        snap.processes.insert(4004, (4003, "node.exe".to_string()));
+        assert!(
+            !snap.has_active_descendant(4000),
+            "Idle Cursor with only Electron/crashpad/LSP helpers must NOT report active worker!"
+        );
+
+        // Cursor GUI process spawning a genuine cargo build worker -> true
+        snap.processes.insert(4010, (4000, "cargo.exe".to_string()));
+        assert!(
+            snap.has_active_descendant(4000),
+            "Real cargo.exe worker under Cursor MUST still prevent false stalls!"
+        );
+    }
+
+    #[test]
+    fn abandoned_child_subagent_converges_and_auto_archives_with_ttl() {
+        let dir = std::env::temp_dir().join(format!("tracka_wd_subagent_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = SessionStore::open(&dir.join("tracka.db")).unwrap();
+
+        let t0 = 1_797_000_000_000i64;
+        let parent = SessionRecord {
+            session_id: "antigravity:parent-yws".to_string(),
+            parent_session_id: None,
+            active_subagent_count: 1,
+            agent: AgentKind::Antigravity,
+            environment: EnvContext::WindowsNative,
+            project_name: "yowo".to_string(),
+            session_title: Some("YWS".to_string()),
+            disambiguation_index: 0,
+            workspace_path: None,
+            git_branch: None,
+            model_name: None,
+            status: SessionStatus::Completed,
+            approval_confidence: None,
+            risk_level: None,
+            status_reason: None,
+            host_window: HostWindowRef {
+                agent_pid: Some(34268),
+                ..HostWindowRef::default()
+            },
+            transcript_path: None,
+            transcript_offset: 0,
+            latest_context_tokens: 0,
+            total_session_tokens: 0,
+            memory_anchor: None,
+            context: ContextSnapshot::default(),
+            flags: SessionFlags::default(),
+            nag_sent: false,
+            created_at_ms: t0,
+            turn_started_at_ms: Some(t0),
+            status_changed_at_ms: t0 + 10_000,
+            last_heartbeat_at_ms: t0 + 10_000,
+        };
+        let mut child = parent.clone();
+        child.session_id = "antigravity:child-zombie".to_string();
+        child.parent_session_id = Some(parent.session_id.clone());
+        child.active_subagent_count = 0;
+        child.status = SessionStatus::Running;
+        child.session_title = None;
+        store.upsert_session(&parent).unwrap();
+        store.upsert_session(&child).unwrap();
+
+        let mut snap = ProcessSnapshot {
+            snapshot_valid: true,
+            processes: HashMap::new(),
+        };
+        snap.processes
+            .insert(34268, (1000, "language_server_windows_x64.exe".to_string()));
+        snap.processes.insert(34299, (34268, "node.exe".to_string()));
+        let inspector = StaticProcessInspector(snap);
+        let adapters = HashMap::new();
+
+        // 10 minutes later: zombie child whose parent is Completed MUST converge to Completed
+        reconcile_active_sessions_with_ttl(&store, &adapters, &inspector, t0 + 600_000, 12).unwrap();
+        let c1 = store.get_session(&child.session_id).unwrap().unwrap();
+        assert_eq!(c1.status, SessionStatus::Completed);
+        assert!(!c1.flags.archived);
+
+        // 13 hours later (past 12h TTL): both completed child and completed parent graduate to Archived
+        let archived = auto_archive_inactive_sessions(&store, 12, t0 + 13 * 3_600_000).unwrap();
+        assert_eq!(archived, 2);
+        assert!(store.get_session(&child.session_id).unwrap().unwrap().flags.archived);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

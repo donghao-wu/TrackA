@@ -248,6 +248,7 @@ impl AgentAdapter for CursorAdapter {
             tool_summary: None,
             increment_tool_count: false,
             agent_conclusion: None,
+            token_turn: None,
             subagent_delta: 0,
             is_subagent_only: false,
             is_session_end: false,
@@ -312,6 +313,52 @@ impl AgentAdapter for CursorAdapter {
                     .and_then(Value::as_str)
                 {
                     ev.agent_conclusion = extract_agent_conclusion(txt);
+                }
+                // Cursor 3.34+ `afterAgentResponse` includes exact token counters directly on stdin!
+                let uncached = j
+                    .get("input_tokens")
+                    .or_else(|| j.get("inputTokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let out = j
+                    .get("output_tokens")
+                    .or_else(|| j.get("outputTokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_read = j
+                    .get("cache_read_tokens")
+                    .or_else(|| j.get("cacheReadTokens"))
+                    .or_else(|| j.get("cache_read_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cache_write = j
+                    .get("cache_write_tokens")
+                    .or_else(|| j.get("cacheWriteTokens"))
+                    .or_else(|| j.get("cache_creation_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if uncached + cache_write + cache_read + out > 0 {
+                    let gen_id = j
+                        .get("generation_id")
+                        .or_else(|| j.get("generationId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("gen");
+                    let ctx_tokens = uncached + cache_write + cache_read;
+                    ev.token_turn = Some(TokenTurnUsage {
+                        turn_uid: format!("cursor:hook:{}:{}", gen_id, envelope.captured_at_ms),
+                        model_name: ev.model_name.clone(),
+                        uncached_input_tokens: uncached,
+                        cache_write_tokens: cache_write,
+                        cache_read_tokens: cache_read,
+                        output_tokens: out,
+                        context_window_tokens: ctx_tokens,
+                        is_estimated: false,
+                        updates_main_context: ctx_tokens > 0,
+                        is_cumulative_total: false,
+                        recorded_at_ms: Some(envelope.captured_at_ms),
+                    });
                 }
             }
             "stop" => {
@@ -561,5 +608,37 @@ mod tests {
         assert_eq!(evs2[0].session_key, "cursor:eaef56a6-e9bf-4259-9ed4-f093d558c913");
         assert_eq!(evs2[0].workspace_path.as_deref(), Some("D:/Coding/my_project"));
         assert_eq!(evs2[0].tool_summary.as_deref(), Some("ReadFile"));
+
+        // 3) Cursor 3.34+ `afterAgentResponse` extracts exact non-estimated token usage
+        let env3 = RawHookEnvelope {
+            agent: AgentKind::Cursor,
+            raw_event_name: "afterAgentResponse".to_string(),
+            environment: EnvContext::WindowsNative,
+            cwd: Some(r"C:\Users\wudon\.cursor".to_string()),
+            client_pid: 1236,
+            parent_pid: Some(1000),
+            agent_pid: Some(1000),
+            host_app: Some("Cursor.exe".to_string()),
+            captured_at_ms: 1_797_087_030_000,
+            stdin_truncated: false,
+            stdin_json: json!({
+                "conversation_id": "7e77841c-500c-4fb1-acc4-98aec9cc2b11",
+                "generation_id": "gen-abc",
+                "model": "claude-opus-5-5",
+                "text": "已完成重构并验证通过。",
+                "input_tokens": 12400,
+                "output_tokens": 850,
+                "cache_read_tokens": 38000,
+                "cache_write_tokens": 2100
+            }),
+        };
+        let evs3 = adapter.normalize_hook(&env3).unwrap();
+        let tok = evs3[0].token_turn.as_ref().expect("exact Cursor hook token_turn");
+        assert!(!tok.is_estimated);
+        assert_eq!(tok.uncached_input_tokens, 12400);
+        assert_eq!(tok.output_tokens, 850);
+        assert_eq!(tok.cache_read_tokens, 38000);
+        assert_eq!(tok.cache_write_tokens, 2100);
+        assert_eq!(tok.context_window_tokens, 52500);
     }
 }

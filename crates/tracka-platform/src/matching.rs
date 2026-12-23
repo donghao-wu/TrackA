@@ -66,6 +66,35 @@ pub fn is_allowed_deep_link_uri(uri: &str) -> bool {
     false
 }
 
+/// Strict allowlist for official TrackA GitHub Release pages and installer download URLs,
+/// preventing arbitrary URL execution through OS shell launchers.
+pub fn is_allowed_release_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b == b'"'
+                || b == b'\''
+                || b == b'`'
+                || b == b'\\'
+                || b == b'?'
+                || b == b'#'
+                || b == b'@'
+                || b == 0x7f
+        })
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%5c") || lower.contains("%00") || lower.contains("..") || lower.contains("%2e")
+    {
+        return false;
+    }
+    lower == "https://github.com/donghao-wu/tracka/releases"
+        || lower.starts_with("https://github.com/donghao-wu/tracka/releases/")
+}
+
 pub(crate) fn normalize_app_identity(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     let stem = lower
@@ -398,11 +427,12 @@ fn contains_cjk(s: &str) -> bool {
 }
 
 /// Computes a safe, compact pre-filter substring for Win32 UIA `PropertyConditionFlags_MatchSubstring`
-/// so ellipsis-truncated sidebar titles (both Latin and CJK) are still returned for full Rust scoring.
+/// so ellipsis-truncated sidebar titles (both Latin and CJK) and short exact titles (`>= 2` chars, e.g. `"YWS"`, `"测试"`)
+/// are returned for full Rust scoring.
 pub fn build_uia_search_needle(session_title_hint: &str) -> Option<String> {
     let trimmed = session_title_hint.trim();
     let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() < 4 {
+    if chars.len() < 2 {
         return None;
     }
     let max_len = if contains_cjk(trimmed) { 6 } else { 12 };
@@ -450,25 +480,31 @@ fn contains_with_safe_boundary(haystack: &str, needle: &str) -> bool {
 }
 
 /// Classifies how strongly an accessible UI label matches `session_title_hint`:
-/// - `3`: exact full label or exact first line match
-/// - `2`: strong prefix match or ellipsis-truncated prefix match (`"Bank Finance Questions…"` vs `"Bank Finance Questions Answers"`)
-/// - `1`: safe substring match (e.g. `"Running · Dongbao · 2m"`)
+/// - `3`: exact full label or exact first line match (permitted for titles `>= 2` chars, e.g. `"YWS"`, `"测试"`)
+/// - `2`: strong prefix match or ellipsis-truncated prefix match (`>= 4` chars only)
+/// - `1`: safe substring match (`>= 4` chars only, e.g. `"Running · Dongbao · 2m"`)
 /// - `0`: no match
 pub fn classify_session_label_match(raw_label: &str, session_title_hint: &str) -> u8 {
     let hint = normalize_accessible_label(session_title_hint);
     let hint_chars = hint.chars().count();
-    if hint_chars < 4 {
+    if hint_chars < 2 {
         return 0;
     }
     let label = normalize_accessible_label(raw_label);
     let label_chars = label.chars().count();
-    if label_chars < 4 {
+    if label_chars < 2 {
         return 0;
     }
     let first_line = first_nonempty_normalized_line(raw_label);
 
     if label == hint || first_line == hint {
         return 3;
+    }
+
+    // For short 2–3 character titles (e.g. "YWS", "API", "测试"), require strict exact full/first-line match
+    // so we NEVER accidentally click an unrelated label like "API Settings" or "YWS Logs".
+    if hint_chars < 4 {
+        return 0;
     }
 
     let min_trunc_chars = if contains_cjk(&hint) { 5 } else { 8 };
@@ -629,7 +665,7 @@ pub fn select_best_session_ui_candidate(
     session_title_hint: &str,
     workspace_matcher: Option<&str>,
 ) -> Option<usize> {
-    if session_title_hint.trim().chars().count() < 4 {
+    if session_title_hint.trim().chars().count() < 2 {
         return None;
     }
 
@@ -796,11 +832,11 @@ pub fn select_best_session_ui_candidate(
 
 /// Strictly selects a UNIQUE sidebar/tab element matching `session_title_hint` for single-window
 /// multi-conversation IDEs (Antigravity / Cursor / VS Code). Returns `None` if hint is too short
-/// (`< 4` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
+/// (`< 2` chars) or if `> 1` elements match ambiguously, preventing accidental mis-clicks.
 pub fn select_unique_session_match(candidates: &[String], session_title_hint: &str) -> Option<usize> {
     let hint = normalize_accessible_label(session_title_hint);
     let hint_chars = hint.chars().count();
-    if hint_chars < 4 {
+    if hint_chars < 2 {
         return None;
     }
 
@@ -824,6 +860,115 @@ pub fn select_unique_session_match(candidates: &[String], session_title_hint: &s
     None
 }
 
+/// Determines whether the active foreground window is very likely a fullscreen (exclusive D3D
+/// or borderless fullscreen) game that should be shielded from topmost transparent WebView2
+/// overlays, hover expansion, DWM surface rebuilds, and accidental hotkey interception.
+///
+/// Fullscreen browsers, media players, IDEs, terminals, and office/chat apps are excluded so
+/// watching fullscreen videos or coding in F11 mode keeps normal TrackA HUD behavior.
+pub fn is_likely_fullscreen_game(fg: &ForegroundInfo) -> bool {
+    if fg.is_exclusive_fullscreen {
+        return true;
+    }
+    if !fg.is_fullscreen {
+        return false;
+    }
+    let norm = normalize_app_identity(&fg.app_name);
+    if norm.is_empty() {
+        return false;
+    }
+    // Exclude known non-game desktop apps that commonly enter fullscreen (videos, F11 browsers,
+    // IDEs, terminals, slide decks, conferencing/chat apps, OS shell).
+    let is_non_game_app = matches!(
+        norm.as_str(),
+        "chrome"
+            | "google chrome"
+            | "msedge"
+            | "microsoft edge"
+            | "firefox"
+            | "brave"
+            | "arc"
+            | "opera"
+            | "vivaldi"
+            | "safari"
+            | "zen"
+            | "vlc"
+            | "mpv"
+            | "iina"
+            | "quicktime player"
+            | "mpc-hc"
+            | "mpc-hc64"
+            | "mpc-be"
+            | "mpc-be64"
+            | "potplayermini"
+            | "potplayermini64"
+            | "potplayer"
+            | "potplayer64"
+            | "bilibili"
+            | "iqiyi"
+            | "youku"
+            | "video.ui"
+            | "microsoft.media.player"
+            | "code"
+            | "code - insiders"
+            | "visual studio code"
+            | "cursor"
+            | "antigravity"
+            | "windsurf"
+            | "zed"
+            | "devenv"
+            | "idea64"
+            | "pycharm64"
+            | "webstorm64"
+            | "clion64"
+            | "goland64"
+            | "rider64"
+            | "rustrover64"
+            | "xcode"
+            | "windowsterminal"
+            | "wezterm-gui"
+            | "wezterm"
+            | "alacritty"
+            | "kitty"
+            | "ghostty"
+            | "warp"
+            | "iterm2"
+            | "terminal"
+            | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "powerpnt"
+            | "keynote"
+            | "wps"
+            | "wpp"
+            | "winword"
+            | "excel"
+            | "obsidian"
+            | "notion"
+            | "figma"
+            | "feishu"
+            | "lark"
+            | "wechat"
+            | "weixin"
+            | "qq"
+            | "dingtalk"
+            | "discord"
+            | "slack"
+            | "zoom"
+            | "teams"
+            | "ms-teams"
+            | "explorer"
+            | "finder"
+            | "mstsc"
+            | "moonlight"
+            | "parsec"
+            | "obs64"
+            | "obs"
+    ) || norm.starts_with("potplayer")
+        || norm.starts_with("mpc-");
+    !is_non_game_app
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,6 +981,7 @@ mod tests {
             app_name: "WindowsTerminal.exe".to_string(),
             window_title: "ProjectA - Claude Code".to_string(),
             is_fullscreen: false,
+            is_exclusive_fullscreen: false,
         };
         assert!(foreground_matches_session(
             &fg_tab_a,
@@ -846,6 +992,54 @@ mod tests {
             !foreground_matches_session(&fg_tab_a, Some("WindowsTerminal.exe"), "ProjectB"),
             "Background tab ProjectB in the same WindowsTerminal must NOT be suppressed!"
         );
+    }
+
+    #[test]
+    fn fullscreen_game_guard_distinguishes_games_from_browsers_videos_and_ides() {
+        let exclusive_d3d = ForegroundInfo {
+            hwnd: 10,
+            process_id: 1000,
+            app_name: "chrome.exe".to_string(),
+            window_title: "Direct3D".to_string(),
+            is_fullscreen: true,
+            is_exclusive_fullscreen: true,
+        };
+        assert!(is_likely_fullscreen_game(&exclusive_d3d));
+
+        let borderless_game = ForegroundInfo {
+            hwnd: 11,
+            process_id: 1001,
+            app_name: "VALORANT-Win64-Shipping.exe".to_string(),
+            window_title: "VALORANT  ".to_string(),
+            is_fullscreen: true,
+            is_exclusive_fullscreen: false,
+        };
+        assert!(is_likely_fullscreen_game(&borderless_game));
+
+        let windowed_game = ForegroundInfo {
+            hwnd: 12,
+            process_id: 1002,
+            app_name: "cs2.exe".to_string(),
+            window_title: "Counter-Strike 2".to_string(),
+            is_fullscreen: false,
+            is_exclusive_fullscreen: false,
+        };
+        assert!(!is_likely_fullscreen_game(&windowed_game));
+
+        for non_game in ["chrome.exe", "msedge.exe", "vlc.exe", "PotPlayerMini64.exe", "Cursor.exe", "WindowsTerminal.exe"] {
+            let fg = ForegroundInfo {
+                hwnd: 13,
+                process_id: 1003,
+                app_name: non_game.to_string(),
+                window_title: "Video / Editor".to_string(),
+                is_fullscreen: true,
+                is_exclusive_fullscreen: false,
+            };
+            assert!(
+                !is_likely_fullscreen_game(&fg),
+                "{non_game} fullscreen should NOT be treated as a game"
+            );
+        }
     }
 
     #[test]

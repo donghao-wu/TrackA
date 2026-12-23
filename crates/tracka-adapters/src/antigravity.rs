@@ -371,6 +371,7 @@ impl AgentAdapter for AntigravityAdapter {
             tool_summary: None,
             increment_tool_count: false,
             agent_conclusion: None,
+            token_turn: None,
             subagent_delta: 0,
             // Keep Antigravity subagents as child SessionRecords (`parent_session_id = Some(...)`)
             // so the drawer can fold them cleanly under their parent card without inflating counts.

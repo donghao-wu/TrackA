@@ -10,10 +10,10 @@ use crate::{
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracka_protocol::HostWindowRef;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
@@ -45,8 +45,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    VK_CONTROL, VK_V,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_V,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_PRESENTATION_MODE,
@@ -54,13 +54,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
-    MONITORINFOF_PRIMARY, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    MONITORINFOF_PRIMARY, MSG, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_TIMER, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 #[derive(Debug, Default)]
@@ -72,9 +72,11 @@ static HOVER_LISTENERS: OnceLock<Mutex<Vec<NativeHoverCallback>>> = OnceLock::ne
 static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static HOVER_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
 static PILL_HWND_HANDLE: AtomicUsize = AtomicUsize::new(0);
-// P0-5: include `window_title` so switching tabs inside Windows Terminal / VS Code / Cursor
-// fires foreground change notifications and triggers 3-second Dwell Auto-Ack!
-static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool, String)>> = OnceLock::new();
+static FULLSCREEN_GAME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_PILL_DWM_DPI: AtomicU32 = AtomicU32::new(0);
+// P0-5: include `window_title` and exclusive-fullscreen flag so switching tabs or entering D3D
+// exclusive fullscreen fires foreground change notifications promptly.
+static LAST_WATCHED_STATE: OnceLock<Mutex<(usize, bool, bool, String)>> = OnceLock::new();
 static LAST_MONITOR_RECTS: OnceLock<Mutex<Vec<MonitorRect>>> = OnceLock::new();
 
 fn listeners_vec() -> &'static Mutex<Vec<ForegroundCallback>> {
@@ -89,8 +91,8 @@ fn hover_listeners_vec() -> &'static Mutex<Vec<NativeHoverCallback>> {
     HOVER_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn last_watched_state() -> &'static Mutex<(usize, bool, String)> {
-    LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false, String::new())))
+fn last_watched_state() -> &'static Mutex<(usize, bool, bool, String)> {
+    LAST_WATCHED_STATE.get_or_init(|| Mutex::new((0, false, false, String::new())))
 }
 
 fn last_monitor_rects() -> &'static Mutex<Vec<MonitorRect>> {
@@ -180,7 +182,12 @@ fn dispatch_foreground_info(hwnd: HWND, force_if_same_hwnd: bool) {
     if info.process_id == std::process::id() {
         return;
     }
-    let state_tuple = (info.hwnd, info.is_fullscreen, info.window_title.clone());
+    let state_tuple = (
+        info.hwnd,
+        info.is_fullscreen,
+        info.is_exclusive_fullscreen,
+        info.window_title.clone(),
+    );
     if let Ok(mut last) = last_watched_state().lock() {
         if !force_if_same_hwnd && *last == state_tuple {
             return;
@@ -256,12 +263,16 @@ fn query_window_class(hwnd: HWND) -> String {
     }
 }
 
-fn is_window_fullscreen(hwnd: HWND) -> bool {
+/// Returns `(is_fullscreen, is_exclusive_d3d_fullscreen)`.
+fn is_window_fullscreen(hwnd: HWND) -> (bool, bool) {
     unsafe {
         // 1) Official Windows Shell state for exclusive D3D fullscreen games & presentations
         if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return (true, true);
+            }
+            if state == QUNS_PRESENTATION_MODE {
+                return (true, false);
             }
         }
 
@@ -274,14 +285,14 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
                 | "Shell_SecondaryTrayWnd"
                 | "NotifyIconOverflowWindow"
         ) {
-            return false;
+            return (false, false);
         }
         // Maximized desktop apps (IDEs, browsers, terminals) have `WS_CAPTION` + `IsZoomed == true`
         // — never misclassify them as fullscreen even on secondary/auto-hide monitors!
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let has_caption = (style & (WS_CAPTION.0 as isize)) != 0;
         if IsZoomed(hwnd).as_bool() && has_caption {
-            return false;
+            return (false, false);
         }
 
         // Prefer DWM extended frame bounds (excludes invisible Windows 11 drop-shadow borders)
@@ -294,10 +305,10 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
         )
         .is_ok();
         if !got_dwm && GetWindowRect(hwnd, &mut wrect).is_err() {
-            return false;
+            return (false, false);
         }
         if (wrect.right - wrect.left) < 640 || (wrect.bottom - wrect.top) < 480 {
-            return false;
+            return (false, false);
         }
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -305,17 +316,19 @@ fn is_window_fullscreen(hwnd: HWND) -> bool {
             ..Default::default()
         };
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return false;
+            return (false, false);
         }
         let m = mi.rcMonitor;
-        let covers_monitor = wrect.left <= m.left
-            && wrect.top <= m.top
-            && wrect.right >= m.right
-            && wrect.bottom >= m.bottom;
+        // Allow ±1px tolerance so Unity/Unreal borderless games sized `(W, H-1)` to avoid
+        // legacy DWM exclusive-flip issues are still accurately detected as fullscreen.
+        let covers_monitor = wrect.left <= m.left + 1
+            && wrect.top <= m.top + 1
+            && wrect.right >= m.right - 1
+            && wrect.bottom >= m.bottom - 1;
 
         // Browser HTML5 video fullscreen / F11 / video players / borderless fullscreen games:
         // cover the full `rcMonitor` (including taskbar area) AND strip `WS_CAPTION` (or are not zoomed).
-        covers_monitor && (!has_caption || !IsZoomed(hwnd).as_bool())
+        (covers_monitor && (!has_caption || !IsZoomed(hwnd).as_bool()), false)
     }
 }
 
@@ -328,13 +341,14 @@ fn query_window_info(hwnd: HWND) -> Option<ForegroundInfo> {
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let app_name = query_exe_name_for_pid(pid);
         let window_title = query_window_title(hwnd);
-        let is_fullscreen = is_window_fullscreen(hwnd);
+        let (is_fullscreen, is_exclusive_fullscreen) = is_window_fullscreen(hwnd);
         Some(ForegroundInfo {
             hwnd: hwnd.0 as usize,
             process_id: pid,
             app_name,
             window_title,
             is_fullscreen,
+            is_exclusive_fullscreen,
         })
     }
 }
@@ -524,6 +538,18 @@ unsafe fn apply_transparent_borderless_dwm(hwnd: HWND) {
     }
 }
 
+/// Applies DWM borderless transparency on the pill HWND ONLY on initial setup or when the window's
+/// monitor DPI changes — avoiding costly `DwmEnableBlurBehindWindow` compositor flushes on every
+/// routine Dynamic Island expand/collapse resize.
+unsafe fn ensure_pill_dwm_for_current_dpi(hwnd: HWND, force: bool) {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let prev = LAST_PILL_DWM_DPI.load(Ordering::Relaxed);
+    if force || prev != dpi {
+        apply_transparent_borderless_dwm(hwnd);
+        LAST_PILL_DWM_DPI.store(dpi, Ordering::Relaxed);
+    }
+}
+
 fn ensure_win32_hover_watcher_thread() {
     HOVER_WATCHER_STARTED.get_or_init(|| {
         let _ = thread::Builder::new()
@@ -534,8 +560,20 @@ fn ensure_win32_hover_watcher_thread() {
                 let mut prev_y: i32 = i32::MIN;
                 loop {
                     let raw = PILL_HWND_HANDLE.load(Ordering::Relaxed);
-                    if raw == 0 {
-                        thread::sleep(Duration::from_millis(200));
+                    if raw == 0 || FULLSCREEN_GAME_ACTIVE.load(Ordering::Relaxed) {
+                        if prev_hovered {
+                            prev_hovered = false;
+                            prev_x = i32::MIN;
+                            prev_y = i32::MIN;
+                            let cbs: Vec<NativeHoverCallback> = hover_listeners_vec()
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            for cb in cbs {
+                                cb("pill", NativeHoverEvent { hovered: false, x: -1.0, y: -1.0 });
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(250));
                         continue;
                     }
                     let hwnd = HWND(raw as *mut core::ffi::c_void);
@@ -713,7 +751,7 @@ impl PlatformBridge for Win32PlatformBridge {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            apply_transparent_borderless_dwm(hwnd);
+            ensure_pill_dwm_for_current_dpi(hwnd, true);
         }
         Ok(())
     }
@@ -735,17 +773,17 @@ impl PlatformBridge for Win32PlatformBridge {
                 | (WS_EX_NOACTIVATE.0 as isize)
                 | (WS_EX_TOOLWINDOW.0 as isize)
                 | (WS_EX_TOPMOST.0 as isize);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            apply_transparent_borderless_dwm(hwnd);
+            let style_changed = new_style != cur_style;
+            if style_changed {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            }
+            let swp_flags = if style_changed {
+                SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            } else {
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            };
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, swp_flags);
+            ensure_pill_dwm_for_current_dpi(hwnd, style_changed);
             // Strictly use SW_SHOWNOACTIVATE (never Tauri's SW_SHOW) so fullscreen videos
             // never lose foreground focus and Windows Explorer never pops up the taskbar!
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -777,6 +815,61 @@ impl PlatformBridge for Win32PlatformBridge {
         Ok(())
     }
 
+    fn drag_non_activating_pill(&self, raw_window_handle: usize) -> Result<bool, PlatformError> {
+        if raw_window_handle == 0 {
+            return Ok(false);
+        }
+        let hwnd = HWND(raw_window_handle as *mut core::ffi::c_void);
+        let (start_mx, start_my, start_wx, start_wy, primary_vk) = unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return Ok(false);
+            }
+            let mut pt = POINT::default();
+            let mut rect = RECT::default();
+            if GetCursorPos(&mut pt).is_err() || GetWindowRect(hwnd, &mut rect).is_err() {
+                return Ok(false);
+            }
+            let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+                VK_RBUTTON.0 as i32
+            } else {
+                VK_LBUTTON.0 as i32
+            };
+            (pt.x, pt.y, rect.left, rect.top, vk)
+        };
+
+        let mut last_pos = (start_wx, start_wy);
+        let safety_deadline = Instant::now() + Duration::from_secs(30);
+
+        while Instant::now() < safety_deadline {
+            let pressed = unsafe { (GetAsyncKeyState(primary_vk) as u16 & 0x8000) != 0 };
+            if !pressed {
+                break;
+            }
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                let nx = start_wx + (pt.x - start_mx);
+                let ny = start_wy + (pt.y - start_my);
+                if (nx, ny) != last_pos {
+                    last_pos = (nx, ny);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        Ok(true)
+    }
+
     fn resize_and_move_non_activating_pill(
         &self,
         raw_window_handle: usize,
@@ -800,8 +893,9 @@ impl PlatformBridge for Win32PlatformBridge {
                 height as i32,
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
-            // Re-assert borderless transparent DWM attributes so Win11 never re-paints a rectangular border on resize/DPI shift
-            apply_transparent_borderless_dwm(hwnd);
+            // Only re-assert borderless DWM attributes on cross-DPI monitor transitions so routine
+            // expand/collapse animations never trigger synchronous DWM blur-behind rebuilds.
+            ensure_pill_dwm_for_current_dpi(hwnd, false);
         }
         Ok(())
     }
@@ -1148,6 +1242,13 @@ impl PlatformBridge for Win32PlatformBridge {
         Ok(open_uri_via_shell(uri))
     }
 
+    fn open_release_url(&self, url: &str) -> Result<bool, PlatformError> {
+        if !crate::is_allowed_release_url(url) {
+            return Ok(false);
+        }
+        Ok(open_uri_via_shell(url))
+    }
+
     fn monitor_work_rects(&self) -> Vec<MonitorRect> {
         collect_monitor_work_rects()
     }
@@ -1196,5 +1297,9 @@ impl PlatformBridge for Win32PlatformBridge {
                 None
             }
         }
+    }
+
+    fn set_fullscreen_game_active(&self, active: bool) {
+        FULLSCREEN_GAME_ACTIVE.store(active, Ordering::Relaxed);
     }
 }

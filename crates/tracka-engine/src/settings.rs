@@ -16,10 +16,16 @@ pub struct AppSettings {
     pub dnd: bool,
     #[serde(default = "default_true")]
     pub notify_on_completed: bool,
-    /// Optional opt-in: hide floating pill during fullscreen apps/games (default false so
+    /// Optional opt-in: hide floating pill during fullscreen apps/videos (default false so
     /// the non-activating pill stays visible over fullscreen videos without popping taskbar!).
     #[serde(default)]
     pub hide_pill_in_fullscreen: bool,
+    /// Strict Fullscreen Game Guard (default `true`): automatically hides the floating capsule,
+    /// suppresses Dynamic Island & OS toast popups, pauses hover-bridge polling, and temporarily
+    /// suspends global shortcuts while an exclusive or borderless fullscreen game is active so
+    /// DirectX Independent Flip / MPO is never broken and game input never stutters or loses focus.
+    #[serde(default = "default_true")]
+    pub fullscreen_game_guard: bool,
     #[serde(default)]
     pub pill_x: Option<i32>,
     #[serde(default)]
@@ -745,6 +751,7 @@ impl Default for AppSettings {
             dnd: false,
             notify_on_completed: true,
             hide_pill_in_fullscreen: false,
+            fullscreen_game_guard: true,
             pill_x: None,
             pill_y: None,
             drawer_width: None,
@@ -815,6 +822,14 @@ mod appearance_settings_tests {
         assert_eq!(parsed.theme, "mono");
         assert_eq!(parsed.font_preset, "editorial");
         assert_eq!(parsed.pill_x, Some(120));
+        assert!(
+            parsed.fullscreen_game_guard,
+            "Legacy configs without fullscreen_game_guard must default to protected (true)"
+        );
+
+        let opt_out = r#"{"fullscreen_game_guard":false}"#;
+        let parsed_opt_out: AppSettings = serde_json::from_str(opt_out).expect("parse opt-out");
+        assert!(!parsed_opt_out.fullscreen_game_guard);
     }
 
     #[test]

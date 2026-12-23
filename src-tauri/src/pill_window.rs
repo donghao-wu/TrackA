@@ -596,6 +596,11 @@ pub(crate) fn compute_pill_initial_bounds(
 /// Never interrupts an active Dynamic Island expansion (`PillIslandState.mode != Resting`).
 pub(crate) fn sync_pill_window_bounds(app: &AppHandle, engine: &TrackaEngine, platform: &dyn PlatformBridge) {
     if let Some(st) = app.try_state::<AppState>() {
+        if st.in_fullscreen_game.load(Ordering::Relaxed)
+            && engine.get_settings().fullscreen_game_guard
+        {
+            return;
+        }
         if let Ok(guard) = st.island_state.lock() {
             if guard.mode != IslandStageMode::Resting {
                 return;

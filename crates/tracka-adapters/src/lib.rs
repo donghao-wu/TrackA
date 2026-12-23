@@ -82,6 +82,8 @@ pub struct NormalizedEvent {
     pub tool_summary: Option<String>,
     pub increment_tool_count: bool,
     pub agent_conclusion: Option<String>,
+    #[serde(default)]
+    pub token_turn: Option<TokenTurnUsage>,
     pub subagent_delta: i32,
     pub is_subagent_only: bool,
     pub is_session_end: bool,

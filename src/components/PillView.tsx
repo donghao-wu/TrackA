@@ -127,10 +127,12 @@ export function PillView({
   const [expandedVisually, setExpandedVisually] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
 
-  // Alert queue & countdown state
+  // Alert queue & zero-repaint countdown state
   const [alertQueue, setAlertQueue] = useState<IslandTransitionPayload[]>([]);
   const [activeAlertIdx, setActiveAlertIdx] = useState(0);
-  const [countdownRatio, setCountdownRatio] = useState(1);
+  const [countdownDurationMs, setCountdownDurationMs] = useState(0);
+  const [countdownFromScale, setCountdownFromScale] = useState(1);
+  const [countdownAnimKey, setCountdownAnimKey] = useState("idle");
   const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalView[]>([]);
   const [islandExtraExpanded, setIslandExtraExpanded] = useState(false);
   const [islandInputActive, setIslandInputActive] = useState(false);
@@ -142,6 +144,7 @@ export function PillView({
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
   const isDraggingRef = useRef(false);
   const didDragRef = useRef(false);
+  const pointerLeftDuringDragRef = useRef(false);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const pendingCollapseReqRef = useRef<number | null>(null);
   const prevHoveredRef = useRef(false);
@@ -166,9 +169,12 @@ export function PillView({
   isHoveredRef.current = isHovered;
   const pillVisibleRef = useRef(true);
 
-  // Remaining alert auto-dismiss ms (paused while hovered)
+  // Remaining alert auto-dismiss ms (single-shot timer, paused while hovered — 0 React interval churn)
   const countdownRemainingRef = useRef<number>(0);
   const countdownTotalRef = useRef<number>(0);
+  const countdownStartedAtRef = useRef<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+  const countdownGraceSeqRef = useRef<number>(0);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 10_000);
@@ -626,8 +632,17 @@ export function PillView({
   }, [stageMode, islandInputActive]);
 
   useEffect(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearTimeout(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    countdownStartedAtRef.current = null;
+
     if (stageMode !== "alert" || !activeAlert) {
-      setCountdownRatio(1);
+      countdownTotalRef.current = 0;
+      countdownRemainingRef.current = 0;
+      setCountdownDurationMs(0);
+      setCountdownFromScale(1);
       return;
     }
     const tone = islandAlertTone(activeAlert);
@@ -640,7 +655,8 @@ export function PillView({
     if (isPersistent) {
       countdownTotalRef.current = 0;
       countdownRemainingRef.current = 0;
-      setCountdownRatio(1);
+      setCountdownDurationMs(0);
+      setCountdownFromScale(1);
       return;
     }
     const baseSecs = Math.max(3, Math.min(30, settings.island_auto_dismiss_secs || 6));
@@ -650,7 +666,9 @@ export function PillView({
     const totalMs = effectiveSecs * 1000;
     countdownTotalRef.current = totalMs;
     countdownRemainingRef.current = totalMs;
-    setCountdownRatio(1);
+    setCountdownDurationMs(totalMs);
+    setCountdownFromScale(1);
+    setCountdownAnimKey(`${activeAlert.event_id}-${totalMs}`);
   }, [
     stageMode,
     activeAlert?.event_id,
@@ -660,26 +678,21 @@ export function PillView({
     settings.island_persist_approval,
   ]);
 
-  // PRD v0.3 §3.3: leaving hover during alert guarantees at least 1.5s grace buffer before dismiss
+  // Single-shot auto-dismiss timer with pause/resume on hover and 1.5s post-hover grace buffer
+  // (PRD v0.3 §3.3) — zero 10Hz React re-renders while an alert card is open!
   useEffect(() => {
     const wasHovered = prevHoveredRef.current;
     prevHoveredRef.current = isHovered;
-    if (
-      wasHovered &&
-      !isHovered &&
-      stageMode === "alert" &&
-      countdownTotalRef.current > 0
-    ) {
-      const floorMs = Math.min(1500, countdownTotalRef.current);
-      if (countdownRemainingRef.current < floorMs) {
-        countdownRemainingRef.current = floorMs;
-        setCountdownRatio(floorMs / countdownTotalRef.current);
-      }
-    }
-  }, [isHovered, stageMode]);
 
-  useEffect(() => {
-    if (stageMode !== "alert" || !activeAlert) return;
+    if (countdownTimerRef.current !== null) {
+      window.clearTimeout(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+
+    if (stageMode !== "alert" || !activeAlert || countdownTotalRef.current <= 0) {
+      countdownStartedAtRef.current = null;
+      return;
+    }
     const tone = islandAlertTone(activeAlert);
     const isPersistent =
       tone.isHighRisk ||
@@ -687,29 +700,63 @@ export function PillView({
       islandInputActive ||
       (settings.island_persist_approval &&
         activeAlert.session.status === "WAITING_APPROVAL");
-    if (isPersistent) return;
+    if (isPersistent) {
+      countdownStartedAtRef.current = null;
+      return;
+    }
 
-    const tickMs = 100;
-    const id = window.setInterval(() => {
-      if (isHovered || islandInputActive) return;
-      if (countdownTotalRef.current <= 0) return;
-      countdownRemainingRef.current = Math.max(
-        0,
-        countdownRemainingRef.current - tickMs,
-      );
-      setCountdownRatio(countdownRemainingRef.current / countdownTotalRef.current);
-      if (countdownRemainingRef.current <= 0) {
-        window.clearInterval(id);
-        dismissCurrentAlert();
+    const pausedNow = isHovered || islandInputActive;
+    if (pausedNow) {
+      if (countdownStartedAtRef.current !== null) {
+        const elapsed = Math.max(0, Date.now() - countdownStartedAtRef.current);
+        countdownRemainingRef.current = Math.max(
+          0,
+          countdownRemainingRef.current - elapsed,
+        );
+        countdownStartedAtRef.current = null;
       }
-    }, tickMs);
-    return () => window.clearInterval(id);
+      return;
+    }
+
+    if (wasHovered && !isHovered && countdownTotalRef.current > 0) {
+      const floorMs = Math.min(1500, countdownTotalRef.current);
+      if (countdownRemainingRef.current < floorMs) {
+        countdownRemainingRef.current = floorMs;
+        countdownGraceSeqRef.current += 1;
+        setCountdownDurationMs(floorMs);
+        setCountdownFromScale(floorMs / countdownTotalRef.current);
+        setCountdownAnimKey(
+          `${activeAlert.event_id}-grace-${countdownGraceSeqRef.current}`,
+        );
+      }
+    }
+
+    const rem = countdownRemainingRef.current;
+    if (rem <= 0) {
+      dismissCurrentAlert();
+      return;
+    }
+    countdownStartedAtRef.current = Date.now();
+    countdownTimerRef.current = window.setTimeout(() => {
+      countdownTimerRef.current = null;
+      countdownStartedAtRef.current = null;
+      countdownRemainingRef.current = 0;
+      dismissCurrentAlert();
+    }, rem);
+
+    return () => {
+      if (countdownTimerRef.current !== null) {
+        window.clearTimeout(countdownTimerRef.current);
+        countdownTimerRef.current = null;
+      }
+    };
   }, [
     stageMode,
-    activeAlert,
+    activeAlert?.event_id,
     activePendingApproval,
     isHovered,
     islandInputActive,
+    settings.island_auto_dismiss_secs,
     settings.island_persist_approval,
     dismissCurrentAlert,
   ]);
@@ -864,6 +911,7 @@ export function PillView({
 
   const handleStageMouseLeave = useCallback(() => {
     if (isDraggingRef.current) {
+      pointerLeftDuringDragRef.current = true;
       return;
     }
     setIsHovered(false);
@@ -950,6 +998,7 @@ export function PillView({
       }
       didDragRef.current = true;
       isDraggingRef.current = true;
+      pointerLeftDuringDragRef.current = false;
       clearHoverTimers();
       void invoke<boolean>("cmd_start_pill_drag")
         .then(async (handledNatively) => {
@@ -964,11 +1013,11 @@ export function PillView({
         .catch(() => {})
         .finally(() => {
           isDraggingRef.current = false;
-          if (
-            hasNativeHoverBridgeRef.current &&
-            !nativeHoveredRef.current &&
-            isHoveredRef.current
-          ) {
+          const shouldLeave = hasNativeHoverBridgeRef.current
+            ? !nativeHoveredRef.current && isHoveredRef.current
+            : pointerLeftDuringDragRef.current && isHoveredRef.current;
+          pointerLeftDuringDragRef.current = false;
+          if (shouldLeave) {
             handleStageMouseLeave();
           }
           window.setTimeout(() => {
@@ -1622,7 +1671,9 @@ export function PillView({
               autoDismissSecs={settings.island_auto_dismiss_secs}
               persistApproval={settings.island_persist_approval}
               paused={isHovered || islandInputActive}
-              progressRatio={countdownRatio}
+              countdownDurationMs={countdownDurationMs}
+              countdownFromScale={countdownFromScale}
+              countdownAnimKey={countdownAnimKey}
               pendingApproval={activePendingApproval}
               quickReplyPresets={settings.quick_reply_presets}
               onResolveApproval={handleResolveApproval}

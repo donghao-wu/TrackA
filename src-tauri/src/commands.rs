@@ -30,10 +30,12 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tracka_engine::{
-    build_enriched_focus_target, AppSettings, CommunityPresetStatus, DetectReport,
-    HookBackupRecord, IngestStatsSnapshot,
+    build_enriched_focus_target, check_latest_github_release, AppSettings, CommunityPresetStatus,
+    DetectReport, HookBackupRecord, IngestStatsSnapshot, UpdateCheckResult,
 };
-use tracka_platform::{DockSide, FocusOutcome, IslandAnchorX, IslandAnchorY};
+use tracka_platform::{
+    is_allowed_release_url, DockSide, FocusOutcome, IslandAnchorX, IslandAnchorY,
+};
 use tracka_protocol::{
     now_epoch_ms, AgentKind, ApprovalConfidence, ApprovalGateDecision, CommandRiskLevel,
     ContextSnapshot, CrossSessionSynthesis, EnvContext, GitDiffSnapshot, GoalSource, HostWindowRef,
@@ -74,6 +76,34 @@ pub(crate) fn cmd_copy_to_clipboard(state: State<'_, AppState>, text: String) ->
     state
         .platform
         .copy_text_to_clipboard(&text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn cmd_get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub(crate) async fn cmd_check_for_updates() -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_latest_github_release(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| format!("检查更新任务异常: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn cmd_open_release_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<bool, String> {
+    if !is_allowed_release_url(&url) {
+        return Err("仅允许打开官方 TrackA GitHub Releases 页面或安装包链接".to_string());
+    }
+    state
+        .platform
+        .open_release_url(&url)
         .map_err(|e| e.to_string())
 }
 
@@ -294,7 +324,9 @@ pub(crate) fn cmd_set_hotkey_recording(app: AppHandle, state: State<'_, AppState
         if !state.hotkey_recording.swap(true, Ordering::SeqCst) {
             let _ = app.global_shortcut().unregister_all();
         }
-    } else if state.hotkey_recording.swap(false, Ordering::SeqCst) {
+    } else if state.hotkey_recording.swap(false, Ordering::SeqCst)
+        && !state.hotkeys_suspended_for_game.load(Ordering::SeqCst)
+    {
         restore_registered_hotkeys(&app, &state.hotkey_bindings);
     }
 }
@@ -639,13 +671,24 @@ pub(crate) fn cmd_update_settings(
     let pill_style_changed =
         prev.pill_style != saved.pill_style || prev.pill_density != saved.pill_density;
 
-    // Restore pill visibility ONLY when `hide_pill_in_fullscreen` transitions true -> false while hidden
+    // Restore pill visibility / hotkeys when fullscreen protection toggles off while hidden
     let pill_currently_hidden = app
         .get_webview_window("pill")
         .map(|p| !pill_is_visible(&p, state.platform.as_ref()))
         .unwrap_or(false);
-    if prev.hide_pill_in_fullscreen
-        && !saved.hide_pill_in_fullscreen
+    let disabled_game_guard = prev.fullscreen_game_guard && !saved.fullscreen_game_guard;
+    if disabled_game_guard {
+        state.in_fullscreen_game.store(false, Ordering::SeqCst);
+        state.platform.set_fullscreen_game_active(false);
+        if state.hotkeys_suspended_for_game.swap(false, Ordering::SeqCst)
+            && !state.hotkey_recording.load(Ordering::SeqCst)
+        {
+            restore_registered_hotkeys(&app, &state.hotkey_bindings);
+        }
+    }
+    let released_fs_hide = (prev.hide_pill_in_fullscreen && !saved.hide_pill_in_fullscreen)
+        || (disabled_game_guard && state.auto_hidden_fullscreen.swap(false, Ordering::Relaxed));
+    if released_fs_hide
         && !state.user_hid_pill.load(Ordering::Relaxed)
         && pill_currently_hidden
     {
@@ -844,6 +887,11 @@ pub(crate) fn cmd_set_pill_island_bounds(
         && !(mode == IslandStageMode::Alert && state.temp_island_reveal.load(Ordering::Relaxed))
     {
         return Err("悬浮胶囊当前已隐藏".to_string());
+    }
+    if state.in_fullscreen_game.load(Ordering::Relaxed)
+        && state.engine.get_settings().fullscreen_game_guard
+    {
+        return Err("全屏游戏防卡顿免打扰生效中".to_string());
     }
     let Some(pill) = app.get_webview_window("pill") else {
         return Err("未找到胶囊窗口".to_string());

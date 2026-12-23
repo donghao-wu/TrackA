@@ -93,7 +93,9 @@ interface IslandAlertCardProps {
   autoDismissSecs: number;
   persistApproval?: boolean;
   paused: boolean;
-  progressRatio: number;
+  countdownDurationMs: number;
+  countdownFromScale: number;
+  countdownAnimKey: string;
   pendingApproval?: PendingApprovalView | null;
   quickReplyPresets?: string[];
   onResolveApproval?: (
@@ -113,7 +115,9 @@ export function IslandAlertCard({
   autoDismissSecs,
   persistApproval = false,
   paused,
-  progressRatio,
+  countdownDurationMs,
+  countdownFromScale,
+  countdownAnimKey,
   pendingApproval = null,
   quickReplyPresets,
   onResolveApproval,
@@ -652,19 +656,24 @@ export function IslandAlertCard({
         )}
       </div>
 
-      {/* Bottom 2px live countdown bar (pauses cleanly on hover) */}
-      {showCountdown && (
+      {/* Bottom 2px live countdown bar (pure GPU CSS transform — 0 React re-renders during countdown) */}
+      {showCountdown && countdownDurationMs > 0 && (
         <div
           className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden"
           style={{ background: "var(--hairline)" }}
         >
           <div
-            className="h-full origin-left"
+            key={countdownAnimKey}
+            className="island-countdown-bar h-full"
             style={{
               background: tone.accent,
               opacity: paused ? 0.5 : 0.9,
-              transform: `scaleX(${Math.max(0, Math.min(1, progressRatio))})`,
-              transition: paused ? "opacity 120ms ease" : "transform 100ms linear",
+              ["--countdown-from" as string]: Math.max(
+                0.02,
+                Math.min(1, countdownFromScale),
+              ),
+              animationDuration: `${Math.max(100, Math.round(countdownDurationMs))}ms`,
+              animationPlayState: paused ? "paused" : "running",
             }}
           />
         </div>

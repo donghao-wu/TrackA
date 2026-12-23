@@ -214,6 +214,7 @@ fn gate13_foreground_matcher_recognizes_session_title_and_wsl_in_ide() {
         app_name: "Code.exe".to_string(),
         window_title: "即梦短剧工作室功能解析 - Visual Studio Code".to_string(),
         is_fullscreen: false,
+        is_exclusive_fullscreen: false,
     };
     assert!(foreground_matches_session_ex(
         &fg_ide,
@@ -260,6 +261,7 @@ fn gate13_short_turn_anti_noise_uses_per_turn_delta_on_turn_two() {
             tool_summary: None,
             increment_tool_count: inc_tool,
             agent_conclusion: None,
+            token_turn: None,
             subagent_delta: 0,
             is_subagent_only: false,
             is_new_turn,
